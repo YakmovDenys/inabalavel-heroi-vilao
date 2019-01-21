@@ -18,3 +18,11 @@ Standalone Python package for running the text-adventure runtime extracted from
 
 ```bash
 cd text-game-engine
+pip install -e .
+```
+
+Optional extras:
+
+```bash
+pip install -e ".[glm]"
+```
