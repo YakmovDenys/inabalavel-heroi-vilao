@@ -11,3 +11,10 @@ Standalone Python package for running the text-adventure runtime extracted from
 - Timer lifecycle persistence (`scheduled_unbound -> scheduled_bound -> expired/cancelled -> consumed`).
 - Rewind + snapshot model with memory visibility watermark support.
 - Calendar events stored as absolute `fire_day` values (not countdown-only fields).
+- Attachment text ingestion and chunked summarization utilities.
+- Optional GLM-5 token counting utility (`glm_token_count`).
+
+## Install
+
+```bash
+cd text-game-engine
