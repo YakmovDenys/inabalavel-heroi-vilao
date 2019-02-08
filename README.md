@@ -26,3 +26,11 @@ Optional extras:
 ```bash
 pip install -e ".[glm]"
 ```
+
+Accelerator-targeted installs:
+
+```bash
+# NVIDIA / CUDA
+pip install -e ".[cuda]"
+
+# AMD / ROCm
