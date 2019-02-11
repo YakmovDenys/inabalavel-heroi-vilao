@@ -34,3 +34,11 @@ Accelerator-targeted installs:
 pip install -e ".[cuda]"
 
 # AMD / ROCm
+pip install -e ".[rocm]" --extra-index-url https://download.pytorch.org/whl/rocm7.1
+
+# Apple silicon / MPS
+pip install -e ".[apple]"
+```
+
+Notes:
+- `cuda` is the convenience extra for hosts that want Torch plus NVIDIA monitoring support.
