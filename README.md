@@ -42,3 +42,10 @@ pip install -e ".[apple]"
 
 Notes:
 - `cuda` is the convenience extra for hosts that want Torch plus NVIDIA monitoring support.
+- `rocm` expects PyTorch ROCm wheels from the PyTorch index, so use the `--extra-index-url` above.
+- `apple` is for Apple silicon hosts using the PyTorch MPS backend.
+
+## Documentation
+
+- Backends: [`docs/backends.md`](docs/backends.md)
+- Source material authoring: [`docs/source-material.md`](docs/source-material.md)
