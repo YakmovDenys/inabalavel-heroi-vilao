@@ -49,3 +49,11 @@ Notes:
 
 - Backends: [`docs/backends.md`](docs/backends.md)
 - Source material authoring: [`docs/source-material.md`](docs/source-material.md)
+- SDK: [`docs/sdk.md`](docs/sdk.md)
+- Persistence: [`docs/persistence.md`](docs/persistence.md)
+- Examples index: [`docs/examples.md`](docs/examples.md)
+- Examples folder: [`examples/README.md`](examples/README.md)
+- Schema invariants: [`SCHEMA.md`](SCHEMA.md)
+- Migration checklist: [`MIGRATION_CHECKLIST.md`](MIGRATION_CHECKLIST.md)
+
+## Real Examples
