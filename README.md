@@ -57,3 +57,11 @@ Notes:
 - Migration checklist: [`MIGRATION_CHECKLIST.md`](MIGRATION_CHECKLIST.md)
 
 ## Real Examples
+
+- Minimal engine turn resolution: [`examples/minimal_engine_turn.py`](examples/minimal_engine_turn.py)
+- Standalone text-adventure runtime flow: [`examples/game_emulator_session.py`](examples/game_emulator_session.py)
+- Attachment chunking/summarization flow: [`examples/attachment_processing.py`](examples/attachment_processing.py)
+
+## Ollama
+
+Native Ollama support is available through the backend layer:
