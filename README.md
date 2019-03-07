@@ -65,3 +65,11 @@ Notes:
 ## Ollama
 
 Native Ollama support is available through the backend layer:
+
+```python
+from text_game_engine import BackendTextCompletionPort, OllamaBackend
+
+backend = OllamaBackend(model="llama3.1")
+completion_port = BackendTextCompletionPort(backend)
+```
+
