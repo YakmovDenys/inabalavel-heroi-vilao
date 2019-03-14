@@ -88,3 +88,11 @@ backend = CodexCLIBackend(
     cd="/path/to/repo-or-workdir",
     sandbox="read-only",
 )
+completion_port = BackendTextCompletionPort(backend)
+```
+
+The emulator system prompt is mapped onto Codex CLI's separate `user_instructions` config channel, and the task prompt is sent over stdin to `codex exec`.
+Point `cd` at a small or empty working directory when possible; Codex performs better as a completion backend when it is not sitting in a large repo tree.
+
+## Other local CLIs
+
