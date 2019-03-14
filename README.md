@@ -80,3 +80,11 @@ Pass `completion_port` into `GameEmulator(...)` for setup, summarization, map ge
 ## Codex CLI
 
 If you already have the `codex` CLI installed and authenticated, you can use it as a backend too:
+
+```python
+from text_game_engine import BackendTextCompletionPort, CodexCLIBackend
+
+backend = CodexCLIBackend(
+    cd="/path/to/repo-or-workdir",
+    sandbox="read-only",
+)
