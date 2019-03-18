@@ -96,3 +96,10 @@ Point `cd` at a small or empty working directory when possible; Codex performs b
 
 ## Other local CLIs
 
+`text-game-engine` now also includes local CLI backends for:
+- `gemini`
+- `claude`
+- `opencode`
+
+These follow the same `BackendTextCompletionPort(...)` adapter pattern as Ollama and Codex.
+
