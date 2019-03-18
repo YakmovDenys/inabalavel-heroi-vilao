@@ -103,3 +103,11 @@ Point `cd` at a small or empty working directory when possible; Codex performs b
 
 These follow the same `BackendTextCompletionPort(...)` adapter pattern as Ollama and Codex.
 
+## Backend Performance Notes
+
+Best-to-worst so far for text-adventure narrative quality and instruction adherence:
+
+1. `glm-5`
+   Regularly follows the full contract best. This is currently the strongest backend for narrative quality and overall reliability.
+2. `gpt-5.4`
+   Performs well after the newer context-wrapper changes.[1] It also handles adult content, including action and romance, well.
