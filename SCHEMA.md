@@ -1,0 +1,3 @@
+# Schema Invariants
+
+## Core invariants
