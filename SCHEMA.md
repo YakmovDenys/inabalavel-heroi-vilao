@@ -4,3 +4,5 @@
 
 1. `tge_campaigns.row_version` is the optimistic CAS fence for turn commits.
 2. `tge_inflight_turns(campaign_id, actor_id)` is unique (one in-flight turn per actor per campaign).
+3. Active timers are unique per campaign (`status IN ('scheduled_unbound','scheduled_bound')`).
+4. Outbox idempotency is scoped by campaign + session scope + event type + idempotency key.
