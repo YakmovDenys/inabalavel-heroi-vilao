@@ -8,3 +8,6 @@
 4. Outbox idempotency is scoped by campaign + session scope + event type + idempotency key.
 5. `memory_visible_max_turn_id` is the hard visibility watermark for memory reads after rewind.
 
+## Turn transaction model
+
+1. Phase A: short tx to acquire lease + load context.
