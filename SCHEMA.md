@@ -6,3 +6,5 @@
 2. `tge_inflight_turns(campaign_id, actor_id)` is unique (one in-flight turn per actor per campaign).
 3. Active timers are unique per campaign (`status IN ('scheduled_unbound','scheduled_bound')`).
 4. Outbox idempotency is scoped by campaign + session scope + event type + idempotency key.
+5. `memory_visible_max_turn_id` is the hard visibility watermark for memory reads after rewind.
+
