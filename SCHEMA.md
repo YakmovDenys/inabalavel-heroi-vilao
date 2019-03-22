@@ -13,3 +13,6 @@
 1. Phase A: short tx to acquire lease + load context.
 2. Phase B: no tx (LLM/tool work).
 3. Phase C: short tx with lease token validation and campaign CAS update.
+4. Any CAS mismatch rolls back all phase C writes.
+
+## Timer state machine
