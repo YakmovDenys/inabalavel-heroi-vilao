@@ -16,3 +16,5 @@
 4. Any CAS mismatch rolls back all phase C writes.
 
 ## Timer state machine
+
+- `scheduled_unbound` -> `scheduled_bound` via attach message.
