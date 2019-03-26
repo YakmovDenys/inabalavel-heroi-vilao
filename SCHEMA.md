@@ -18,3 +18,6 @@
 ## Timer state machine
 
 - `scheduled_unbound` -> `scheduled_bound` via attach message.
+- `scheduled_unbound|scheduled_bound` -> `cancelled`.
+- `scheduled_unbound|scheduled_bound` -> `expired`.
+- `expired` -> `consumed`.
