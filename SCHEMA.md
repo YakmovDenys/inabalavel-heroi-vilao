@@ -21,3 +21,5 @@
 - `scheduled_unbound|scheduled_bound` -> `cancelled`.
 - `scheduled_unbound|scheduled_bound` -> `expired`.
 - `expired` -> `consumed`.
+
+All transitions are idempotent conditional updates.
