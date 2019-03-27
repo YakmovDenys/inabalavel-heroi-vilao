@@ -23,3 +23,6 @@
 - `expired` -> `consumed`.
 
 All transitions are idempotent conditional updates.
+
+## Rewind and memory
+
