@@ -26,3 +26,5 @@ All transitions are idempotent conditional updates.
 
 ## Rewind and memory
 
+On rewind:
+
