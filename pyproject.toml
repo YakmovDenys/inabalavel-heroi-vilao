@@ -7,3 +7,7 @@ name = "text-game-engine"
 version = "0.1.0"
 description = "Host-agnostic text game engine with pluggable persistence and adapters"
 readme = "README.md"
+requires-python = ">=3.10"
+authors = [{name = "text-game-engine contributors"}]
+dependencies = [
+  "SQLAlchemy>=2.0,<3",
