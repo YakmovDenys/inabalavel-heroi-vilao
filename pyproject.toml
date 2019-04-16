@@ -32,3 +32,7 @@ image = [
   "numpy>=1.24",
   "skrample",
   "transformers>=4.41",
+  "sentencepiece>=0.1.99",
+  "accelerate>=0.17.0",
+]
+cuda = [
