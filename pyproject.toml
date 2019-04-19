@@ -36,3 +36,8 @@ image = [
   "accelerate>=0.17.0",
 ]
 cuda = [
+  "torch>=2.10.0",
+  "nvidia-ml-py>=12.555",
+]
+rocm = [
+  "torch>=2.10.0",
