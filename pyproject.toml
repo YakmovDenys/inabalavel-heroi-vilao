@@ -41,3 +41,7 @@ cuda = [
 ]
 rocm = [
   "torch>=2.10.0",
+]
+apple = [
+  "torch>=2.10.0",
+]
