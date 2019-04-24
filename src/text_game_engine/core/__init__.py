@@ -5,3 +5,8 @@ from ..backends import (
     ClaudeCLIBackend,
     CompletionRequest,
     CompletionResult,
+    CodexCLIBackend,
+    GeminiCLIBackend,
+    ModelBackend,
+    OpenCodeBackend,
+    OpenCodeCLIBackend,
