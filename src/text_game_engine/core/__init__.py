@@ -21,3 +21,8 @@ from .attachments import (
     TextCompletionPort,
     extract_attachment_text,
 )
+from .emulator_ports import (
+    IMDBLookupPort,
+    MediaGenerationPort,
+    MemorySearchPort,
+    TextCompletionPort as EmulatorTextCompletionPort,
