@@ -10,3 +10,9 @@ from ..backends import (
     ModelBackend,
     OpenCodeBackend,
     OpenCodeCLIBackend,
+    OllamaBackend,
+    build_backend,
+    build_text_completion_port,
+)
+from .attachments import (
+    AttachmentLike,
