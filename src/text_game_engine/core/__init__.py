@@ -16,3 +16,8 @@ from ..backends import (
 )
 from .attachments import (
     AttachmentLike,
+    AttachmentProcessingConfig,
+    AttachmentTextProcessor,
+    TextCompletionPort,
+    extract_attachment_text,
+)
