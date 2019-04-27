@@ -42,3 +42,8 @@ from .types import (
 
 __all__ = [
     "GameEngine",
+    "BackendTextCompletionPort",
+    "ChatMessage",
+    "ClaudeCLIBackend",
+    "CompletionRequest",
+    "CompletionResult",
