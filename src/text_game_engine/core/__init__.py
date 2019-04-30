@@ -53,3 +53,8 @@ __all__ = [
     "OpenCodeBackend",
     "OpenCodeCLIBackend",
     "OllamaBackend",
+    "build_backend",
+    "build_text_completion_port",
+    "AttachmentLike",
+    "AttachmentProcessingConfig",
+    "AttachmentTextProcessor",
