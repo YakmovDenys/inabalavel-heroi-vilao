@@ -58,3 +58,8 @@ __all__ = [
     "AttachmentLike",
     "AttachmentProcessingConfig",
     "AttachmentTextProcessor",
+    "TextCompletionPort",
+    "EmulatorTextCompletionPort",
+    "MemorySearchPort",
+    "TimerEffectsPort",
+    "IMDBLookupPort",
