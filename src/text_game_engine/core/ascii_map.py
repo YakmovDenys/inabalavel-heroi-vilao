@@ -96,3 +96,26 @@ def ensure_room(graph: dict, slug: str, label: str = "", turn: int = 0) -> dict:
     rooms = graph.setdefault("rooms", {})
     if slug not in rooms:
         display = label or slug
+        rooms[slug] = {
+            "label": display,
+            "width": _label_width(display),
+            "height": DEFAULT_ROOM_HEIGHT,
+            "x": None,
+            "y": None,
+            "positioned": False,
+            "first_seen_turn": turn,
+        }
+    else:
+        r = rooms[slug]
+        if label and r.get("label") in (slug, "", None):
+            r["label"] = label
+            # Resize to fit new label if it's wider
+            needed = _label_width(label)
+            if needed > (r.get("width") or MIN_ROOM_WIDTH):
+                r["width"] = needed
+    return rooms[slug]
+
+
+def add_edge(
+    graph: dict,
+    from_slug: str,
