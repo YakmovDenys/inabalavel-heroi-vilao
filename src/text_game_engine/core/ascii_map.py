@@ -1,0 +1,98 @@
+"""Deterministic ASCII map renderer.
+
+Takes a structured room graph (rooms + edges) and produces a compact ASCII map
+with room boxes, connectors, door symbols, and entity markers.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+# ── Room / connector defaults ──────────────────────────────────────────────
+MIN_ROOM_WIDTH = 15
+MAX_ROOM_WIDTH = 31
+DEFAULT_ROOM_HEIGHT = 5
+CONNECTOR_H_LEN = 5  # chars between room right-edge and next room left-edge
+CONNECTOR_V_LEN = 1  # lines between room bottom-edge and next room top-edge
+MAX_COLS = 120
+MAX_ROWS = 40
+MAX_ROOMS = 60
+
+# Direction → (dx, dy) on the grid
+DIRECTION_OFFSETS: dict[str, tuple[int, int]] = {
+    "n": (0, -1),
+    "north": (0, -1),
+    "s": (0, 1),
+    "south": (0, 1),
+    "e": (1, 0),
+    "east": (1, 0),
+    "w": (-1, 0),
+    "west": (-1, 0),
+    "ne": (1, -1),
+    "northeast": (1, -1),
+    "nw": (-1, -1),
+    "northwest": (-1, -1),
+    "se": (1, 1),
+    "southeast": (1, 1),
+    "sw": (-1, 1),
+    "southwest": (-1, 1),
+    "up": (0, -1),
+    "down": (0, 1),
+    "in": (1, 0),
+    "out": (-1, 0),
+    "inside": (1, 0),
+    "outside": (-1, 0),
+}
+
+# Door type → connector character (horizontal, vertical)
+DOOR_CHARS_H: dict[str, str] = {
+    "open": "-",
+    "archway": ":",
+    "locked": "#",
+    "hidden": "~",
+    "passage": "=",
+    "stair": "≡",
+    "stairs": "≡",
+    "standard": "-",
+    "door": "+",
+}
+DOOR_CHARS_V: dict[str, str] = {
+    "open": "|",
+    "archway": ":",
+    "locked": "#",
+    "hidden": "~",
+    "passage": "=",
+    "stair": "≡",
+    "stairs": "≡",
+    "standard": "|",
+    "door": "+",
+}
+
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def slugify(text: str) -> str:
+    return _SLUG_RE.sub("-", text.lower()).strip("-")[:80]
+
+
+def _label_width(label: str) -> int:
+    """Compute ideal room box width to fit label without truncation."""
+    # inner_w = width - 2 (for border chars)
+    inner = len(label)
+    width = inner + 4  # 2 border + 2 padding
+    return max(MIN_ROOM_WIDTH, min(MAX_ROOM_WIDTH, width))
+
+
+# ── Graph helpers ──────────────────────────────────────────────────────────
+
+def _edge_key(a: str, b: str) -> tuple[str, str]:
+    """Normalised undirected edge key."""
+    return (min(a, b), max(a, b))
+
+
+def ensure_room(graph: dict, slug: str, label: str = "", turn: int = 0) -> dict:
+    """Add room to graph if missing, return the room dict."""
+    rooms = graph.setdefault("rooms", {})
+    if slug not in rooms:
+        display = label or slug
