@@ -119,3 +119,26 @@ def ensure_room(graph: dict, slug: str, label: str = "", turn: int = 0) -> dict:
 def add_edge(
     graph: dict,
     from_slug: str,
+    to_slug: str,
+    direction: str | None = None,
+    door_type: str | None = None,
+    bidirectional: bool = True,
+) -> bool:
+    """Add an edge if a matching one doesn't exist. Returns True if new."""
+    edges: list[dict] = graph.setdefault("edges", [])
+    key = _edge_key(from_slug, to_slug)
+    for e in edges:
+        if _edge_key(e["from"], e["to"]) == key:
+            # Merge in missing direction/door_type
+            if direction and not e.get("direction"):
+                e["direction"] = direction
+            if door_type and not e.get("door_type"):
+                e["door_type"] = door_type
+            return False
+    edges.append({
+        "from": from_slug,
+        "to": to_slug,
+        "direction": direction or None,
+        "door_type": door_type or None,
+        "bidirectional": bidirectional,
+    })
