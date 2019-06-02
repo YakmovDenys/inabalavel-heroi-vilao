@@ -142,3 +142,26 @@ def add_edge(
         "door_type": door_type or None,
         "bidirectional": bidirectional,
     })
+    return True
+
+
+def _reverse_direction(d: str | None) -> str | None:
+    """Return the opposite compass direction."""
+    opposites = {
+        "n": "s", "s": "n", "e": "w", "w": "e",
+        "ne": "sw", "sw": "ne", "nw": "se", "se": "nw",
+        "north": "south", "south": "north", "east": "west", "west": "east",
+        "northeast": "southwest", "southwest": "northeast",
+        "northwest": "southeast", "southeast": "northwest",
+        "up": "down", "down": "up",
+        "in": "out", "out": "in",
+        "inside": "outside", "outside": "inside",
+    }
+    return opposites.get((d or "").lower().strip())
+
+
+# ── Auto-layout ────────────────────────────────────────────────────────────
+
+def auto_layout(graph: dict) -> None:
+    """Assign grid positions to unpositioned rooms.
+
