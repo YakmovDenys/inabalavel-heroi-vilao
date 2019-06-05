@@ -165,3 +165,26 @@ def _reverse_direction(d: str | None) -> str | None:
 def auto_layout(graph: dict) -> None:
     """Assign grid positions to unpositioned rooms.
 
+    Already-positioned rooms are never moved, ensuring map stability.
+    """
+    rooms: dict[str, dict] = graph.get("rooms", {})
+    edges: list[dict] = graph.get("edges", [])
+    if not rooms:
+        return
+
+    positioned = {k for k, v in rooms.items() if v.get("positioned")}
+    unpositioned = {k for k in rooms if k not in positioned}
+
+    if not positioned and unpositioned:
+        # Seed: place the first room (by first_seen_turn or alphabetically)
+        seed = min(
+            unpositioned,
+            key=lambda k: (rooms[k].get("first_seen_turn") or 0, k),
+        )
+        rooms[seed]["x"] = 0
+        rooms[seed]["y"] = 0
+        rooms[seed]["positioned"] = True
+        positioned.add(seed)
+        unpositioned.discard(seed)
+
+    occupied: set[tuple[int, int]] = set()
