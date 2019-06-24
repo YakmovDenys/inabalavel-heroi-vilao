@@ -188,3 +188,26 @@ def auto_layout(graph: dict) -> None:
         unpositioned.discard(seed)
 
     occupied: set[tuple[int, int]] = set()
+    for slug in positioned:
+        r = rooms[slug]
+        occupied.add((r["x"], r["y"]))
+
+    # Build adjacency with direction hints
+    adjacency: dict[str, list[tuple[str, str | None]]] = {}
+    for e in edges:
+        a, b = e["from"], e["to"]
+        d = (e.get("direction") or "").lower().strip() or None
+        adjacency.setdefault(a, []).append((b, d))
+        if e.get("bidirectional", True):
+            adjacency.setdefault(b, []).append((a, _reverse_direction(d)))
+
+    # Iteratively place rooms that are adjacent to positioned rooms
+    changed = True
+    while changed and unpositioned:
+        changed = False
+        for slug in list(unpositioned):
+            neighbors = adjacency.get(slug, [])
+            placed_neighbor = None
+            best_dir = None
+            for nb, d in neighbors:
+                if nb in positioned:
