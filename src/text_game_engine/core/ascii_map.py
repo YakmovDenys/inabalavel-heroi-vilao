@@ -211,3 +211,26 @@ def auto_layout(graph: dict) -> None:
             best_dir = None
             for nb, d in neighbors:
                 if nb in positioned:
+                    placed_neighbor = nb
+                    # d is the direction from slug -> nb.
+                    # We need the offset from nb -> slug, so reverse it.
+                    best_dir = _reverse_direction(d) if d else None
+                    if best_dir:
+                        break  # prefer a neighbor with a direction hint
+            if placed_neighbor is None:
+                continue
+            nb_room = rooms[placed_neighbor]
+            nx, ny = nb_room["x"], nb_room["y"]
+            if best_dir and best_dir in DIRECTION_OFFSETS:
+                dx, dy = DIRECTION_OFFSETS[best_dir]
+                cx, cy = nx + dx, ny + dy
+            else:
+                # No direction hint, try E/S/N/W
+                cx, cy = nx + 1, ny  # default east
+            cx, cy = _find_free_cell(cx, cy, occupied)
+            rooms[slug]["x"] = cx
+            rooms[slug]["y"] = cy
+            rooms[slug]["positioned"] = True
+            occupied.add((cx, cy))
+            positioned.add(slug)
+            unpositioned.discard(slug)
