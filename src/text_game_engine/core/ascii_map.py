@@ -234,3 +234,27 @@ def auto_layout(graph: dict) -> None:
             occupied.add((cx, cy))
             positioned.add(slug)
             unpositioned.discard(slug)
+            changed = True
+
+    # Place orphan rooms (no edges to positioned rooms)
+    if unpositioned:
+        max_y = max((rooms[k]["y"] for k in positioned), default=0)
+        col = 0
+        for slug in sorted(unpositioned, key=lambda k: (rooms[k].get("first_seen_turn") or 0, k)):
+            cx, cy = _find_free_cell(col, max_y + 2, occupied)
+            rooms[slug]["x"] = cx
+            rooms[slug]["y"] = cy
+            rooms[slug]["positioned"] = True
+            occupied.add((cx, cy))
+            col += 1
+
+    graph.setdefault("layout_version", 0)
+    graph["layout_version"] = (graph.get("layout_version") or 0) + 1
+
+
+def _find_free_cell(
+    start_x: int,
+    start_y: int,
+    occupied: set[tuple[int, int]],
+) -> tuple[int, int]:
+    """Find the nearest free cell via spiral search."""
