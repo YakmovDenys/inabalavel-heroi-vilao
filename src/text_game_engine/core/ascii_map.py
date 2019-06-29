@@ -258,3 +258,26 @@ def _find_free_cell(
     occupied: set[tuple[int, int]],
 ) -> tuple[int, int]:
     """Find the nearest free cell via spiral search."""
+    if (start_x, start_y) not in occupied:
+        return start_x, start_y
+    # Spiral outward
+    for radius in range(1, 30):
+        for dx in range(-radius, radius + 1):
+            for dy in range(-radius, radius + 1):
+                if abs(dx) == radius or abs(dy) == radius:
+                    if (start_x + dx, start_y + dy) not in occupied:
+                        return start_x + dx, start_y + dy
+    return start_x, start_y  # fallback (shouldn't happen with < 60 rooms)
+
+
+# ── Update graph from turn data ───────────────────────────────────────────
+
+def update_room_map_graph(
+    campaign_state: dict[str, Any],
+    player_state: dict[str, Any],
+    *,
+    graph_key: str = "_room_map_graph",
+    turn_number: int = 0,
+    known_locations: dict[str, dict] | None = None,
+) -> dict:
+    """Extract room connectivity from player_state exits and update the map graph.
