@@ -304,3 +304,26 @@ def update_room_map_graph(
     # Ensure current room exists
     ensure_room(graph, current_slug, label=room_title or location, turn=turn_number)
 
+    # Process exits
+    exits = player_state.get("exits")
+    if not isinstance(exits, list):
+        exits = []
+
+    had_new_rooms = False
+    for ex in exits:
+        if isinstance(ex, dict):
+            target_loc = str(ex.get("location") or "").strip()
+            target_name = str(ex.get("name") or "").strip()
+            direction = str(ex.get("direction") or "").strip() or None
+            door = str(ex.get("door") or "").strip() or None
+            if not target_loc:
+                # Try to fuzzy match against known location cards
+                if target_name and known_locations:
+                    target_loc = _fuzzy_match_location(target_name, known_locations)
+                if not target_loc:
+                    continue
+            target_slug = slugify(target_loc)
+            if not target_slug or target_slug == current_slug:
+                continue
+            was_new_room = target_slug not in graph.get("rooms", {})
+            ensure_room(graph, target_slug, label=target_name or target_loc, turn=turn_number)
