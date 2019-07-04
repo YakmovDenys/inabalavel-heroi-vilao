@@ -281,3 +281,26 @@ def update_room_map_graph(
     known_locations: dict[str, dict] | None = None,
 ) -> dict:
     """Extract room connectivity from player_state exits and update the map graph.
+
+    Called after player_state_update is applied each turn. Modifies
+    campaign_state[graph_key] in place and returns the graph.
+    """
+    graph = campaign_state.get(graph_key)
+    if not isinstance(graph, dict):
+        graph = {"rooms": {}, "edges": [], "layout_version": 0}
+        campaign_state[graph_key] = graph
+
+    location = str(player_state.get("location") or "").strip()
+    room_title = str(player_state.get("room_title") or "").strip()
+    if not location:
+        location = slugify(room_title) if room_title else ""
+    if not location:
+        return graph
+
+    current_slug = slugify(location)
+    if not current_slug:
+        return graph
+
+    # Ensure current room exists
+    ensure_room(graph, current_slug, label=room_title or location, turn=turn_number)
+
