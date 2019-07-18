@@ -373,3 +373,26 @@ def _fuzzy_match_location(
     return ""
 
 
+# ── Building cluster detection ────────────────────────────────────────────
+
+_CLUSTER_STOP_WORDS = frozenset({
+    "the", "a", "an", "of", "in", "at", "to", "and", "or", "on", "by",
+})
+MIN_CLUSTER_SIZE = 3
+ENVELOPE_MARGIN = 2
+_ENVELOPE_BORDER_CHARS = frozenset("═║╔╗╚╝")
+
+
+def _tokenize_label(label: str) -> list[str]:
+    """Split a room label into word tokens (commas become spaces)."""
+    return [w for w in label.replace(",", " ").split() if w]
+
+
+def _extract_common_terms(
+    labels: dict[str, str],
+    min_count: int = MIN_CLUSTER_SIZE,
+) -> list[tuple[str, set[str]]]:
+    """Find terms shared by multiple room labels.
+
+    Returns ``[(term, set_of_slugs)]`` sorted by word-count desc then coverage
+    desc, so longer (more specific) terms come first.
