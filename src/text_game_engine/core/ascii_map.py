@@ -327,3 +327,26 @@ def update_room_map_graph(
                 continue
             was_new_room = target_slug not in graph.get("rooms", {})
             ensure_room(graph, target_slug, label=target_name or target_loc, turn=turn_number)
+            add_edge(graph, current_slug, target_slug, direction=direction, door_type=door)
+            if was_new_room:
+                had_new_rooms = True
+        elif isinstance(ex, str) and ex.strip():
+            # Plain string exit — try to match to known locations
+            if known_locations:
+                target_loc = _fuzzy_match_location(ex.strip(), known_locations)
+                if target_loc:
+                    target_slug = slugify(target_loc)
+                    if target_slug and target_slug != current_slug:
+                        was_new_room = target_slug not in graph.get("rooms", {})
+                        ensure_room(graph, target_slug, label=ex.strip(), turn=turn_number)
+                        add_edge(graph, current_slug, target_slug)
+                        if was_new_room:
+                            had_new_rooms = True
+
+    # Auto-layout if there are any unpositioned rooms
+    has_unpositioned = any(
+        not r.get("positioned") for r in graph.get("rooms", {}).values()
+    )
+    if has_unpositioned:
+        auto_layout(graph)
+
