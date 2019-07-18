@@ -350,3 +350,26 @@ def update_room_map_graph(
     if has_unpositioned:
         auto_layout(graph)
 
+    return graph
+
+
+def _fuzzy_match_location(
+    name: str,
+    known_locations: dict[str, dict],
+) -> str:
+    """Try to match an exit name to a known location card slug."""
+    name_lower = name.lower().strip()
+    name_slug = slugify(name)
+    # Direct slug match
+    if name_slug in known_locations:
+        return name_slug
+    # Match by display name
+    for slug, info in known_locations.items():
+        card_name = str(info.get("name") or info.get("label") or "").lower().strip()
+        if card_name == name_lower:
+            return slug
+        if name_slug == slugify(card_name):
+            return slug
+    return ""
+
+
