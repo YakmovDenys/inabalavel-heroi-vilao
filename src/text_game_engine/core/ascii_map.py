@@ -419,3 +419,26 @@ def _extract_common_terms(
         for term, slugs in term_to_slugs.items()
         if len(slugs) >= min_count
     ]
+    # Prefer longer phrases (more specific), then higher coverage
+    candidates.sort(key=lambda x: (len(x[0].split()), len(x[1])), reverse=True)
+    return candidates
+
+
+def detect_building_clusters(
+    rooms: dict[str, dict],
+    edges: list[dict],
+    min_cluster_size: int = MIN_CLUSTER_SIZE,
+) -> list[dict]:
+    """Detect groups of connected rooms that share a common building name.
+
+    Returns list of ``{"name": str, "rooms": set[str]}`` dicts.
+    Rooms whose *only* connections lead into an existing cluster are
+    absorbed even if they don't contain the building name in their label
+    (e.g. "Bedroom" connected only to rooms in the "Vana-Kalamaja" cluster).
+    """
+    if len(rooms) < min_cluster_size:
+        return []
+
+    labels = {slug: r.get("label") or slug for slug, r in rooms.items()}
+    common_terms = _extract_common_terms(labels, min_count=min_cluster_size)
+    if not common_terms:
