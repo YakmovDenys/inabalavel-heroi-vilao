@@ -396,3 +396,26 @@ def _extract_common_terms(
 
     Returns ``[(term, set_of_slugs)]`` sorted by word-count desc then coverage
     desc, so longer (more specific) terms come first.
+    """
+    from collections import defaultdict
+
+    term_to_slugs: dict[str, set[str]] = defaultdict(set)
+
+    for slug, label in labels.items():
+        tokens = _tokenize_label(label)
+        seen: set[str] = set()
+        for n in range(1, min(4, len(tokens) + 1)):
+            for i in range(len(tokens) - n + 1):
+                ngram = " ".join(tokens[i : i + n])
+                key = ngram.lower()
+                if n == 1 and key in _CLUSTER_STOP_WORDS:
+                    continue
+                if key not in seen:
+                    seen.add(key)
+                    term_to_slugs[ngram].add(slug)
+
+    candidates = [
+        (term, slugs)
+        for term, slugs in term_to_slugs.items()
+        if len(slugs) >= min_count
+    ]
