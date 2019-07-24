@@ -442,3 +442,26 @@ def detect_building_clusters(
     labels = {slug: r.get("label") or slug for slug, r in rooms.items()}
     common_terms = _extract_common_terms(labels, min_count=min_cluster_size)
     if not common_terms:
+        return []
+
+    # Build adjacency
+    adj: dict[str, set[str]] = {slug: set() for slug in rooms}
+    for e in edges:
+        a, b = e["from"], e["to"]
+        if a in adj and b in adj:
+            adj[a].add(b)
+            adj[b].add(a)
+
+    used: set[str] = set()
+    clusters: list[dict] = []
+
+    for term, matching_slugs in common_terms:
+        available = matching_slugs - used
+        if len(available) < min_cluster_size:
+            continue
+
+        # Connected components among matching rooms
+        remaining = set(available)
+        while remaining:
+            start = next(iter(remaining))
+            component: set[str] = set()
