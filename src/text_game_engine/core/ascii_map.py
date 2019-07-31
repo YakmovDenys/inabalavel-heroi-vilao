@@ -465,3 +465,26 @@ def detect_building_clusters(
         while remaining:
             start = next(iter(remaining))
             component: set[str] = set()
+            queue = [start]
+            while queue:
+                node = queue.pop(0)
+                if node in component:
+                    continue
+                component.add(node)
+                for nb in adj.get(node, set()):
+                    if nb in available and nb not in component:
+                        queue.append(nb)
+            remaining -= component
+
+            if len(component) < min_cluster_size:
+                continue
+
+            # Expand: include rooms connected *only* to this cluster
+            expanded = set(component)
+            changed = True
+            while changed:
+                changed = False
+                for slug in rooms:
+                    if slug in used or slug in expanded:
+                        continue
+                    nbs = adj.get(slug, set())
