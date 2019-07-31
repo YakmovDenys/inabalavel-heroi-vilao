@@ -488,3 +488,26 @@ def detect_building_clusters(
                     if slug in used or slug in expanded:
                         continue
                     nbs = adj.get(slug, set())
+                    if nbs and nbs.issubset(expanded):
+                        expanded.add(slug)
+                        changed = True
+
+            used.update(expanded)
+            clusters.append({"name": term, "rooms": expanded})
+
+    return clusters
+
+
+def _strip_building_name(label: str, building_name: str) -> str:
+    """Remove *building_name* from *label*, cleaning stray punctuation."""
+    result = re.sub(re.escape(building_name), "", label, flags=re.IGNORECASE).strip()
+    result = re.sub(r"^[\s,\-–—]+|[\s,\-–—]+$", "", result)
+    return result if result else label
+
+
+# ── ASCII Renderer ─────────────────────────────────────────────────────────
+
+def render_ascii_map(
+    graph: dict,
+    player_location: str,
+    other_players: list[dict] | None = None,
