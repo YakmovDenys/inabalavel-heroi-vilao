@@ -511,3 +511,26 @@ def render_ascii_map(
     graph: dict,
     player_location: str,
     other_players: list[dict] | None = None,
+    npcs: list[dict] | None = None,
+    viewport_center: str | None = None,
+) -> str:
+    """Render the room graph as compact ASCII art.
+
+    Args:
+        graph: The _room_map_graph dict with rooms and edges.
+        player_location: location_key slug of the viewing player.
+        other_players: list of {"marker": "A", "character_name": ...,
+                        "location_key": ...} dicts.
+        npcs: list of {"name": ..., "location_key": ...} dicts.
+        viewport_center: slug to center viewport on (defaults to player_location).
+
+    Returns:
+        ASCII art string.
+    """
+    rooms: dict[str, dict] = graph.get("rooms", {})
+    edges: list[dict] = graph.get("edges", [])
+
+    if not rooms:
+        return ""
+
+    # Ensure all rooms positioned
