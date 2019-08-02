@@ -534,3 +534,27 @@ def render_ascii_map(
         return ""
 
     # Ensure all rooms positioned
+    has_unpositioned = any(not r.get("positioned") for r in rooms.values())
+    if has_unpositioned:
+        auto_layout(graph)
+
+    other_players = other_players or []
+    npcs = npcs or []
+
+    # Build entity placement: slug -> list of marker strings
+    entity_map: dict[str, list[str]] = {}
+    player_slug = slugify(player_location)
+    entity_map.setdefault(player_slug, []).append("@")
+    for op in other_players:
+        loc = slugify(str(op.get("location_key") or ""))
+        marker = str(op.get("marker") or "?")
+        if loc:
+            entity_map.setdefault(loc, []).append(marker)
+
+    # Determine grid bounds of all positioned rooms
+    all_positioned = {
+        slug: r for slug, r in rooms.items()
+        if r.get("positioned") and r.get("x") is not None
+    }
+    if not all_positioned:
+        return ""
