@@ -581,3 +581,26 @@ def render_ascii_map(
             col_width = needed
     col_width = min(col_width, MAX_ROOM_WIDTH)
 
+    xs = [r["x"] for r in all_positioned.values()]
+    ys = [r["y"] for r in all_positioned.values()]
+    full_min_x, full_max_x = min(xs), max(xs)
+    full_min_y, full_max_y = min(ys), max(ys)
+
+    # Tentative margin for building envelopes
+    margin = ENVELOPE_MARGIN if clusters else 0
+
+    # Viewport: try to fit all rooms first, clip only if too large
+    grid_w_full = full_max_x - full_min_x + 1
+    grid_h_full = full_max_y - full_min_y + 1
+    cell_w = col_width + CONNECTOR_H_LEN
+    cell_h = DEFAULT_ROOM_HEIGHT + CONNECTOR_V_LEN
+    canvas_w_full = (
+        grid_w_full * col_width
+        + max(0, grid_w_full - 1) * CONNECTOR_H_LEN
+        + 2 * margin
+    )
+    canvas_h_full = (
+        grid_h_full * DEFAULT_ROOM_HEIGHT
+        + max(0, grid_h_full - 1) * CONNECTOR_V_LEN
+        + 2 * margin
+    )
