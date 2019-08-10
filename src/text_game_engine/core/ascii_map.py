@@ -558,3 +558,26 @@ def render_ascii_map(
     }
     if not all_positioned:
         return ""
+
+    # ── Building clusters ──
+    clusters = detect_building_clusters(rooms, edges)
+
+    # Compute display labels (strip building name within clusters)
+    display_labels: dict[str, str] = {}
+    for cluster in clusters:
+        for slug in cluster["rooms"]:
+            if slug in all_positioned:
+                original = all_positioned[slug].get("label") or slug
+                display_labels[slug] = _strip_building_name(original, cluster["name"])
+    for slug in all_positioned:
+        if slug not in display_labels:
+            display_labels[slug] = all_positioned[slug].get("label") or slug
+
+    # Compute uniform column width from display labels
+    col_width = MIN_ROOM_WIDTH
+    for label in display_labels.values():
+        needed = _label_width(label)
+        if needed > col_width:
+            col_width = needed
+    col_width = min(col_width, MAX_ROOM_WIDTH)
+
