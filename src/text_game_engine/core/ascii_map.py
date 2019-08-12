@@ -604,3 +604,26 @@ def render_ascii_map(
         + max(0, grid_h_full - 1) * CONNECTOR_V_LEN
         + 2 * margin
     )
+
+    if canvas_w_full <= MAX_COLS and canvas_h_full <= MAX_ROWS:
+        visible_rooms = dict(all_positioned)
+    else:
+        center = viewport_center or player_location
+        center_slug = slugify(center)
+        if center_slug in all_positioned:
+            cx = all_positioned[center_slug]["x"]
+            cy = all_positioned[center_slug]["y"]
+        else:
+            cx = (full_min_x + full_max_x) // 2
+            cy = (full_min_y + full_max_y) // 2
+
+        max_gx = max(1, MAX_COLS // cell_w)
+        max_gy = max(1, MAX_ROWS // cell_h)
+        half_gx = max_gx // 2
+        half_gy = max_gy // 2
+        view_x0 = cx - half_gx
+        view_x1 = cx + half_gx
+        view_y0 = cy - half_gy
+        view_y1 = cy + half_gy
+
+        visible_rooms = {
