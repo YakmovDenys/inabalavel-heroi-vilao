@@ -627,3 +627,26 @@ def render_ascii_map(
         view_y1 = cy + half_gy
 
         visible_rooms = {
+            slug: r for slug, r in all_positioned.items()
+            if view_x0 <= r["x"] <= view_x1
+            and view_y0 <= r["y"] <= view_y1
+        }
+        if not visible_rooms:
+            visible_rooms = dict(all_positioned)
+
+    # Determine which clusters have enough visible rooms for an envelope
+    visible_clusters: list[dict] = []
+    for cluster in clusters:
+        vis = [s for s in cluster["rooms"] if s in visible_rooms]
+        if len(vis) >= 2:
+            visible_clusters.append(cluster)
+
+    # Finalise margin (zero it if no visible envelopes)
+    margin = ENVELOPE_MARGIN if visible_clusters else 0
+
+    # Recompute bounds for visible rooms
+    xs = [r["x"] for r in visible_rooms.values()]
+    ys = [r["y"] for r in visible_rooms.values()]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+
