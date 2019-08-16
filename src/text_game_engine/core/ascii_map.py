@@ -650,3 +650,26 @@ def render_ascii_map(
     min_x, max_x = min(xs), max(xs)
     min_y, max_y = min(ys), max(ys)
 
+    # Canvas dimensions (with margin for envelopes)
+    grid_w = max_x - min_x + 1
+    grid_h = max_y - min_y + 1
+    canvas_w = (
+        grid_w * col_width
+        + (grid_w - 1) * CONNECTOR_H_LEN
+        + 2 * margin
+    )
+    canvas_h = (
+        grid_h * DEFAULT_ROOM_HEIGHT
+        + (grid_h - 1) * CONNECTOR_V_LEN
+        + 2 * margin
+    )
+
+    canvas: list[list[str]] = [[" "] * canvas_w for _ in range(canvas_h)]
+
+    def _room_pixel(gx: int, gy: int) -> tuple[int, int]:
+        """Grid coord -> top-left pixel on canvas."""
+        px = margin + (gx - min_x) * (col_width + CONNECTOR_H_LEN)
+        py = margin + (gy - min_y) * (DEFAULT_ROOM_HEIGHT + CONNECTOR_V_LEN)
+        return px, py
+
+    # Build set of occupied pixel rectangles for collision avoidance
