@@ -696,3 +696,26 @@ def render_ascii_map(
             max(pxs) + 1,
             max(pys) + 1,
             cluster["name"],
+        )
+
+    # ── Draw rooms (uniform col_width, display labels) ──
+    visible_set = set(visible_rooms.keys())
+    for slug, room in visible_rooms.items():
+        rh = room.get("height") or DEFAULT_ROOM_HEIGHT
+        px, py = _room_pixel(room["x"], room["y"])
+        label = display_labels.get(slug, room.get("label") or slug)
+        _draw_room_box(canvas, px, py, col_width, rh, label, entity_map.get(slug))
+
+    # ── Draw connectors ──
+    passthrough = _ENVELOPE_BORDER_CHARS if visible_clusters else None
+    for edge in edges:
+        a, b = edge["from"], edge["to"]
+        if a not in visible_set or b not in visible_set:
+            continue
+        ra, rb = visible_rooms[a], visible_rooms[b]
+        door_type = edge.get("door_type") or "open"
+        rh_a = ra.get("height") or DEFAULT_ROOM_HEIGHT
+        rh_b = rb.get("height") or DEFAULT_ROOM_HEIGHT
+        _draw_connector(
+            canvas,
+            _room_pixel(ra["x"], ra["y"]),
