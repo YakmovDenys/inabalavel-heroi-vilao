@@ -673,3 +673,26 @@ def render_ascii_map(
         return px, py
 
     # Build set of occupied pixel rectangles for collision avoidance
+    room_rects: list[tuple[int, int, int, int]] = []  # (x0, y0, x1, y1) inclusive
+    for slug, room in visible_rooms.items():
+        px, py = _room_pixel(room["x"], room["y"])
+        rh = room.get("height") or DEFAULT_ROOM_HEIGHT
+        room_rects.append((px, py, px + col_width - 1, py + rh - 1))
+
+    # ── Draw building envelopes (first, so rooms & connectors overlay) ──
+    for cluster in visible_clusters:
+        vis_slugs = [s for s in cluster["rooms"] if s in visible_rooms]
+        pxs: list[int] = []
+        pys: list[int] = []
+        for slug in vis_slugs:
+            px, py = _room_pixel(visible_rooms[slug]["x"], visible_rooms[slug]["y"])
+            rh = visible_rooms[slug].get("height") or DEFAULT_ROOM_HEIGHT
+            pxs.extend([px, px + col_width - 1])
+            pys.extend([py, py + rh - 1])
+        _draw_building_envelope(
+            canvas,
+            min(pxs) - 1,
+            min(pys) - 1,
+            max(pxs) + 1,
+            max(pys) + 1,
+            cluster["name"],
