@@ -742,3 +742,26 @@ def render_ascii_map(
     map_lines.append("Legend:")
     map_lines.append("  @ You")
     for op in other_players:
+        marker = str(op.get("marker") or "?")
+        name = str(op.get("character_name") or op.get("user_id") or "Unknown")
+        loc_display = str(op.get("location_display") or op.get("location_key") or "?")
+        map_lines.append(f"  {marker} {name} - {loc_display}")
+
+    return "\n".join(map_lines)
+
+
+def _draw_room_box(
+    canvas: list[list[str]],
+    px: int,
+    py: int,
+    width: int,
+    height: int,
+    label: str,
+    entities: list[str] | None = None,
+) -> None:
+    """Draw a room box at pixel position (px, py) on the canvas."""
+    canvas_h = len(canvas)
+    canvas_w = len(canvas[0]) if canvas else 0
+
+    def _put(x: int, y: int, ch: str) -> None:
+        if 0 <= y < canvas_h and 0 <= x < canvas_w:
