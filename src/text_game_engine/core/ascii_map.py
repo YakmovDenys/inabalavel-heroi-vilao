@@ -719,3 +719,26 @@ def render_ascii_map(
         _draw_connector(
             canvas,
             _room_pixel(ra["x"], ra["y"]),
+            (col_width, rh_a),
+            _room_pixel(rb["x"], rb["y"]),
+            (col_width, rh_b),
+            door_type,
+            room_rects,
+            passthrough_chars=passthrough,
+        )
+
+    # Convert canvas to string, trim trailing whitespace
+    map_lines = []
+    for row in canvas:
+        line = "".join(row).rstrip()
+        map_lines.append(line)
+    while map_lines and not map_lines[-1].strip():
+        map_lines.pop()
+    while map_lines and not map_lines[0].strip():
+        map_lines.pop(0)
+
+    # Append legend
+    map_lines.append("")
+    map_lines.append("Legend:")
+    map_lines.append("  @ You")
+    for op in other_players:
