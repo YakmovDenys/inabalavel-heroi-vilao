@@ -765,3 +765,26 @@ def _draw_room_box(
 
     def _put(x: int, y: int, ch: str) -> None:
         if 0 <= y < canvas_h and 0 <= x < canvas_w:
+            canvas[y][x] = ch
+
+    # Top border
+    for x in range(px, px + width):
+        if x == px or x == px + width - 1:
+            _put(x, py, "+")
+        else:
+            _put(x, py, "-")
+
+    # Bottom border
+    for x in range(px, px + width):
+        if x == px or x == px + width - 1:
+            _put(x, py + height - 1, "+")
+        else:
+            _put(x, py + height - 1, "-")
+
+    # Side borders and interior fill
+    for y in range(py + 1, py + height - 1):
+        _put(px, y, "|")
+        _put(px + width - 1, y, "|")
+        for x in range(px + 1, px + width - 1):
+            _put(x, y, " ")
+
