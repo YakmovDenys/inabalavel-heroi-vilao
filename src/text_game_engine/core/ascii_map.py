@@ -811,3 +811,26 @@ def _draw_building_envelope(
     x0: int,
     y0: int,
     x1: int,
+    y1: int,
+    building_name: str,
+) -> None:
+    """Draw a building envelope (double-line border with centred title)."""
+    canvas_h = len(canvas)
+    canvas_w = len(canvas[0]) if canvas else 0
+
+    def _put(x: int, y: int, ch: str) -> None:
+        if 0 <= y < canvas_h and 0 <= x < canvas_w:
+            canvas[y][x] = ch
+
+    # Corners
+    _put(x0, y0, "╔")
+    _put(x1, y0, "╗")
+    _put(x0, y1, "╚")
+    _put(x1, y1, "╝")
+
+    # Top border with centred title
+    border_inner = x1 - x0 - 1
+    title = f"[ {building_name} ]"
+    if len(title) > border_inner:
+        title = f"[{building_name[: border_inner - 2]}]"
+    if len(title) > border_inner:
