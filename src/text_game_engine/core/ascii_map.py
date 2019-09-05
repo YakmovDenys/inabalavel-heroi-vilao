@@ -788,3 +788,26 @@ def _draw_room_box(
         for x in range(px + 1, px + width - 1):
             _put(x, y, " ")
 
+    # Label on first interior line, centered
+    inner_w = width - 2
+    truncated = label[:inner_w]
+    pad_left = (inner_w - len(truncated)) // 2
+    for i, ch in enumerate(truncated):
+        _put(px + 1 + pad_left + i, py + 1, ch)
+
+    # Entity markers on the middle interior line
+    if entities:
+        mid_y = py + (height // 2)
+        if mid_y == py + 1:
+            mid_y = py + 2 if height > 3 else py + 1  # avoid overwriting label
+        marker_str = " ".join(entities[:6])  # cap at 6 markers
+        pad_left = max(0, (inner_w - len(marker_str)) // 2)
+        for i, ch in enumerate(marker_str):
+            _put(px + 1 + pad_left + i, mid_y, ch)
+
+
+def _draw_building_envelope(
+    canvas: list[list[str]],
+    x0: int,
+    y0: int,
+    x1: int,
