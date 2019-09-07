@@ -834,3 +834,27 @@ def _draw_building_envelope(
     if len(title) > border_inner:
         title = f"[{building_name[: border_inner - 2]}]"
     if len(title) > border_inner:
+        title = ""
+    pad = max(0, (border_inner - len(title)) // 2)
+    for i in range(border_inner):
+        x = x0 + 1 + i
+        if title and pad <= i < pad + len(title):
+            _put(x, y0, title[i - pad])
+        else:
+            _put(x, y0, "═")
+
+    # Bottom border
+    for x in range(x0 + 1, x1):
+        _put(x, y1, "═")
+
+    # Side borders
+    for y in range(y0 + 1, y1):
+        _put(x0, y, "║")
+        _put(x1, y, "║")
+
+
+def _point_in_any_room(
+    x: int,
+    y: int,
+    room_rects: list[tuple[int, int, int, int]],
+) -> bool:
