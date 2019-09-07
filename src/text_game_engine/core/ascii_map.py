@@ -858,3 +858,26 @@ def _point_in_any_room(
     y: int,
     room_rects: list[tuple[int, int, int, int]],
 ) -> bool:
+    """Check if a pixel coordinate falls inside any room rectangle."""
+    for x0, y0, x1, y1 in room_rects:
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            return True
+    return False
+
+
+def _draw_connector(
+    canvas: list[list[str]],
+    pos_a: tuple[int, int],
+    size_a: tuple[int, int],
+    pos_b: tuple[int, int],
+    size_b: tuple[int, int],
+    door_type: str,
+    room_rects: list[tuple[int, int, int, int]],
+    passthrough_chars: frozenset[str] | None = None,
+) -> None:
+    """Draw a connector between two rooms, avoiding room interiors.
+
+    *passthrough_chars*, when provided, lists characters that connectors may
+    overwrite (e.g. building-envelope border chars).
+    """
+    canvas_h = len(canvas)
