@@ -67,3 +67,21 @@ async def extract_attachment_text(
             txt_att = att
             break
     if txt_att is None:
+        return None
+
+    if txt_att.size and txt_att.size > cfg.attachment_max_bytes:
+        size_kb = txt_att.size // 1024
+        limit_kb = cfg.attachment_max_bytes // 1024
+        return f"ERROR:File too large ({size_kb}KB, limit {limit_kb}KB)"
+
+    try:
+        raw = await txt_att.read()
+    except Exception as exc:
+        log.warning("Attachment read failed: %s", exc)
+        return "ERROR:Could not read attached `.txt` file. Please re-upload and try again."
+    if not raw:
+        return "ERROR:Attached `.txt` file is empty."
+
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
