@@ -102,3 +102,20 @@ async def extract_attachment_texts(
     if not attachments:
         return []
 
+    out: list[tuple[AttachmentLike, str | None]] = []
+    for att in attachments:
+        if not getattr(att, "filename", None):
+            continue
+        filename = str(att.filename or "").lower()
+        if not filename.endswith(".txt"):
+            continue
+
+        if att.size and att.size > cfg.attachment_max_bytes:
+            size_kb = att.size // 1024
+            limit_kb = cfg.attachment_max_bytes // 1024
+            out.append(
+                (
+                    att,
+                    f"ERROR:File too large ({size_kb}KB, limit {limit_kb}KB)",
+                )
+            )
