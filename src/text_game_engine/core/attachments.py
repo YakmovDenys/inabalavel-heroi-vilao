@@ -119,3 +119,21 @@ async def extract_attachment_texts(
                     f"ERROR:File too large ({size_kb}KB, limit {limit_kb}KB)",
                 )
             )
+            continue
+        try:
+            raw = await att.read()
+        except Exception as exc:
+            log.warning("Attachment read failed: %s", exc)
+            out.append(
+                (
+                    att,
+                    "ERROR:Could not read attached `.txt` file. Please re-upload and try again.",
+                )
+            )
+            continue
+
+        if not raw:
+            out.append((att, "ERROR:Attached `.txt` file is empty."))
+            continue
+
+        try:
