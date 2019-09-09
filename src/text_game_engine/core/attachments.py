@@ -85,3 +85,20 @@ async def extract_attachment_text(
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
+        text = raw.decode("latin-1")
+    text = text.strip()
+    return text if text else "ERROR:Attached `.txt` file is empty."
+
+
+async def extract_attachment_texts(
+    attachments: Sequence[AttachmentLike] | None,
+    *,
+    config: AttachmentProcessingConfig | None = None,
+    logger: logging.Logger | None = None,
+) -> list[tuple[AttachmentLike, str | None]]:
+    """Return text/errored status for each ``.txt`` attachment, preserving order."""
+    cfg = config or AttachmentProcessingConfig()
+    log = logger or logging.getLogger(__name__)
+    if not attachments:
+        return []
+
