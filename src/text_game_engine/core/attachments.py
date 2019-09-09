@@ -137,3 +137,20 @@ async def extract_attachment_texts(
             continue
 
         try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("latin-1")
+        text = text.strip()
+        out.append((att, text if text else "ERROR:Attached `.txt` file is empty."))
+
+    return out
+
+
+class AttachmentTextProcessor:
+    """Token-aware text chunking/summarization utility.
+
+    Mirrors the original Game attachment summarization flow and constants.
+    """
+
+    def __init__(
+        self,
