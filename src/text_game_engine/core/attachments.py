@@ -50,3 +50,20 @@ async def extract_attachment_text(
     *,
     config: AttachmentProcessingConfig | None = None,
     logger: logging.Logger | None = None,
+) -> Optional[str]:
+    """Return text from first ``.txt`` attachment, error string, or ``None``.
+
+    Returns ``ERROR:File too large (...)`` on size violation to preserve
+    existing call-site behavior from the original Game emulator.
+    """
+    cfg = config or AttachmentProcessingConfig()
+    log = logger or logging.getLogger(__name__)
+    if not attachments:
+        return None
+
+    txt_att = None
+    for att in attachments:
+        if att.filename and att.filename.lower().endswith(".txt"):
+            txt_att = att
+            break
+    if txt_att is None:
