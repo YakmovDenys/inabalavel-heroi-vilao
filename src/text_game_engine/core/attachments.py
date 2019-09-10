@@ -188,3 +188,21 @@ class AttachmentTextProcessor:
         current: list[str] = []
 
         def flush_current() -> None:
+            if not current:
+                return
+            block = "\n".join(current).strip()
+            current.clear()
+            if block:
+                blocks.append(block)
+
+        for raw_line in lines:
+            line = raw_line.rstrip()
+            stripped = line.strip()
+            if not stripped:
+                flush_current()
+                continue
+            if self._is_header_line(line):
+                flush_current()
+                blocks.append(stripped)
+                continue
+            if self._is_indented_line(raw_line):
