@@ -206,3 +206,20 @@ class AttachmentTextProcessor:
                 blocks.append(stripped)
                 continue
             if self._is_indented_line(raw_line):
+                flush_current()
+                blocks.append(line)
+                continue
+            current.append(line)
+        flush_current()
+        return blocks or [clean]
+
+    def _hard_wrap_text(self, text: str, target_tokens: int) -> list[str]:
+        clean = str(text or "").strip()
+        if not clean:
+            return []
+        chars_per_tok = max(len(clean) / max(self._token_count(clean), 1), 1.0)
+        target_chars = max(512, int(target_tokens * chars_per_tok))
+        out: list[str] = []
+        start = 0
+        length = len(clean)
+        while start < length:
