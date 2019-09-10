@@ -154,3 +154,20 @@ class AttachmentTextProcessor:
 
     def __init__(
         self,
+        completion: TextCompletionPort,
+        *,
+        token_count: Callable[[str], int] = glm_token_count,
+        config: AttachmentProcessingConfig | None = None,
+        logger: logging.Logger | None = None,
+    ):
+        self._completion = completion
+        self._token_count = token_count
+        self._config = config or AttachmentProcessingConfig()
+        self._logger = logger or logging.getLogger(__name__)
+
+    @staticmethod
+    def _is_header_line(line: str) -> bool:
+        stripped = str(line or "").strip()
+        if not stripped:
+            return False
+        if re.match(r"^#{1,6}\s+\S", stripped):
