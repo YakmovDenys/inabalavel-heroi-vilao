@@ -171,3 +171,20 @@ class AttachmentTextProcessor:
         if not stripped:
             return False
         if re.match(r"^#{1,6}\s+\S", stripped):
+            return True
+        return bool(re.match(r"^[A-Z0-9][A-Z0-9 _/\-()&'.]{1,80}:\s*$", stripped))
+
+    @staticmethod
+    def _is_indented_line(line: str) -> bool:
+        raw = str(line or "").rstrip("\n")
+        return bool(re.match(r"^(?:\t+|\s{4,})\S", raw))
+
+    def _split_structural_blocks(self, text: str) -> list[str]:
+        clean = str(text or "").strip()
+        if not clean:
+            return []
+        lines = clean.splitlines()
+        blocks: list[str] = []
+        current: list[str] = []
+
+        def flush_current() -> None:
