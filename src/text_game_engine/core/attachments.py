@@ -223,3 +223,20 @@ class AttachmentTextProcessor:
         start = 0
         length = len(clean)
         while start < length:
+            end = min(length, start + target_chars)
+            if end < length:
+                window = clean[start:end]
+                breakpoints = [
+                    window.rfind("\n\n"),
+                    window.rfind("\n"),
+                    window.rfind("    "),
+                    window.rfind("\t"),
+                    window.rfind(" "),
+                ]
+                best_break = max(breakpoints)
+                if best_break > max(256, target_chars // 3):
+                    end = start + best_break
+            piece = clean[start:end].strip()
+            if piece:
+                out.append(piece)
+            start = max(end, start + 1)
