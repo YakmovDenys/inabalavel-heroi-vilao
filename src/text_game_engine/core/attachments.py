@@ -240,3 +240,21 @@ class AttachmentTextProcessor:
             if piece:
                 out.append(piece)
             start = max(end, start + 1)
+            while start < length and clean[start].isspace():
+                start += 1
+        return out
+
+    def _pack_token_bounded_chunks(
+        self,
+        segments: Sequence[str],
+        *,
+        target_chunk_tokens: int,
+    ) -> list[str]:
+        packed: list[str] = []
+        current: list[str] = []
+
+        def flush_current() -> None:
+            if not current:
+                return
+            block = "\n\n".join(current).strip()
+            current.clear()
