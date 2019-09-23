@@ -258,3 +258,20 @@ class AttachmentTextProcessor:
                 return
             block = "\n\n".join(current).strip()
             current.clear()
+            if block:
+                packed.append(block)
+
+        for segment in segments:
+            piece = str(segment or "").strip()
+            if not piece:
+                continue
+            piece_tokens = self._token_count(piece)
+            if piece_tokens > target_chunk_tokens:
+                flush_current()
+                packed.extend(self._hard_wrap_text(piece, target_chunk_tokens))
+                continue
+            if not current:
+                current.append(piece)
+                continue
+            candidate = "\n\n".join([*current, piece]).strip()
+            if self._token_count(candidate) <= target_chunk_tokens:
