@@ -309,3 +309,21 @@ class AttachmentTextProcessor:
             return ""
         chunks, _, _, _, _ = self._chunk_text(clean)
         if not chunks:
+            return ""
+        selected = chunks[:6]
+        lines = ["Fallback extraction from uploaded source text (automated summary failed):"]
+        for idx, chunk in enumerate(selected, start=1):
+            snippet = " ".join(str(chunk or "").split())
+            if len(snippet) > 1200:
+                snippet = snippet[:1200].rsplit(" ", 1)[0].strip() + "..."
+            lines.append(f"[Excerpt {idx}/{len(selected)}] {snippet}")
+        result = "\n\n".join(lines).strip()
+        if len(result) > 9000:
+            result = result[:9000].rsplit(" ", 1)[0].strip() + "..."
+        return result
+
+    async def summarise_long_text(
+        self,
+        text: str,
+        *,
+        progress: ProgressCallback | None = None,
