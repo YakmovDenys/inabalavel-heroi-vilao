@@ -292,3 +292,20 @@ class AttachmentTextProcessor:
             max(1, int(cfg.attachment_chunk_tokens)),
             total_tokens // max(1, int(cfg.attachment_max_chunks)),
         )
+        chars_per_tok = len(clean) / max(total_tokens, 1)
+        chunk_char_target = max(1, int(target_chunk_tokens * chars_per_tok))
+        structural_blocks = self._split_structural_blocks(clean)
+        chunks = self._pack_token_bounded_chunks(
+            structural_blocks,
+            target_chunk_tokens=target_chunk_tokens,
+        )
+        if not chunks:
+            chunks = self._hard_wrap_text(clean, target_chunk_tokens)
+        return chunks, total_tokens, target_chunk_tokens, chars_per_tok, chunk_char_target
+
+    def _fallback_summary(self, text: str) -> str:
+        clean = str(text or "").strip()
+        if not clean:
+            return ""
+        chunks, _, _, _, _ = self._chunk_text(clean)
+        if not chunks:
