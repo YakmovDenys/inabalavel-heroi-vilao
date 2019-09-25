@@ -275,3 +275,20 @@ class AttachmentTextProcessor:
                 continue
             candidate = "\n\n".join([*current, piece]).strip()
             if self._token_count(candidate) <= target_chunk_tokens:
+                current.append(piece)
+                continue
+            flush_current()
+            current.append(piece)
+        flush_current()
+        return packed
+
+    def _chunk_text(self, text: str) -> tuple[list[str], int, int, float, int]:
+        clean = str(text or "").strip()
+        if not clean:
+            return [], 0, 0, 0.0, 0
+        cfg = self._config
+        total_tokens = self._token_count(clean)
+        target_chunk_tokens = max(
+            max(1, int(cfg.attachment_chunk_tokens)),
+            total_tokens // max(1, int(cfg.attachment_max_chunks)),
+        )
