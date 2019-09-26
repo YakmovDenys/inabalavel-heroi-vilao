@@ -327,3 +327,20 @@ class AttachmentTextProcessor:
         text: str,
         *,
         progress: ProgressCallback | None = None,
+        summary_instructions: str | None = None,
+    ) -> str:
+        cfg = self._config
+        budget_tokens = (
+            cfg.attachment_model_ctx_tokens
+            - cfg.attachment_prompt_overhead_tokens
+            - cfg.attachment_response_reserve_tokens
+        )
+        min_chunk_tokens = cfg.attachment_chunk_tokens
+        max_parallel = cfg.attachment_max_parallel
+        guard = cfg.attachment_guard_token
+
+        total_tokens = self._token_count(text)
+        chunks, _, target_chunk_tokens, chars_per_tok, chunk_char_target = self._chunk_text(
+            text
+        )
+
