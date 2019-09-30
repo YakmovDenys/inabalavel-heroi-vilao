@@ -344,3 +344,20 @@ class AttachmentTextProcessor:
             text
         )
 
+        if not chunks:
+            return ""
+
+        if len(chunks) == 1 and self._token_count(chunks[0]) <= budget_tokens:
+            return chunks[0]
+
+        total = len(chunks)
+        self._logger.info(
+            "ATTACHMENT SUMMARISE text_len=%s total_tokens=%s chunk_char_target=%s total_chunks=%s",
+            len(text),
+            total_tokens,
+            chunk_char_target,
+            total,
+        )
+        await self._notify(progress, f"Summarising uploaded file... [0/{total}]")
+
+        summary_max_tokens = min(
