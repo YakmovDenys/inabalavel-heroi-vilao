@@ -379,3 +379,20 @@ class AttachmentTextProcessor:
 
         async def _summarise_chunk(chunk_text: str) -> str:
             try:
+                result = await self._completion.complete(
+                    summarise_system,
+                    chunk_text,
+                    max_tokens=summary_max_tokens,
+                    temperature=0.3,
+                )
+                result = (result or "").strip()
+                if guard not in result:
+                    self._logger.warning("Guard token missing, retrying chunk")
+                    result = await self._completion.complete(
+                        summarise_system,
+                        chunk_text,
+                        max_tokens=summary_max_tokens,
+                        temperature=0.3,
+                    )
+                    result = (result or "").strip()
+                    if guard not in result:
