@@ -361,3 +361,21 @@ class AttachmentTextProcessor:
         await self._notify(progress, f"Summarising uploaded file... [0/{total}]")
 
         summary_max_tokens = min(
+            cfg.attachment_summary_max_tokens,
+            max(8_000, target_chunk_tokens // 2),
+        )
+        instruction_text = " ".join(str(summary_instructions or "").strip().split())[:600]
+        summarise_system = (
+            "Summarise the following text passage for a text-adventure campaign. "
+            "Preserve all character names, plot points, locations, and key events. "
+            f"Be detailed but concise. End with the exact line: {guard}"
+        )
+        if instruction_text:
+            summarise_system = (
+                f"{summarise_system}\n"
+                "Additional user instruction for this summary:\n"
+                f"{instruction_text}"
+            )
+
+        async def _summarise_chunk(chunk_text: str) -> str:
+            try:
