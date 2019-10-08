@@ -396,3 +396,20 @@ class AttachmentTextProcessor:
                     )
                     result = (result or "").strip()
                     if guard not in result:
+                        self._logger.warning("Guard token still missing, accepting as-is")
+                return result.replace(guard, "").strip()
+            except Exception as exc:
+                self._logger.warning("Chunk summarisation failed: %s", exc)
+                return ""
+
+        summaries: list[str] = []
+        processed = 0
+        for batch_start in range(0, total, max_parallel):
+            batch = chunks[batch_start : batch_start + max_parallel]
+            tasks = [_summarise_chunk(chunk) for chunk in batch]
+            results = await asyncio.gather(*tasks)
+            summaries.extend(results)
+            processed += len(batch)
+            await self._notify(progress, f"Summarising uploaded file... [{processed}/{total}]")
+
+        summaries = [summary for summary in summaries if summary]
