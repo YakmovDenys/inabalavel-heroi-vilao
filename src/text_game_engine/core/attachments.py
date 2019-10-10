@@ -413,3 +413,20 @@ class AttachmentTextProcessor:
             await self._notify(progress, f"Summarising uploaded file... [{processed}/{total}]")
 
         summaries = [summary for summary in summaries if summary]
+        if not summaries:
+            self._logger.error("All chunk summaries failed")
+            fallback = self._fallback_summary(text)
+            if fallback:
+                self._logger.warning(
+                    "ATTACHMENT SUMMARY FALLBACK text_len=%s fallback_chars=%s",
+                    len(text),
+                    len(fallback),
+                )
+            if fallback:
+                await self._notify(progress, "Summary model failed - using direct source excerpts fallback.")
+            else:
+                await self._notify(progress, "Summary failed - continuing without attachment.")
+            return fallback
+
+        joined = "\n\n".join(summaries)
+        joined_tokens = self._token_count(joined)
