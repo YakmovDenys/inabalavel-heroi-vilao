@@ -430,3 +430,21 @@ class AttachmentTextProcessor:
 
         joined = "\n\n".join(summaries)
         joined_tokens = self._token_count(joined)
+        if joined_tokens <= budget_tokens:
+            self._logger.info(
+                "ATTACHMENT SUMMARY DONE tokens=%s chars=%s (within budget)",
+                joined_tokens,
+                len(joined),
+            )
+            file_kb = len(text) // 1024
+            await self._notify(progress, f"Summary complete. ({joined_tokens} tokens from {file_kb}KB file)")
+            return joined
+
+        num_summaries = len(summaries)
+        target_tokens_per = budget_tokens // num_summaries
+        target_chars_per = int(target_tokens_per * chars_per_tok)
+
+        summary_tok_counts = [self._token_count(summary) for summary in summaries]
+        indexed = sorted(
+            enumerate(summaries),
+            key=lambda pair: summary_tok_counts[pair[0]],
