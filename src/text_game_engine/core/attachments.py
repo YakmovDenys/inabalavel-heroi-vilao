@@ -448,3 +448,20 @@ class AttachmentTextProcessor:
         indexed = sorted(
             enumerate(summaries),
             key=lambda pair: summary_tok_counts[pair[0]],
+            reverse=True,
+        )
+        to_condense = [
+            (index, summary)
+            for index, summary in indexed
+            if summary_tok_counts[index] > target_tokens_per
+        ]
+
+        if to_condense:
+            condense_total = len(to_condense)
+            condense_done = 0
+            await self._notify(progress, f"Condensing summaries... [0/{condense_total}]")
+
+            async def _condense(index: int, summary_text: str) -> tuple[int, str]:
+                condense_system = (
+                    f"Condense this summary to roughly {target_tokens_per} tokens "
+                    f"(~{target_chars_per} characters) "
