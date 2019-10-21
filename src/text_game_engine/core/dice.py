@@ -4,3 +4,8 @@ from __future__ import annotations
 
 import random
 
+from .types import DiceCheckOutcome, DiceCheckRequest, DiceCheckResult
+
+
+def roll_d20() -> int:
+    """Roll a single d20."""
