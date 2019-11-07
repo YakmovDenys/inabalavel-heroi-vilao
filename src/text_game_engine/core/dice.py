@@ -9,3 +9,8 @@ from .types import DiceCheckOutcome, DiceCheckRequest, DiceCheckResult
 
 def roll_d20() -> int:
     """Roll a single d20."""
+    return random.randint(1, 20)
+
+
+def roll(sides: int = 20, count: int = 1) -> list[int]:
+    """Roll *count* dice with *sides* sides each."""
