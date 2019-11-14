@@ -14,3 +14,8 @@ def roll_d20() -> int:
 
 def roll(sides: int = 20, count: int = 1) -> list[int]:
     """Roll *count* dice with *sides* sides each."""
+    return [random.randint(1, sides) for _ in range(count)]
+
+
+def attribute_modifier(attribute_value: int) -> int:
+    """Return the modifier for an attribute value.
