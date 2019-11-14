@@ -19,3 +19,7 @@ def roll(sides: int = 20, count: int = 1) -> list[int]:
 
 def attribute_modifier(attribute_value: int) -> int:
     """Return the modifier for an attribute value.
+
+    The attribute IS the bonus — a strength of 3 gives +3.
+    """
+    return max(0, int(attribute_value))
