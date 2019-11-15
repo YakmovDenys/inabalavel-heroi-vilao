@@ -28,3 +28,8 @@ def attribute_modifier(attribute_value: int) -> int:
 def skill_check(attribute_value: int, dc: int) -> DiceCheckResult:
     """Perform a d20 skill check against *dc* using *attribute_value* as modifier."""
     die = roll_d20()
+    mod = attribute_modifier(attribute_value)
+    total = die + mod
+    return DiceCheckResult(
+        attribute="",
+        attribute_value=attribute_value,
