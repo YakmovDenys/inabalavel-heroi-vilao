@@ -23,3 +23,8 @@ def attribute_modifier(attribute_value: int) -> int:
     The attribute IS the bonus — a strength of 3 gives +3.
     """
     return max(0, int(attribute_value))
+
+
+def skill_check(attribute_value: int, dc: int) -> DiceCheckResult:
+    """Perform a d20 skill check against *dc* using *attribute_value* as modifier."""
+    die = roll_d20()
