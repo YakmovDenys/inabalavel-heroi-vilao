@@ -37,3 +37,8 @@ def skill_check(attribute_value: int, dc: int) -> DiceCheckResult:
         roll=die,
         modifier=mod,
         total=total,
+        success=total >= dc,
+        context="",
+    )
+
+
