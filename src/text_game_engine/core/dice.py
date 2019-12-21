@@ -33,3 +33,7 @@ def skill_check(attribute_value: int, dc: int) -> DiceCheckResult:
     return DiceCheckResult(
         attribute="",
         attribute_value=attribute_value,
+        dc=dc,
+        roll=die,
+        modifier=mod,
+        total=total,
