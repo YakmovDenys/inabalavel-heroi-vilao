@@ -47,3 +47,8 @@ def resolve_dice_check(
     player_attributes: dict[str, int],
 ) -> tuple[DiceCheckResult, DiceCheckOutcome]:
     """Roll against *request*, selecting the success/failure outcome."""
+    attr_val = int(player_attributes.get(request.attribute, 0) or 0)
+    result = skill_check(attr_val, request.dc)
+    result.attribute = request.attribute
+    result.context = request.context
+    outcome = request.on_success if result.success else request.on_failure
