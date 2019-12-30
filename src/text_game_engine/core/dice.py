@@ -42,3 +42,8 @@ def skill_check(attribute_value: int, dc: int) -> DiceCheckResult:
     )
 
 
+def resolve_dice_check(
+    request: DiceCheckRequest,
+    player_attributes: dict[str, int],
+) -> tuple[DiceCheckResult, DiceCheckOutcome]:
+    """Roll against *request*, selecting the success/failure outcome."""
