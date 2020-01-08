@@ -52,3 +52,7 @@ def resolve_dice_check(
     result.attribute = request.attribute
     result.context = request.context
     outcome = request.on_success if result.success else request.on_failure
+    return result, outcome
+
+
+def format_dice_result(result: DiceCheckResult) -> str:
