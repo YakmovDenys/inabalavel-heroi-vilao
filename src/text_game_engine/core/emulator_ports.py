@@ -20,3 +20,12 @@ class TimerEffectsPort(Protocol):
         self,
         channel_id: str,
         message_id: str,
+        replacement: str,
+    ) -> None:
+        ...
+
+    async def emit_timed_event(
+        self,
+        campaign_id: str,
+        channel_id: str,
+        actor_id: str | None,
