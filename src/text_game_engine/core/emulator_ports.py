@@ -12,3 +12,11 @@ class TextCompletionPort(Protocol):
         temperature: float = 0.8,
         max_tokens: int = 2048,
     ) -> str | None:
+        ...
+
+
+class TimerEffectsPort(Protocol):
+    async def edit_timer_line(
+        self,
+        channel_id: str,
+        message_id: str,
