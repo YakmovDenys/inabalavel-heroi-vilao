@@ -38,3 +38,12 @@ class MemorySearchPort(Protocol):
     def search(
         self,
         query: str,
+        campaign_id: str,
+        top_k: int = 5,
+    ) -> list[tuple[int, str, str, float]]:
+        ...
+
+    def delete_turns_after(self, campaign_id: str, turn_id: int) -> int:
+        ...
+
+    def list_terms(
