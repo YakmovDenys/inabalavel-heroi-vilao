@@ -29,3 +29,12 @@ class TimerEffectsPort(Protocol):
         campaign_id: str,
         channel_id: str,
         actor_id: str | None,
+        narration: str,
+    ) -> None:
+        ...
+
+
+class MemorySearchPort(Protocol):
+    def search(
+        self,
+        query: str,
