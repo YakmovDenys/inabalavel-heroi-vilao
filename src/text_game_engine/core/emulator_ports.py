@@ -47,3 +47,12 @@ class MemorySearchPort(Protocol):
         ...
 
     def list_terms(
+        self,
+        campaign_id: str,
+        wildcard: str = "%",
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        ...
+
+    def store_memory(
+        self,
