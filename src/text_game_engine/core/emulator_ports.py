@@ -56,3 +56,12 @@ class MemorySearchPort(Protocol):
 
     def store_memory(
         self,
+        campaign_id: str,
+        *,
+        category: str,
+        memory: str,
+        term: str | None = None,
+    ) -> tuple[bool, str]:
+        ...
+
+    def search_curated(
