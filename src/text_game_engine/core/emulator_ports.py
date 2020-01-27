@@ -65,3 +65,12 @@ class MemorySearchPort(Protocol):
         ...
 
     def search_curated(
+        self,
+        query: str,
+        campaign_id: str,
+        *,
+        category: str | None = None,
+        top_k: int = 5,
+    ) -> list[tuple[str, str, float]]:
+        ...
+
