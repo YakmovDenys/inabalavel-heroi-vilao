@@ -1,0 +1,313 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import uuid
+
+logger = logging.getLogger(__name__)
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+from typing import Any, Awaitable, Callable
+
+from .ascii_map import update_room_map_graph
+from .dice import format_dice_result, resolve_dice_check
+from .errors import StaleClaimError, TurnBusyError
+from .minigames import MinigameEngine, MinigameState
+from .normalize import (
+    apply_patch,
+    dump_json,
+    normalize_give_item,
+    parse_json_dict,
+    strip_reserved_campaign_state,
+)
+from .prose_sanitizer import sanitize_prose, sanitize_scene_output
+from .ports import ActorResolverPort, LLMPort, ProgressCallback
+from .puzzles import PuzzleEngine, PuzzleState
+from .types import DiceCheckRequest, DiceCheckResult, ResolveTurnInput, ResolveTurnResult, RewindResult, TurnContext
+
+
+class GameEngine:
+    AUTO_FIX_COUNTERS_KEY = "_auto_fix_counters"
+    LOCATION_CARDS_STATE_KEY = "_location_cards"
+    LOCATION_FACT_PRIORITIES_KEY = "_fact_priorities"
+    ROOM_MAP_GRAPH_STATE_KEY = "_room_map_graph"
+    MIN_TURN_ADVANCE_MINUTES = 20
+    DEFAULT_TURN_ADVANCE_MINUTES = 20
+    MAX_TURN_ADVANCE_MINUTES = 180
+    CLOCK_START_DAY_OF_WEEK_KEY = "clock_start_day_of_week"
+    TIME_MODEL_SHARED_CLOCK = "shared_clock"
+    TIME_MODEL_INDIVIDUAL_CLOCKS = "individual_clocks"
+    DEFAULT_LEASE_TTL_SECONDS = 600
+    WEEKDAY_NAMES = (
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    )
+
+    def __init__(
+        self,
+        uow_factory: Callable[[], Any],
+        llm: LLMPort,
+        actor_resolver: ActorResolverPort | None = None,
+        clock: Callable[[], datetime] | None = None,
+        lease_ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
+        max_conflict_retries: int = 1,
+        player_state_sanitizer: Callable[
+            [dict[str, Any], dict[str, Any], str, str], dict[str, Any]
+        ] | None = None,
+    ):
+        self._uow_factory = uow_factory
+        self._llm = llm
+        self._actor_resolver = actor_resolver
+        self._clock = clock or (lambda: datetime.now(timezone.utc).replace(tzinfo=None))
+        self._lease_ttl_seconds = lease_ttl_seconds
+        self._max_conflict_retries = max_conflict_retries
+        self._player_state_sanitizer = player_state_sanitizer
+
+    @classmethod
+    def _increment_auto_fix_counter(
+        cls,
+        campaign_state: dict[str, Any],
+        key: str,
+        amount: int = 1,
+    ) -> None:
+        if not isinstance(campaign_state, dict):
+            return
+        safe_key = re.sub(r"[^a-z0-9_]+", "_", str(key or "").strip().lower()).strip("_")
+        if not safe_key:
+            return
+        try:
+            safe_amount = max(1, int(amount))
+        except (TypeError, ValueError):
+            safe_amount = 1
+        counters = campaign_state.get(cls.AUTO_FIX_COUNTERS_KEY)
+        if not isinstance(counters, dict):
+            counters = {}
+            campaign_state[cls.AUTO_FIX_COUNTERS_KEY] = counters
+        current = cls._coerce_non_negative_int(counters.get(safe_key, 0), default=0)
+        counters[safe_key] = min(10**9, current + safe_amount)
+
+    async def resolve_turn(
+        self,
+        turn_input: ResolveTurnInput,
+        before_phase_c: Callable[[TurnContext, int], Awaitable[None] | None] | None = None,
+        *,
+        progress: ProgressCallback | None = None,
+    ) -> ResolveTurnResult:
+        for attempt in range(self._max_conflict_retries + 1):
+            claim_token = uuid.uuid4().hex
+            context: TurnContext | None = None
+            try:
+                context = self._phase_a(turn_input, claim_token)
+
+                # Pre-LLM: validate active puzzle / minigame input
+                self._pre_llm_puzzle_minigame(context, turn_input)
+
+                # Wrap the progress callback so that every progress
+                # notification also heartbeats the inflight claim,
+                # preventing lease expiry during long LLM calls.
+                heartbeat_progress = self._make_heartbeat_progress(
+                    turn_input, claim_token, progress,
+                )
+
+                llm_kwargs: dict[str, Any] = {}
+                llm_kwargs["progress"] = heartbeat_progress
+                llm_output = await self._llm.complete_turn(context, **llm_kwargs)
+
+                if before_phase_c is not None:
+                    maybe = before_phase_c(context, attempt)
+                    if asyncio.iscoroutine(maybe):
+                        await maybe
+
+                return self._phase_c(turn_input, context, claim_token, llm_output)
+            except TurnBusyError:
+                return ResolveTurnResult(status="busy", conflict_reason="turn_inflight")
+            except StaleClaimError:
+                self._release_claim_best_effort(turn_input.campaign_id, turn_input.actor_id, claim_token)
+                if attempt < self._max_conflict_retries:
+                    continue
+                return ResolveTurnResult(status="conflict", conflict_reason="stale_claim_or_row_version")
+            except Exception as e:  # pragma: no cover - defensive surface
+                self._release_claim_best_effort(turn_input.campaign_id, turn_input.actor_id, claim_token)
+                return ResolveTurnResult(status="error", conflict_reason=str(e))
+
+        return ResolveTurnResult(status="conflict", conflict_reason="max_retries_exhausted")
+
+    def _make_heartbeat_progress(
+        self,
+        turn_input: ResolveTurnInput,
+        claim_token: str,
+        inner: ProgressCallback | None,
+    ) -> ProgressCallback:
+        """Wrap a progress callback to also heartbeat the inflight claim.
+
+        Every progress notification extends the lease by ``_lease_ttl_seconds``
+        so that long-running LLM calls (tool loops, retries) don't cause the
+        claim to expire and trigger spurious ``StaleClaimError`` / "world shifts"
+        failures.
+        """
+        async def _heartbeat_and_forward(
+            phase: str,
+            metadata: dict[str, Any] | None = None,
+        ) -> None:
+            # Best-effort heartbeat — failures are non-fatal.
+            try:
+                now = self._clock()
+                new_expires = now + timedelta(seconds=self._lease_ttl_seconds)
+                with self._uow_factory() as uow:
+                    uow.inflight.heartbeat(
+                        campaign_id=turn_input.campaign_id,
+                        actor_id=turn_input.actor_id,
+                        claim_token=claim_token,
+                        now=now,
+                        expires_at=new_expires,
+                    )
+                    uow.commit()
+            except Exception:
+                pass
+            # Forward to the original progress callback if present.
+            if inner is not None:
+                try:
+                    maybe = inner(phase, metadata)
+                    if asyncio.iscoroutine(maybe):
+                        await maybe
+                except Exception:
+                    pass
+
+        return _heartbeat_and_forward
+
+    def rewind_to_turn(self, campaign_id: str, target_turn_id: int) -> RewindResult:
+        with self._uow_factory() as uow:
+            campaign = uow.campaigns.get_for_update(campaign_id)
+            if campaign is None:
+                return RewindResult(status="error", reason="campaign_not_found")
+
+            snapshot = uow.snapshots.get_by_campaign_turn_id(campaign_id, target_turn_id)
+            if snapshot is None:
+                return RewindResult(status="error", reason="snapshot_not_found")
+
+            ok = uow.campaigns.cas_apply_update(
+                campaign_id=campaign_id,
+                expected_row_version=campaign.row_version,
+                values={
+                    "state_json": dump_json(
+                        strip_reserved_campaign_state(
+                            parse_json_dict(snapshot.campaign_state_json)
+                        )
+                    ),
+                    "characters_json": snapshot.campaign_characters_json,
+                    "summary": snapshot.campaign_summary,
+                    "last_narration": snapshot.campaign_last_narration,
+                    "memory_visible_max_turn_id": target_turn_id,
+                },
+            )
+            if not ok:
+                uow.rollback()
+                return RewindResult(status="conflict", reason="row_version_conflict")
+
+            players_data = json.loads(snapshot.players_json)
+            if isinstance(players_data, dict):
+                players_data = players_data.get("players", [])
+            if not isinstance(players_data, list):
+                players_data = []
+            for pdata in players_data:
+                actor_id = pdata.get("actor_id")
+                if not actor_id:
+                    continue
+                player = uow.players.get_by_campaign_actor(campaign_id, actor_id)
+                if player is None:
+                    continue
+                player.level = int(pdata.get("level", player.level))
+                player.xp = int(pdata.get("xp", player.xp))
+                player.attributes_json = str(pdata.get("attributes_json", player.attributes_json))
+                player.state_json = str(pdata.get("state_json", player.state_json))
+                player.updated_at = self._clock()
+
+            uow.snapshots.delete_after_turn(campaign_id, target_turn_id)
+            deleted_turns = uow.turns.delete_after(campaign_id, target_turn_id)
+
+            uow.outbox.add(
+                campaign_id=campaign_id,
+                session_id=None,
+                event_type="memory_prune_requested",
+                idempotency_key=f"rewind:{target_turn_id}",
+                payload_json=dump_json({"campaign_id": campaign_id, "after_turn_id": target_turn_id}),
+            )
+            uow.commit()
+            return RewindResult(status="ok", target_turn_id=target_turn_id, deleted_turns=deleted_turns)
+
+    def filter_memory_hits_by_visibility(
+        self,
+        campaign_id: str,
+        hits: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        with self._uow_factory() as uow:
+            campaign = uow.campaigns.get(campaign_id)
+            if campaign is None:
+                return []
+            watermark = campaign.memory_visible_max_turn_id
+            if watermark is None:
+                return hits
+            out: list[dict[str, Any]] = []
+            for hit in hits:
+                try:
+                    turn_id = int(hit.get("turn_id"))
+                except Exception:
+                    continue
+                if turn_id <= watermark:
+                    out.append(hit)
+            return out
+
+    @staticmethod
+    def _player_slug_key(value: object) -> str:
+        text = str(value or "").strip().lower()
+        if not text:
+            return ""
+        return re.sub(r"[^a-z0-9]+", "-", text).strip("-")[:64]
+
+    @staticmethod
+    def _player_visibility_slug(actor_id: str) -> str:
+        raw = str(actor_id or "").strip()
+        return f"player-{raw}" if raw else ""
+
+    @classmethod
+    def _sync_marked_co_located_players(
+        cls,
+        uow: Any,
+        campaign_id: str,
+        source_actor_id: str,
+        source_state: dict[str, Any],
+        player_slugs: list[str],
+    ) -> int:
+        if not isinstance(source_state, dict) or not isinstance(player_slugs, list):
+            return 0
+        slug_set = {
+            str(item or "").strip().lower()
+            for item in player_slugs
+            if str(item or "").strip()
+        }
+        if not slug_set:
+            return 0
+        has_room_context = any(
+            source_state.get(key)
+            for key in ("room_id", "location", "room_title", "room_summary", "room_description")
+        )
+        if not has_room_context:
+            return 0
+        changed = 0
+        for target in uow.players.list_by_campaign(campaign_id):
+            if str(getattr(target, "actor_id", "")) == str(source_actor_id):
+                continue
+            target_state = parse_json_dict(target.state_json)
+            actor_slug = cls._player_visibility_slug(str(getattr(target, "actor_id", "") or ""))
+            name_slug = cls._player_slug_key(target_state.get("character_name"))
+            if actor_slug not in slug_set and name_slug not in slug_set:
+                continue
+            before = dict(target_state)
+            for key in ("room_id", "location", "room_title", "room_summary", "room_description", "exits"):
