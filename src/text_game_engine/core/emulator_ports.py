@@ -92,3 +92,12 @@ class IMDBLookupPort(Protocol):
 
     def enrich(self, results: list[dict]) -> list[dict]:
         ...
+
+    def fetch_details(self, imdb_id: str) -> dict:
+        ...
+
+
+class NotificationPort(Protocol):
+    async def send_channel_message(
+        self,
+        campaign_id: str,
