@@ -109,3 +109,12 @@ class NotificationPort(Protocol):
         self,
         actor_id: str,
         message: str,
+    ) -> None:
+        ...
+
+
+class MediaGenerationPort(Protocol):
+    def gpu_worker_available(self) -> bool:
+        ...
+
+    async def enqueue_scene_generation(
