@@ -589,3 +589,73 @@ class GameEngine:
     ) -> bool:
         meta = parse_json_dict(getattr(turn, "meta_json", "{}"))
         if bool(meta.get("suppress_context")):
+            return False
+        if str(getattr(turn, "actor_id", "") or "").strip() == str(actor_id or "").strip():
+            return True
+        visibility = meta.get("visibility") if isinstance(meta, dict) else None
+        if not isinstance(visibility, dict):
+            return True
+        scope = str(visibility.get("scope") or "").strip().lower()
+        raw_actor_ids = visibility.get("visible_actor_ids")
+        actor_ids = set()
+        if isinstance(raw_actor_ids, list):
+            actor_ids = {str(item or "").strip() for item in raw_actor_ids if str(item or "").strip()}
+        raw_player_slugs = visibility.get("visible_player_slugs")
+        player_slugs = set()
+        if isinstance(raw_player_slugs, list):
+            player_slugs = {GameEngine._player_slug_key(item) for item in raw_player_slugs if GameEngine._player_slug_key(item)}
+        has_explicit_participants = bool(actor_ids or player_slugs)
+        is_participant = bool(
+            str(actor_id or "").strip() in actor_ids
+            or (actor_slug and actor_slug in player_slugs)
+        )
+        if scope in {"private", "limited"}:
+            if has_explicit_participants and not is_participant:
+                return False
+            if has_explicit_participants:
+                return is_participant
+            return False
+        if scope in {"", "public"}:
+            return True
+        if scope == "local":
+            turn_location_key = str(
+                visibility.get("location_key") or meta.get("location_key") or ""
+            ).strip().lower()
+            if viewer_location_key and turn_location_key and viewer_location_key == turn_location_key:
+                # Only show local turns that happened after the viewer arrived
+                turn_id = getattr(turn, "id", None)
+                if viewer_arrived_turn_id is not None and turn_id is not None and turn_id < viewer_arrived_turn_id:
+                    return False
+                return True
+        if str(actor_id or "").strip() in actor_ids:
+            return True
+        if actor_slug and actor_slug in player_slugs:
+            return True
+        return False
+
+    @staticmethod
+    def _find_viewer_arrived_turn_id(
+        turns: list[Any],
+        actor_id: str,
+        viewer_location_key: str,
+    ) -> int | None:
+        """Find the earliest turn ID at which the viewer was already at their current location.
+
+        Scans backwards through the viewer's own turns. The first turn (going back)
+        where the location_key differs marks the boundary — the viewer arrived on the
+        turn after that. If all viewer turns are at the current location, returns None
+        (no floor needed).
+        """
+        if not viewer_location_key:
+            return None
+        viewer_turns = [
+            t for t in turns
+            if str(getattr(t, "actor_id", "") or "").strip() == str(actor_id or "").strip()
+        ]
+        if not viewer_turns:
+            return None
+        # Walk backwards; find the first turn where the viewer was somewhere else
+        for t in reversed(viewer_turns):
+            meta = parse_json_dict(getattr(t, "meta_json", "{}"))
+            turn_loc = str(meta.get("location_key") or "").strip().lower()
+            if turn_loc and turn_loc != viewer_location_key:
