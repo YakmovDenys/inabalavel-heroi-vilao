@@ -381,3 +381,72 @@ class GameEngine:
     def _default_visibility_scope(actor_location_key: str) -> str:
         location_key = str(actor_location_key or "").strip().lower()
         return "local" if location_key and location_key != "unknown-room" else "public"
+
+    @staticmethod
+    def _is_private_phone_command_line(value: object) -> bool:
+        text = " ".join(str(value or "").strip().split())
+        if not text:
+            return False
+        return bool(
+            re.match(
+                r"^(?:i\s+)?(?:(?:send|check|read|open|view|look\s+at)\s+)?"
+                r"(?:(?:my|the)\s+)?(?:phone|sms|texts?|messages?)\b",
+                text,
+                flags=re.IGNORECASE,
+            )
+            or re.match(
+                r"^(?:i\s+)?(?:send\s+)?(?:sms|text|message)\b",
+                text,
+                flags=re.IGNORECASE,
+            )
+        )
+
+    @classmethod
+    def _redact_private_phone_command_lines(cls, text: str) -> tuple[str, bool]:
+        if not text:
+            return "", False
+        kept_lines: list[str] = []
+        redacted = False
+        for raw_line in str(text).splitlines():
+            if cls._is_private_phone_command_line(raw_line):
+                redacted = True
+                continue
+            kept_lines.append(raw_line)
+        return "\n".join(kept_lines).strip(), redacted
+
+    @staticmethod
+    def _force_private_visibility_for_phone_activity(
+        actor_id: str,
+        visibility: dict[str, Any],
+    ) -> dict[str, Any]:
+        actor_slug = GameEngine._player_visibility_slug(actor_id)
+        reason = " ".join(str(visibility.get("reason") or "").split())[:240]
+        return {
+            "scope": "private",
+            "actor_player_slug": str(visibility.get("actor_player_slug") or actor_slug).strip() or actor_slug,
+            "actor_actor_id": str(visibility.get("actor_actor_id") or actor_id).strip() or actor_id,
+            "visible_player_slugs": [actor_slug] if actor_slug else [],
+            "visible_actor_ids": [str(actor_id).strip()] if str(actor_id).strip() else [],
+            "location_key": None,
+            "aware_npc_slugs": [],
+            "reason": reason or "Private phone/SMS activity is actor-only unless explicitly shared.",
+            "source": "auto-private-phone",
+        }
+
+    @classmethod
+    def _promote_player_npc_slugs(
+        cls,
+        visibility: dict[str, Any],
+        campaign_players: list[Any],
+    ) -> dict[str, Any]:
+        """Cross-reference aware_npc_slugs against real players.
+
+        When the LLM puts a real player's character slug in npc_slugs,
+        the turn should be visible to that player.  npc_slugs alone are
+        informational and do NOT expose the turn to other players.
+
+        This method auto-promotes any real player found in npc_slugs
+        into visible_player_slugs / visible_actor_ids so the turn
+        appears in their RECENT_TURNS context.
+        """
+        npc_slugs = visibility.get("aware_npc_slugs")
