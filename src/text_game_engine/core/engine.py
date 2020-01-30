@@ -520,3 +520,72 @@ class GameEngine:
         default_scope = GameEngine._default_visibility_scope(actor_location_key)
         default_meta = {
             "scope": default_scope,
+            "actor_player_slug": actor_slug,
+            "actor_actor_id": actor_id,
+            "visible_player_slugs": [],
+            "visible_actor_ids": [],
+            "location_key": (
+                actor_location_key
+                if default_scope == "local"
+                and actor_location_key
+                and actor_location_key.lower() != "unknown-room"
+                else None
+            ),
+            "aware_npc_slugs": [],
+        }
+        if not isinstance(raw_visibility, dict):
+            return default_meta
+        scope = str(raw_visibility.get("scope") or "").strip().lower()
+        if scope not in {"public", "private", "limited", "local"}:
+            scope = default_scope
+        visible_player_slugs = []
+        raw_player_slugs = raw_visibility.get("player_slugs")
+        if isinstance(raw_player_slugs, list):
+            for item in raw_player_slugs:
+                slug = GameEngine._player_slug_key(item)
+                if slug and slug not in visible_player_slugs:
+                    visible_player_slugs.append(slug)
+        elif isinstance(raw_player_slugs, str):
+            slug = GameEngine._player_slug_key(raw_player_slugs)
+            if slug:
+                visible_player_slugs.append(slug)
+        # Keep the prompt contract aligned with the documented schema:
+        # models specify player_slugs, not actor_ids. The engine still
+        # maintains visible_actor_ids internally for the acting player.
+        visible_actor_ids: list[str] = []
+        if scope in {"private", "limited", "local"}:
+            if actor_slug and actor_slug not in visible_player_slugs:
+                visible_player_slugs.insert(0, actor_slug)
+            if actor_id and actor_id not in visible_actor_ids:
+                visible_actor_ids.insert(0, actor_id)
+        aware_npc_slugs = []
+        raw_npc_slugs = raw_visibility.get("npc_slugs")
+        if isinstance(raw_npc_slugs, list):
+            for item in raw_npc_slugs:
+                slug = str(item or "").strip()
+                if slug and slug not in aware_npc_slugs:
+                    aware_npc_slugs.append(slug)
+        elif isinstance(raw_npc_slugs, str) and raw_npc_slugs.strip():
+            aware_npc_slugs.append(raw_npc_slugs.strip())
+        reason = " ".join(str(raw_visibility.get("reason") or "").split())[:240]
+        return {
+            "scope": scope,
+            "actor_player_slug": actor_slug,
+            "actor_actor_id": actor_id,
+            "visible_player_slugs": visible_player_slugs,
+            "visible_actor_ids": visible_actor_ids,
+            "location_key": str(default_meta.get("location_key") or "").strip() or None,
+            "aware_npc_slugs": aware_npc_slugs,
+            "reason": reason or None,
+        }
+
+    @staticmethod
+    def _turn_visible_to_actor(
+        turn: Any,
+        actor_id: str,
+        actor_slug: str,
+        viewer_location_key: str,
+        viewer_arrived_turn_id: int | None = None,
+    ) -> bool:
+        meta = parse_json_dict(getattr(turn, "meta_json", "{}"))
+        if bool(meta.get("suppress_context")):
