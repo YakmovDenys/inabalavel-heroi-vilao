@@ -450,3 +450,73 @@ class GameEngine:
         appears in their RECENT_TURNS context.
         """
         npc_slugs = visibility.get("aware_npc_slugs")
+        if not npc_slugs or not isinstance(npc_slugs, list):
+            return visibility
+        scope = str(visibility.get("scope") or "").strip().lower()
+        if scope == "public":
+            # public turns are already visible to everyone
+            return visibility
+
+        # Build a lookup: character-name-slug → (actor_id, player_visibility_slug)
+        player_by_char_slug: dict[str, tuple[str, str]] = {}
+        for p in campaign_players:
+            actor_id = str(getattr(p, "actor_id", "") or "").strip()
+            if not actor_id:
+                continue
+            state = parse_json_dict(getattr(p, "state_json", "{}"))
+            char_name = str(state.get("character_name") or "").strip()
+            if char_name:
+                char_slug = cls._player_slug_key(char_name)
+                if char_slug:
+                    player_by_char_slug[char_slug] = (
+                        actor_id,
+                        cls._player_visibility_slug(actor_id),
+                    )
+
+        if not player_by_char_slug:
+            return visibility
+
+        # Check each npc_slug against known players
+        promoted = False
+        vis_slugs = list(visibility.get("visible_player_slugs") or [])
+        vis_ids = list(visibility.get("visible_actor_ids") or [])
+        remaining_npc_slugs = []
+
+        for npc_slug in npc_slugs:
+            normalised = cls._player_slug_key(npc_slug)
+            match = player_by_char_slug.get(normalised)
+            if match is not None:
+                aid, pslug = match
+                # skip the acting player – already included
+                if aid == str(visibility.get("actor_actor_id") or "").strip():
+                    remaining_npc_slugs.append(npc_slug)
+                    continue
+                if pslug not in vis_slugs:
+                    vis_slugs.append(pslug)
+                if aid not in vis_ids:
+                    vis_ids.append(aid)
+                promoted = True
+            else:
+                remaining_npc_slugs.append(npc_slug)
+
+        if not promoted:
+            return visibility
+
+        result = dict(visibility)
+        result["visible_player_slugs"] = vis_slugs
+        result["visible_actor_ids"] = vis_ids
+        result["aware_npc_slugs"] = remaining_npc_slugs
+        return result
+
+    @staticmethod
+    def _normalize_turn_visibility(
+        actor_id: str,
+        _actor_name: str,
+        raw_visibility: object,
+        *,
+        actor_location_key: str,
+    ) -> dict[str, Any]:
+        actor_slug = GameEngine._player_visibility_slug(actor_id)
+        default_scope = GameEngine._default_visibility_scope(actor_location_key)
+        default_meta = {
+            "scope": default_scope,
