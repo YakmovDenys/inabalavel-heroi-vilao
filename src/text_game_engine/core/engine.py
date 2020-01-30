@@ -311,3 +311,73 @@ class GameEngine:
                 continue
             before = dict(target_state)
             for key in ("room_id", "location", "room_title", "room_summary", "room_description", "exits"):
+                src_val = source_state.get(key)
+                if src_val is None:
+                    target_state.pop(key, None)
+                else:
+                    target_state[key] = src_val
+            if target_state == before:
+                continue
+            target.state_json = dump_json(target_state)
+            target.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            changed += 1
+        return changed
+
+    @classmethod
+    def _apply_other_player_state_updates(
+        cls,
+        uow: Any,
+        campaign_id: str,
+        source_actor_id: str,
+        updates: dict[str, dict[str, Any]],
+        *,
+        game_time_update: dict[str, Any] | None = None,
+        player_state_sanitizer: Callable[[dict[str, Any], dict[str, Any], str, str], dict[str, Any]] | None = None,
+        action_text: str = "",
+        narration_text: str = "",
+    ) -> int:
+        if not isinstance(updates, dict) or not updates:
+            return 0
+
+        changed = 0
+        for target in uow.players.list_by_campaign(campaign_id):
+            if str(getattr(target, "actor_id", "")) == str(source_actor_id):
+                continue
+            target_state = parse_json_dict(target.state_json)
+            actor_slug = cls._player_visibility_slug(str(getattr(target, "actor_id", "") or ""))
+            name_slug = cls._player_slug_key(target_state.get("character_name"))
+            update_payload = None
+            for slug in (actor_slug, name_slug):
+                if slug and slug in updates:
+                    update_payload = updates[slug]
+                    break
+            if not isinstance(update_payload, dict):
+                continue
+
+            raw_update = dict(update_payload)
+            if isinstance(game_time_update, dict) and game_time_update:
+                raw_update.setdefault("game_time", game_time_update)
+            if player_state_sanitizer is not None:
+                raw_update = player_state_sanitizer(
+                    target_state,
+                    raw_update,
+                    action_text,
+                    narration_text,
+                )
+            next_state = apply_patch(target_state, raw_update)
+            current_name = next_state.get("character_name")
+            if isinstance(current_name, dict):
+                next_state["character_name"] = str(
+                    current_name.get("name") or current_name.get("character_name") or ""
+                ).strip() or str(current_name)
+            if next_state == target_state:
+                continue
+            target.state_json = dump_json(next_state)
+            target.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            changed += 1
+        return changed
+
+    @staticmethod
+    def _default_visibility_scope(actor_location_key: str) -> str:
+        location_key = str(actor_location_key or "").strip().lower()
+        return "local" if location_key and location_key != "unknown-room" else "public"
