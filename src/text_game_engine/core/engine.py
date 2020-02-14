@@ -729,3 +729,72 @@ class GameEngine:
                         t,
                         turn_input.actor_id,
                         actor_slug,
+                        viewer_location_key,
+                        viewer_arrived_turn_id,
+                    )
+                ],
+                start_row_version=campaign.row_version,
+                now=now,
+            )
+            uow.commit()
+            return context
+
+    def _phase_c(self, turn_input: ResolveTurnInput, context: TurnContext, claim_token: str, llm_output) -> ResolveTurnResult:
+        now = self._clock()
+
+        with self._uow_factory() as uow:
+            valid = uow.inflight.validate_token(
+                campaign_id=turn_input.campaign_id,
+                actor_id=turn_input.actor_id,
+                claim_token=claim_token,
+                now=now,
+            )
+            if not valid:
+                elapsed = (now - context.now).total_seconds() if context.now else -1
+                logger.error(
+                    "_phase_c: claim_invalid for campaign=%s actor=%s "
+                    "(elapsed=%.1fs, lease_ttl=%ds) — the inflight claim "
+                    "expired or was stolen during the LLM call",
+                    turn_input.campaign_id,
+                    turn_input.actor_id,
+                    elapsed,
+                    self._lease_ttl_seconds,
+                )
+                raise StaleClaimError("claim_invalid")
+
+            # Lock the campaign row for the duration of this transaction.
+            # This prevents concurrent timer events (or other resolve_turn
+            # calls) from bumping row_version between our read and CAS,
+            # which was causing "The world shifts" conflict failures.
+            campaign = uow.campaigns.get_for_update(turn_input.campaign_id)
+            player = uow.players.get_by_campaign_actor(turn_input.campaign_id, turn_input.actor_id)
+            if campaign is None or player is None:
+                raise StaleClaimError("missing_campaign_or_player")
+
+            current_row_version = campaign.row_version
+            if current_row_version != context.start_row_version:
+                logger.warning(
+                    "_phase_c: row_version drift (start=%d current=%d) for campaign=%s — proceeding with current version",
+                    context.start_row_version,
+                    current_row_version,
+                    turn_input.campaign_id,
+                )
+
+            campaign_state = strip_reserved_campaign_state(
+                parse_json_dict(campaign.state_json)
+            )
+            campaign_characters = parse_json_dict(campaign.characters_json)
+            player_state = parse_json_dict(player.state_json)
+            time_model = self._time_model_from_state(campaign_state)
+            if time_model == self.TIME_MODEL_INDIVIDUAL_CLOCKS:
+                pre_turn_game_time = self._extract_game_time_snapshot({"game_time": player_state.get("game_time") or campaign_state.get("game_time") or {}})
+            else:
+                pre_turn_game_time = self._extract_game_time_snapshot(context.campaign_state)
+
+            campaign_state_update = strip_reserved_campaign_state(
+                dict(llm_output.state_update or {})
+            )
+            personal_game_time_update = (
+                campaign_state_update.pop("game_time", None)
+                if time_model == self.TIME_MODEL_INDIVIDUAL_CLOCKS
+                else None
