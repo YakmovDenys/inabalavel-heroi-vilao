@@ -868,3 +868,72 @@ class GameEngine:
             else:
                 calendar_source_game_time = campaign_state.get("game_time") or {}
             campaign_state = self._apply_calendar_update(
+                campaign_state,
+                calendar_update,
+                resolution_context=resolution_context,
+                effective_game_time=calendar_source_game_time,
+            )
+            if time_model != self.TIME_MODEL_INDIVIDUAL_CLOCKS:
+                campaign_state = self._ensure_game_time_progress(
+                    campaign_state,
+                    pre_turn_game_time,
+                    action_text=turn_input.action,
+                    narration_text=llm_output.narration or "",
+                )
+
+            # --- Dice / Puzzle / Minigame Phase C processing ---
+            player_attributes = parse_json_dict(player.attributes_json) if player.attributes_json else {}
+            llm_output, dice_result = self._resolve_dice_check(llm_output, player_attributes, campaign_state)
+            self._process_puzzle_trigger(llm_output, campaign_state)
+            self._process_minigame_challenge(llm_output, campaign_state)
+
+            # Clean up completed puzzles
+            _ap = campaign_state.get("_active_puzzle")
+            if isinstance(_ap, dict) and (_ap.get("solved") or _ap.get("failed")):
+                campaign_state.pop("_active_puzzle", None)
+                campaign_state.pop("_puzzle_result", None)
+
+            # Clean up completed minigames
+            _am = campaign_state.get("_active_minigame")
+            if isinstance(_am, dict):
+                _mg = MinigameState.from_dict(_am)
+                if MinigameEngine.is_finished(_mg):
+                    campaign_state["_last_minigame_result"] = {
+                        "game_type": _mg.game_type,
+                        "status": _mg.status,
+                        "opponent_slug": _mg.opponent_slug,
+                        "stakes": _mg.stakes,
+                    }
+                    campaign_state.pop("_active_minigame", None)
+                    campaign_state.pop("_minigame_result", None)
+            raw_player_update = llm_output.player_state_update or {}
+            if not isinstance(raw_player_update, dict):
+                raw_player_update = {}
+            effective_turn_game_time: dict[str, Any] | None = None
+            if time_model == self.TIME_MODEL_INDIVIDUAL_CLOCKS:
+                personal_time_state = {
+                    "time_model": time_model,
+                    self.CLOCK_START_DAY_OF_WEEK_KEY: campaign_state.get(
+                        self.CLOCK_START_DAY_OF_WEEK_KEY
+                    ),
+                    "speed_multiplier": campaign_state.get("speed_multiplier"),
+                }
+                personal_time_state["game_time"] = (
+                    personal_game_time_update
+                    if isinstance(personal_game_time_update, dict)
+                    else player_state.get("game_time")
+                    or campaign_state.get("game_time")
+                    or {}
+                )
+                personal_time_state = self._ensure_game_time_progress(
+                    personal_time_state,
+                    pre_turn_game_time,
+                    action_text=turn_input.action,
+                    narration_text=llm_output.narration or "",
+                )
+                game_time_now = personal_time_state.get("game_time")
+                if isinstance(game_time_now, dict) and game_time_now:
+                    effective_turn_game_time = dict(game_time_now)
+                    raw_player_update.setdefault("game_time", game_time_now)
+            else:
+                game_time_now = campaign_state.get("game_time")
