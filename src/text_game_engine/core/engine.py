@@ -937,3 +937,73 @@ class GameEngine:
                     raw_player_update.setdefault("game_time", game_time_now)
             else:
                 game_time_now = campaign_state.get("game_time")
+                if isinstance(game_time_now, dict) and game_time_now:
+                    effective_turn_game_time = dict(game_time_now)
+                    raw_player_update.setdefault("game_time", game_time_now)
+            campaign_characters = self._apply_character_updates(
+                campaign_characters,
+                merged_character_updates,
+                on_rails=_on_rails,
+                game_time=effective_turn_game_time,
+            )
+            campaign_characters, _ = self._sync_npc_locations_from_state_to_roster(
+                campaign_characters,
+                campaign_state_update,
+                game_time=effective_turn_game_time,
+            )
+            if self._player_state_sanitizer is not None and isinstance(raw_player_update, dict):
+                raw_player_update = self._player_state_sanitizer(
+                    player_state,
+                    raw_player_update,
+                    turn_input.action,
+                    llm_output.narration or "",
+                )
+            player_state = apply_patch(player_state, raw_player_update)
+            # Normalise character_name to a plain string if the LLM
+            # returned a structured object like {"name": "...", "role": "..."}.
+            _cn = player_state.get("character_name")
+            if isinstance(_cn, dict):
+                player_state["character_name"] = str(
+                    _cn.get("name") or _cn.get("character_name") or ""
+                ).strip() or str(_cn)
+            # Update the deterministic room map graph from exits
+            try:
+                _known_locs = campaign_state.get(self.LOCATION_CARDS_STATE_KEY)
+                if not isinstance(_known_locs, dict):
+                    _known_locs = None
+                _turn_id = 0
+                try:
+                    _turn_id = int(getattr(context, "turn_count", 0) or 0)
+                except (TypeError, ValueError):
+                    pass
+                update_room_map_graph(
+                    campaign_state,
+                    player_state,
+                    graph_key=self.ROOM_MAP_GRAPH_STATE_KEY,
+                    turn_number=_turn_id,
+                    known_locations=_known_locs,
+                )
+            except Exception:
+                logger.debug("room_map_graph update failed", exc_info=True)
+            if time_model == self.TIME_MODEL_INDIVIDUAL_CLOCKS:
+                post_turn_game_time = self._extract_game_time_snapshot(
+                    {"game_time": player_state.get("game_time") or campaign_state.get("game_time") or {}}
+                )
+            else:
+                post_turn_game_time = self._extract_game_time_snapshot(campaign_state)
+            actor_location_key = self._room_key_from_state(player_state)
+            turn_visibility = self._normalize_turn_visibility(
+                turn_input.actor_id,
+                str(player_state.get("character_name") or ""),
+                getattr(llm_output, "turn_visibility", None),
+                actor_location_key=actor_location_key,
+            )
+            # Auto-promote real players listed in npc_slugs so they
+            # actually receive the turn in their RECENT_TURNS context.
+            turn_visibility = self._promote_player_npc_slugs(
+                turn_visibility,
+                uow.players.list_by_campaign(turn_input.campaign_id),
+            )
+            stored_player_action, private_phone_redacted = self._redact_private_phone_command_lines(
+                turn_input.action
+            )
