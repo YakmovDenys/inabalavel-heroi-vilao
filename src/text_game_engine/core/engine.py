@@ -1076,3 +1076,73 @@ class GameEngine:
                     "location_auto_sync_co_located_players",
                     amount=co_located_player_sync,
                 )
+            if relocated_entity_keys:
+                self._increment_auto_fix_counter(
+                    campaign_state,
+                    "entity_state_keys_relocated",
+                    amount=relocated_entity_keys,
+                )
+            other_player_state_sync = self._apply_other_player_state_updates(
+                uow,
+                turn_input.campaign_id,
+                turn_input.actor_id,
+                dict(getattr(llm_output, "other_player_state_updates", {}) or {}),
+                game_time_update=(
+                    post_turn_game_time
+                    if time_model != self.TIME_MODEL_INDIVIDUAL_CLOCKS and isinstance(post_turn_game_time, dict)
+                    else None
+                ),
+                player_state_sanitizer=self._player_state_sanitizer,
+                action_text=turn_input.action,
+                narration_text=narration,
+            )
+            if other_player_state_sync:
+                self._increment_auto_fix_counter(
+                    campaign_state,
+                    "other_player_state_updates",
+                    amount=other_player_state_sync,
+                )
+
+            # give_item compatibility path - unresolved targets are non-fatal.
+            give_item_payload: dict[str, Any] | None = None
+            if llm_output.give_item is not None:
+                give_item_payload = asdict(llm_output.give_item)
+            _, give_item_issue = normalize_give_item(give_item_payload, self._actor_resolver)
+
+            if give_item_issue is not None:
+                uow.outbox.add(
+                    campaign_id=turn_input.campaign_id,
+                    session_id=turn_input.session_id,
+                    event_type="give_item_unresolved",
+                    idempotency_key=f"give_item_unresolved:{turn_input.actor_id}:{now.isoformat()}",
+                    payload_json=dump_json({
+                        "campaign_id": turn_input.campaign_id,
+                        "actor_id": turn_input.actor_id,
+                        "issue": give_item_issue,
+                        "give_item": give_item_payload or {},
+                    }),
+                )
+
+            player.xp += max(int(llm_output.xp_awarded or 0), 0)
+            player.state_json = dump_json(player_state)
+            player.updated_at = now
+            player.last_active_at = now
+
+            if turn_input.record_player_turn and stored_player_action:
+                player_turn_meta = {
+                    "game_time": pre_turn_game_time,
+                    "visibility": turn_visibility,
+                    "location_key": self._room_key_from_state(player_state),
+                    "suppress_context": suppress_recent_context,
+                }
+                uow.turns.add(
+                    campaign_id=turn_input.campaign_id,
+                    session_id=turn_input.session_id,
+                    actor_id=turn_input.actor_id,
+                    kind="player",
+                    content=stored_player_action,
+                    meta_json=dump_json(player_turn_meta),
+                )
+            reasoning_text: str | None = None
+            if isinstance(getattr(llm_output, "reasoning", None), str):
+                compact_reasoning = " ".join(llm_output.reasoning.strip().split())
