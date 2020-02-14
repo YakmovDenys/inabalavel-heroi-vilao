@@ -1007,3 +1007,72 @@ class GameEngine:
             stored_player_action, private_phone_redacted = self._redact_private_phone_command_lines(
                 turn_input.action
             )
+            if private_phone_redacted:
+                turn_visibility = self._force_private_visibility_for_phone_activity(
+                    turn_input.actor_id,
+                    turn_visibility,
+                )
+                self._increment_auto_fix_counter(
+                    campaign_state,
+                    "private_phone_redacted",
+                )
+            suppress_recent_context = bool(private_phone_redacted)
+            turn_is_public = str(turn_visibility.get("scope") or "").strip().lower() == "public"
+
+            if isinstance(getattr(llm_output, "scene_output", None), dict):
+                sanitize_scene_output(llm_output.scene_output)
+            if isinstance(getattr(llm_output, "narration", None), str):
+                llm_output.narration = sanitize_prose(llm_output.narration)
+            if isinstance(getattr(llm_output, "summary_update", None), str):
+                llm_output.summary_update = sanitize_prose(llm_output.summary_update)
+
+            summary = campaign.summary or ""
+            if (
+                turn_is_public
+                and isinstance(llm_output.summary_update, str)
+                and llm_output.summary_update.strip()
+            ):
+                summary = (summary + "\n" + llm_output.summary_update.strip()).strip()
+            narration = (llm_output.narration or "").strip()
+            if not narration:
+                narration = self._fallback_narration_from_updates(
+                    summary_update=llm_output.summary_update,
+                    state_update=campaign_state_update,
+                    player_state_update=llm_output.player_state_update,
+                    character_updates=merged_character_updates,
+                    location_updates=merged_location_updates,
+                ) or "The world shifts, but nothing clear emerges."
+            active_char_sync = self._sync_active_player_character_location(
+                campaign_characters,
+                player_state=player_state,
+            )
+            world_char_sync = self._auto_sync_character_locations(
+                campaign_characters,
+                player_state=player_state,
+                narration_text=narration,
+            )
+            co_located_player_sync = self._sync_marked_co_located_players(
+                uow,
+                turn_input.campaign_id,
+                turn_input.actor_id,
+                player_state,
+                list(getattr(llm_output, "co_located_player_slugs", []) or []),
+            )
+            if active_char_sync:
+                self._increment_auto_fix_counter(
+                    campaign_state,
+                    "location_auto_sync_active_character",
+                    amount=active_char_sync,
+                )
+            if world_char_sync:
+                self._increment_auto_fix_counter(
+                    campaign_state,
+                    "location_auto_sync_world_characters",
+                    amount=world_char_sync,
+                )
+            if co_located_player_sync:
+                self._increment_auto_fix_counter(
+                    campaign_state,
+                    "location_auto_sync_co_located_players",
+                    amount=co_located_player_sync,
+                )
