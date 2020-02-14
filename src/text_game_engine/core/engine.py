@@ -798,3 +798,73 @@ class GameEngine:
                 campaign_state_update.pop("game_time", None)
                 if time_model == self.TIME_MODEL_INDIVIDUAL_CLOCKS
                 else None
+            )
+            campaign_state_update = self._normalize_story_progress_update(
+                campaign_state,
+                campaign_state_update,
+            )
+            resolution_context = (
+                f"{turn_input.action}\n"
+                f"{str(llm_output.narration or '')}\n"
+                f"{str(llm_output.summary_update or '')}"
+            )
+            campaign_state_update = self._guard_state_null_character_prunes(
+                campaign_state_update,
+                campaign_characters,
+                resolution_context=resolution_context,
+                campaign_state=campaign_state,
+            )
+            campaign_state_update, relocated_character_updates, relocated_location_updates, relocated_entity_keys = (
+                self._relocate_entity_state_updates(
+                    campaign_state_update,
+                    campaign_state=campaign_state,
+                    existing_chars=campaign_characters,
+                    player_state=player_state,
+                    character_updates=getattr(llm_output, "character_updates", {}),
+                    location_updates=getattr(llm_output, "location_updates", {}),
+                )
+            )
+            state_null_character_updates = self._character_updates_from_state_nulls(
+                campaign_state_update,
+                campaign_characters,
+            )
+            merged_character_updates = dict(state_null_character_updates)
+            if isinstance(relocated_character_updates, dict):
+                merged_character_updates.update(relocated_character_updates)
+            merged_location_updates = (
+                dict(relocated_location_updates)
+                if isinstance(relocated_location_updates, dict)
+                else {}
+            )
+            if merged_character_updates:
+                merged_character_updates = self._sanitize_character_removals(
+                    campaign_characters,
+                    merged_character_updates,
+                    resolution_context=resolution_context,
+                    campaign_state=campaign_state,
+                )
+            _on_rails = bool(campaign_state.get("on_rails"))
+            calendar_update = campaign_state_update.pop("calendar_update", None)
+            campaign_state = apply_patch(campaign_state, campaign_state_update)
+            existing_locations = {}
+            raw_locations = campaign_state.get(self.LOCATION_CARDS_STATE_KEY)
+            if isinstance(raw_locations, dict):
+                existing_locations = dict(raw_locations)
+            applied_locations = self._apply_location_updates(
+                existing_locations,
+                merged_location_updates,
+                on_rails=_on_rails,
+            )
+            if applied_locations:
+                campaign_state[self.LOCATION_CARDS_STATE_KEY] = applied_locations
+            else:
+                campaign_state.pop(self.LOCATION_CARDS_STATE_KEY, None)
+            if time_model == self.TIME_MODEL_INDIVIDUAL_CLOCKS:
+                calendar_source_game_time = (
+                    player_state.get("game_time")
+                    or campaign_state.get("game_time")
+                    or {}
+                )
+            else:
+                calendar_source_game_time = campaign_state.get("game_time") or {}
+            campaign_state = self._apply_calendar_update(
