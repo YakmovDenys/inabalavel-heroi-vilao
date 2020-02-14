@@ -659,3 +659,73 @@ class GameEngine:
             meta = parse_json_dict(getattr(t, "meta_json", "{}"))
             turn_loc = str(meta.get("location_key") or "").strip().lower()
             if turn_loc and turn_loc != viewer_location_key:
+                # Viewer was somewhere else on this turn — they arrived after it
+                return getattr(t, "id", 0) + 1
+        # All viewer turns in the window are at this location — no floor needed
+        return None
+
+    def _phase_a(self, turn_input: ResolveTurnInput, claim_token: str) -> TurnContext:
+        now = self._clock()
+        expires_at = now + timedelta(seconds=self._lease_ttl_seconds)
+
+        with self._uow_factory() as uow:
+            campaign = uow.campaigns.get(turn_input.campaign_id)
+            if campaign is None:
+                raise TurnBusyError("campaign_not_found")
+
+            acquired = uow.inflight.acquire_or_steal(
+                campaign_id=turn_input.campaign_id,
+                actor_id=turn_input.actor_id,
+                claim_token=claim_token,
+                now=now,
+                expires_at=expires_at,
+            )
+            if not acquired:
+                raise TurnBusyError("turn_inflight")
+
+            player = uow.players.get_by_campaign_actor(turn_input.campaign_id, turn_input.actor_id)
+            if player is None:
+                player = uow.players.create(turn_input.campaign_id, turn_input.actor_id)
+
+            player_state = parse_json_dict(player.state_json)
+            actor_name = str(player_state.get("character_name") or "").strip()
+            actor_slug = self._player_visibility_slug(turn_input.actor_id)
+            viewer_location_key = self._room_key_from_state(player_state)
+            turns = uow.turns.recent(turn_input.campaign_id, limit=24)
+            viewer_arrived_turn_id = self._find_viewer_arrived_turn_id(
+                turns, turn_input.actor_id, viewer_location_key,
+            )
+            def _turn_meta_payload(turn_obj):
+                meta = parse_json_dict(getattr(turn_obj, "meta_json", "{}"))
+                if not isinstance(meta, dict):
+                    return None
+                game_time = meta.get("game_time")
+                return game_time if isinstance(game_time, dict) else None
+            context = TurnContext(
+                campaign_id=turn_input.campaign_id,
+                actor_id=turn_input.actor_id,
+                session_id=turn_input.session_id,
+                action=turn_input.action,
+                campaign_state=strip_reserved_campaign_state(
+                    parse_json_dict(campaign.state_json)
+                ),
+                campaign_summary=campaign.summary or "",
+                campaign_characters=parse_json_dict(campaign.characters_json),
+                player_state=parse_json_dict(player.state_json),
+                player_level=player.level,
+                player_xp=player.xp,
+                recent_turns=[
+                    {
+                        "id": t.id,
+                        "turn_number": t.id,
+                        "kind": t.kind,
+                        "actor_id": t.actor_id,
+                        "content": t.content,
+                        "in_game_time": _turn_meta_payload(t),
+                        "created_at": t.created_at.isoformat() if t.created_at else None,
+                    }
+                    for t in turns
+                    if self._turn_visible_to_actor(
+                        t,
+                        turn_input.actor_id,
+                        actor_slug,
