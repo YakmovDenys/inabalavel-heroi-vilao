@@ -1146,3 +1146,72 @@ class GameEngine:
             reasoning_text: str | None = None
             if isinstance(getattr(llm_output, "reasoning", None), str):
                 compact_reasoning = " ".join(llm_output.reasoning.strip().split())
+                if compact_reasoning:
+                    reasoning_text = compact_reasoning[:1200]
+            narrator_turn_meta = {
+                "game_time": post_turn_game_time,
+                "visibility": turn_visibility,
+                "actor_player_slug": self._player_visibility_slug(turn_input.actor_id),
+                "location_key": self._room_key_from_state(player_state),
+                "suppress_context": suppress_recent_context,
+            }
+            if str(turn_input.action or "").startswith("[SYSTEM EVENT - TIMED]:"):
+                narrator_turn_meta["system_event"] = "timed"
+            if reasoning_text:
+                narrator_turn_meta["reasoning"] = reasoning_text
+            if isinstance(llm_output.summary_update, str) and llm_output.summary_update.strip():
+                narrator_turn_meta["summary_update"] = llm_output.summary_update.strip()
+            if isinstance(getattr(llm_output, "scene_output", None), dict):
+                narrator_turn_meta["scene_output"] = llm_output.scene_output
+                if narration:
+                    narrator_turn_meta["scene_output_rendered"] = narration
+                jsonl = self._scene_output_to_jsonl(
+                    turn_id=None,
+                    game_time=post_turn_game_time,
+                    scene_output=llm_output.scene_output,
+                    turn_visibility=turn_visibility,
+                )
+                if jsonl:
+                    narrator_turn_meta["scene_output_jsonl"] = jsonl
+            narrator_turn = uow.turns.add(
+                campaign_id=turn_input.campaign_id,
+                session_id=turn_input.session_id,
+                actor_id=turn_input.actor_id,
+                kind="narrator",
+                content=narration,
+                meta_json=dump_json(narrator_turn_meta),
+            )
+
+            timer_instruction = llm_output.timer_instruction if turn_input.allow_timer_instruction else None
+            if timer_instruction is not None:
+                uow.timers.cancel_active(turn_input.campaign_id, now)
+                due_at = now + timedelta(seconds=max(30, int(timer_instruction.delay_seconds)))
+                timer = uow.timers.schedule(
+                    campaign_id=turn_input.campaign_id,
+                    session_id=turn_input.session_id,
+                    due_at=due_at,
+                    event_text=timer_instruction.event_text,
+                    interruptible=bool(timer_instruction.interruptible),
+                    interrupt_action=timer_instruction.interrupt_action,
+                )
+                uow.outbox.add(
+                    campaign_id=turn_input.campaign_id,
+                    session_id=turn_input.session_id,
+                    event_type="timer_scheduled",
+                    idempotency_key=f"timer_scheduled:{timer.id}",
+                    payload_json=dump_json(
+                        {
+                            "timer_id": timer.id,
+                            "campaign_id": turn_input.campaign_id,
+                            "session_id": turn_input.session_id,
+                            "due_at": due_at.isoformat(),
+                            "event_text": timer_instruction.event_text,
+                            "interruptible": bool(timer_instruction.interruptible),
+                            "interrupt_scope": str(
+                                getattr(timer_instruction, "interrupt_scope", "global")
+                                or "global"
+                            ),
+                        }
+                    ),
+                )
+
