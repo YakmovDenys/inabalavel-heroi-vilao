@@ -1215,3 +1215,73 @@ class GameEngine:
                     ),
                 )
 
+            if isinstance(llm_output.scene_image_prompt, str) and llm_output.scene_image_prompt.strip():
+                room_key = self._room_key_from_state(player_state)
+                uow.outbox.add(
+                    campaign_id=turn_input.campaign_id,
+                    session_id=turn_input.session_id,
+                    event_type="scene_image_requested",
+                    idempotency_key=f"scene_image:{narrator_turn.id}:{room_key}",
+                    payload_json=dump_json(
+                        {
+                            "campaign_id": turn_input.campaign_id,
+                            "session_id": turn_input.session_id,
+                            "actor_id": turn_input.actor_id,
+                            "turn_id": narrator_turn.id,
+                            "room_key": room_key,
+                            "scene_image_prompt": llm_output.scene_image_prompt.strip(),
+                        }
+                    ),
+                )
+
+            players_data = []
+            for p in uow.players.list_by_campaign(turn_input.campaign_id):
+                players_data.append(
+                    {
+                        "player_id": p.id,
+                        "actor_id": p.actor_id,
+                        "level": p.level,
+                        "xp": p.xp,
+                        "attributes_json": p.attributes_json,
+                        "state_json": p.state_json,
+                    }
+                )
+
+            campaign_state = strip_reserved_campaign_state(campaign_state)
+
+            uow.snapshots.add(
+                turn_id=narrator_turn.id,
+                campaign_id=turn_input.campaign_id,
+                campaign_state_json=dump_json(campaign_state),
+                campaign_characters_json=dump_json(campaign_characters),
+                campaign_summary=summary,
+                campaign_last_narration=narration,
+                players_json=dump_json({"players": players_data}),
+            )
+
+            cas_ok = uow.campaigns.cas_apply_update(
+                campaign_id=turn_input.campaign_id,
+                expected_row_version=current_row_version,
+                values={
+                    "summary": summary,
+                    "state_json": dump_json(campaign_state),
+                    "characters_json": dump_json(campaign_characters),
+                    "last_narration": narration,
+                    "memory_visible_max_turn_id": narrator_turn.id,
+                },
+            )
+            if not cas_ok:
+                raise StaleClaimError("cas_failed")
+
+            uow.inflight.release(turn_input.campaign_id, turn_input.actor_id, claim_token)
+            uow.commit()
+
+            return ResolveTurnResult(
+                status="ok",
+                narration=narration,
+                scene_image_prompt=(llm_output.scene_image_prompt or None),
+                timer_instruction=timer_instruction,
+                give_item=give_item_payload,
+                dice_result=dice_result,
+                active_puzzle=campaign_state.get("_active_puzzle"),
+                active_minigame=campaign_state.get("_active_minigame"),
