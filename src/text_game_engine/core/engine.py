@@ -1354,3 +1354,73 @@ class GameEngine:
 
     @staticmethod
     def _resolve_dice_check(llm_output, player_attributes: dict[str, int], campaign_state: dict[str, Any]):
+        """Process a dice_check from LLM output. Returns (llm_output, DiceCheckResult | None)."""
+        dice_check = getattr(llm_output, "dice_check", None)
+        if dice_check is None:
+            return llm_output, None
+
+        # Build DiceCheckRequest from raw data if needed
+        if isinstance(dice_check, dict):
+            from .types import DiceCheckOutcome
+            on_success_raw = dice_check.get("on_success", {})
+            on_failure_raw = dice_check.get("on_failure", {})
+            dice_check = DiceCheckRequest(
+                attribute=str(dice_check.get("attribute", "")),
+                dc=int(dice_check.get("dc", 10)),
+                context=str(dice_check.get("context", "")),
+                on_success=DiceCheckOutcome(
+                    narration=str(on_success_raw.get("narration", "")),
+                    state_update=dict(on_success_raw.get("state_update") or {}),
+                    player_state_update=dict(on_success_raw.get("player_state_update") or {}),
+                    xp_awarded=int(on_success_raw.get("xp_awarded", 0)),
+                ),
+                on_failure=DiceCheckOutcome(
+                    narration=str(on_failure_raw.get("narration", "")),
+                    state_update=dict(on_failure_raw.get("state_update") or {}),
+                    player_state_update=dict(on_failure_raw.get("player_state_update") or {}),
+                    xp_awarded=int(on_failure_raw.get("xp_awarded", 0)),
+                ),
+            )
+
+        result, outcome = resolve_dice_check(dice_check, player_attributes)
+
+        # Prepend dice result line + append outcome narration
+        dice_line = format_dice_result(result)
+        narration = llm_output.narration or ""
+        parts = [dice_line, narration]
+        if outcome.narration:
+            parts.append(outcome.narration)
+        llm_output.narration = "\n".join(p for p in parts if p)
+
+        # Merge outcome state updates (outcome overrides base on conflict)
+        if not isinstance(llm_output.state_update, dict):
+            llm_output.state_update = {}
+        for k, v in outcome.state_update.items():
+            llm_output.state_update[k] = v
+
+        if not isinstance(llm_output.player_state_update, dict):
+            llm_output.player_state_update = {}
+        for k, v in outcome.player_state_update.items():
+            llm_output.player_state_update[k] = v
+
+        llm_output.xp_awarded = int(llm_output.xp_awarded or 0) + outcome.xp_awarded
+
+        # Store for continuity
+        campaign_state["_last_dice_check"] = asdict(result)
+
+        return llm_output, result
+
+    @staticmethod
+    def _process_puzzle_trigger(llm_output, campaign_state: dict[str, Any]) -> None:
+        """If LLM output includes a puzzle_trigger, generate and store the puzzle."""
+        trigger = getattr(llm_output, "puzzle_trigger", None)
+        if trigger is None:
+            return
+        if isinstance(trigger, dict):
+            from .types import PuzzleTrigger
+            trigger = PuzzleTrigger(
+                puzzle_type=str(trigger.get("puzzle_type", "riddle")),
+                context=str(trigger.get("context", "")),
+                difficulty=str(trigger.get("difficulty", "medium")),
+            )
+        puzzle = PuzzleEngine.generate(trigger)
