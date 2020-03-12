@@ -1285,3 +1285,72 @@ class GameEngine:
                 dice_result=dice_result,
                 active_puzzle=campaign_state.get("_active_puzzle"),
                 active_minigame=campaign_state.get("_active_minigame"),
+                tool_calls=llm_output.tool_calls or [],
+            )
+
+    # ------------------------------------------------------------------
+    # Dice / Puzzle / Minigame helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _pre_llm_puzzle_minigame(context: TurnContext, turn_input: ResolveTurnInput) -> None:
+        """Validate player input against active puzzle / minigame BEFORE the LLM call.
+
+        Results are injected into ``context.campaign_state`` so the LLM sees them
+        in the prompt and can narrate accordingly.
+        """
+        active_puzzle = context.campaign_state.get("_active_puzzle")
+        if active_puzzle:
+            puzzle_state = PuzzleState.from_dict(active_puzzle)
+            action = turn_input.action.strip().lower()
+            # Handle special keywords
+            if action in ("give up", "abandon puzzle"):
+                puzzle_state.failed = True
+                context.campaign_state["_puzzle_result"] = {
+                    "correct": False,
+                    "feedback": "Puzzle abandoned.",
+                    "solved": False,
+                    "failed": True,
+                }
+                context.campaign_state["_active_puzzle"] = puzzle_state.to_dict()
+            elif action in ("hint", "puzzle hint"):
+                hint = PuzzleEngine.get_hint(puzzle_state)
+                context.campaign_state["_puzzle_result"] = {
+                    "hint": hint or "No more hints available.",
+                }
+                context.campaign_state["_active_puzzle"] = puzzle_state.to_dict()
+            elif PuzzleEngine.is_puzzle_attempt(puzzle_state, turn_input.action):
+                correct, feedback = PuzzleEngine.validate_answer(puzzle_state, turn_input.action)
+                context.campaign_state["_puzzle_result"] = {
+                    "correct": correct,
+                    "feedback": feedback,
+                    "solved": puzzle_state.solved,
+                    "failed": puzzle_state.failed,
+                }
+                context.campaign_state["_active_puzzle"] = puzzle_state.to_dict()
+
+        active_minigame = context.campaign_state.get("_active_minigame")
+        if active_minigame:
+            game_state = MinigameState.from_dict(active_minigame)
+            action = turn_input.action.strip().lower()
+            if action in ("quit game", "forfeit", "quit", "resign"):
+                game_state.status = "npc_won"
+                context.campaign_state["_minigame_result"] = {
+                    "valid": True,
+                    "message": "You forfeit the game.",
+                    "finished": True,
+                    "board": MinigameEngine.render_board(game_state),
+                }
+                context.campaign_state["_active_minigame"] = game_state.to_dict()
+            elif MinigameEngine.is_game_move(game_state, turn_input.action):
+                valid, msg = MinigameEngine.player_move(game_state, turn_input.action)
+                context.campaign_state["_minigame_result"] = {
+                    "valid": valid,
+                    "message": msg,
+                    "finished": MinigameEngine.is_finished(game_state),
+                    "board": MinigameEngine.render_board(game_state),
+                }
+                context.campaign_state["_active_minigame"] = game_state.to_dict()
+
+    @staticmethod
+    def _resolve_dice_check(llm_output, player_attributes: dict[str, int], campaign_state: dict[str, Any]):
