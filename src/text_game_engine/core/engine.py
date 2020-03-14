@@ -1424,3 +1424,73 @@ class GameEngine:
                 difficulty=str(trigger.get("difficulty", "medium")),
             )
         puzzle = PuzzleEngine.generate(trigger)
+        campaign_state["_active_puzzle"] = puzzle.to_dict()
+        llm_output.narration = (llm_output.narration or "") + "\n\n" + puzzle.question
+
+    @staticmethod
+    def _process_minigame_challenge(llm_output, campaign_state: dict[str, Any]) -> None:
+        """If LLM output includes a minigame_challenge, create the game."""
+        challenge = getattr(llm_output, "minigame_challenge", None)
+        if challenge is None:
+            return
+        if isinstance(challenge, dict):
+            from .types import MinigameChallenge
+            challenge = MinigameChallenge(
+                game_type=str(challenge.get("game_type", "")),
+                opponent_slug=str(challenge.get("opponent_slug", "")),
+                stakes=str(challenge.get("stakes", "")),
+            )
+        try:
+            game = MinigameEngine.new_game(challenge)
+        except ValueError:
+            return
+        campaign_state["_active_minigame"] = game.to_dict()
+        llm_output.narration = (llm_output.narration or "") + "\n\n" + MinigameEngine.render_board(game)
+
+    def _release_claim_best_effort(self, campaign_id: str, actor_id: str, claim_token: str) -> None:
+        try:
+            with self._uow_factory() as uow:
+                uow.inflight.release(campaign_id, actor_id, claim_token)
+                uow.commit()
+        except Exception:
+            return
+
+    def _room_key_from_state(self, state: dict[str, Any]) -> str:
+        for key in ("room_id", "location", "room_title", "room_summary"):
+            raw = str(state.get(key) or "").strip().lower()
+            if raw:
+                return raw[:120]
+        return "unknown-room"
+
+    @staticmethod
+    def _fallback_narration_from_updates(
+        *,
+        summary_update: object,
+        state_update: object,
+        player_state_update: object,
+        character_updates: object,
+        location_updates: object,
+    ) -> str:
+        if isinstance(player_state_update, dict):
+            room_summary = str(player_state_update.get("room_summary") or "").strip()
+            if room_summary:
+                return room_summary[:300]
+            room_title = str(player_state_update.get("room_title") or "").strip()
+            if room_title:
+                return f"{room_title}."
+        summary_line = str(summary_update or "").strip()
+        if summary_line:
+            return summary_line.splitlines()[0][:300]
+        if isinstance(character_updates, dict) and character_updates:
+            return "Character roster updated."
+        if isinstance(location_updates, dict) and location_updates:
+            return "Location records updated."
+        if isinstance(state_update, dict) and state_update:
+            return "Noted."
+        if isinstance(player_state_update, dict) and player_state_update:
+            return "Noted."
+        return ""
+
+    @classmethod
+    def _apply_character_updates(
+        cls,
