@@ -1702,3 +1702,73 @@ class GameEngine:
                         merged[target_slug][key] = value
                         if key in priority_updates:
                             fact_priorities[key] = priority_updates[key]
+                if fact_priorities:
+                    merged[target_slug][cls.LOCATION_FACT_PRIORITIES_KEY] = fact_priorities
+                else:
+                    merged[target_slug].pop(cls.LOCATION_FACT_PRIORITIES_KEY, None)
+            else:
+                if on_rails:
+                    continue
+                new_row = dict(normalized_fields)
+                if priority_updates:
+                    new_row[cls.LOCATION_FACT_PRIORITIES_KEY] = dict(priority_updates)
+                merged[target_slug or slug] = new_row
+        return merged
+
+    @staticmethod
+    def _normalize_entity_field_key(raw_key: object) -> str:
+        text = re.sub(r"[^a-z0-9]+", "_", str(raw_key or "").strip().lower()).strip("_")
+        return re.sub(r"_+", "_", text)
+
+    @classmethod
+    def _match_prefixed_entity_slug(
+        cls,
+        raw_key: object,
+        candidates: list[str],
+    ) -> tuple[str | None, str]:
+        key_text = cls._normalize_entity_field_key(raw_key)
+        if not key_text:
+            return None, ""
+        best_slug = None
+        best_field = ""
+        best_len = -1
+        for slug in candidates:
+            slug_text = cls._normalize_entity_field_key(slug)
+            if not slug_text:
+                continue
+            if key_text == slug_text:
+                if len(slug_text) > best_len:
+                    best_slug = slug
+                    best_field = ""
+                    best_len = len(slug_text)
+                continue
+            prefix = f"{slug_text}_"
+            if key_text.startswith(prefix) and len(slug_text) > best_len:
+                best_slug = slug
+                best_field = key_text[len(prefix):].strip("_")
+                best_len = len(slug_text)
+        return best_slug, best_field
+
+    @classmethod
+    def _known_location_slugs_for_updates(
+        cls,
+        campaign_state: dict[str, Any],
+        existing_chars: dict[str, Any],
+        player_state: dict[str, Any] | None = None,
+    ) -> list[str]:
+        slugs: list[str] = []
+
+        def _add(value: object) -> None:
+            text = re.sub(r"[^a-z0-9]+", "-", str(value or "").strip().lower()).strip("-")
+            if text and text not in slugs:
+                slugs.append(text)
+
+        if isinstance(campaign_state, dict):
+            for slug in (campaign_state.get(cls.LOCATION_CARDS_STATE_KEY) or {}).keys():
+                _add(slug)
+        if isinstance(existing_chars, dict):
+            for row in existing_chars.values():
+                if isinstance(row, dict):
+                    _add(row.get("location"))
+        if isinstance(player_state, dict):
+            _add(player_state.get("location"))
