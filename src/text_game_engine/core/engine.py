@@ -1633,3 +1633,72 @@ class GameEngine:
             if text in {"scene", "active", "local"}:
                 return "scene"
             if text in {"low", "minor", "ephemeral", "temporary"}:
+                return "low"
+            return None
+
+        def _extract_priority_payload(fields: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+            clean_fields: dict[str, Any] = {}
+            priorities: dict[str, str] = {}
+            raw_priority_map = fields.get(cls.LOCATION_FACT_PRIORITIES_KEY)
+            if isinstance(raw_priority_map, dict):
+                for raw_key, raw_value in raw_priority_map.items():
+                    field_key = str(raw_key or "").strip()
+                    priority = _normalize_priority(raw_value)
+                    if field_key and priority:
+                        priorities[field_key] = priority
+            for key, value in fields.items():
+                if key == cls.LOCATION_FACT_PRIORITIES_KEY:
+                    continue
+                if isinstance(value, dict):
+                    wrapper_keys = {str(item).strip().lower() for item in value.keys()}
+                    if "value" in wrapper_keys and wrapper_keys <= {"value", "priority"}:
+                        clean_fields[key] = value.get("value")
+                        priority = _normalize_priority(value.get("priority"))
+                        if priority:
+                            priorities[key] = priority
+                        continue
+                clean_fields[key] = value
+            return clean_fields, priorities
+
+        merged = dict(existing) if isinstance(existing, dict) else {}
+        if not isinstance(updates, dict):
+            return merged
+        for raw_slug, fields in updates.items():
+            slug = str(raw_slug or "").strip()
+            if not slug:
+                continue
+            target_slug = cls._resolve_existing_location_slug(merged, slug)
+            delete_requested = (
+                fields is None
+                or (
+                    isinstance(fields, str)
+                    and fields.strip().lower() in {"delete", "remove", "null"}
+                )
+                or (
+                    isinstance(fields, dict)
+                    and bool(
+                        fields.get("remove")
+                        or fields.get("delete")
+                        or fields.get("_delete")
+                        or fields.get("deleted")
+                    )
+                )
+            )
+            if delete_requested:
+                merged.pop(target_slug or slug, None)
+                continue
+            if not isinstance(fields, dict):
+                continue
+            normalized_fields, priority_updates = _extract_priority_payload(fields)
+            if target_slug and target_slug in merged and isinstance(merged[target_slug], dict):
+                fact_priorities = merged[target_slug].get(cls.LOCATION_FACT_PRIORITIES_KEY)
+                if not isinstance(fact_priorities, dict):
+                    fact_priorities = {}
+                for key, value in normalized_fields.items():
+                    if value is None:
+                        merged[target_slug].pop(key, None)
+                        fact_priorities.pop(key, None)
+                    else:
+                        merged[target_slug][key] = value
+                        if key in priority_updates:
+                            fact_priorities[key] = priority_updates[key]
