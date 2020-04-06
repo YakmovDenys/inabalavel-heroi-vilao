@@ -1563,3 +1563,73 @@ class GameEngine:
                     continue
                 # New character — store everything.
                 new_entry = dict(fields)
+                new_entry.pop("location_last_updated", None)
+                new_location_raw = str(new_entry.get("location") or "").strip()
+                if location_stamp and new_location_raw:
+                    new_entry["location_last_updated"] = {
+                        **location_stamp,
+                        "loc": new_location_raw,
+                    }
+                merged[slug] = new_entry
+        return merged
+
+    @classmethod
+    def _resolve_existing_location_slug(
+        cls,
+        existing: dict[str, Any],
+        raw_slug: object,
+    ) -> str | None:
+        slug = str(raw_slug or "").strip()
+        if not slug:
+            return None
+        canonical = re.sub(r"[^a-z0-9]+", "-", slug.lower()).strip("-")
+        if slug in existing:
+            return slug
+        if canonical and canonical in existing:
+            return canonical
+        partial_matches: list[str] = []
+        for existing_slug, existing_fields in existing.items():
+            existing_canonical = re.sub(
+                r"[^a-z0-9]+", "-", str(existing_slug).lower()
+            ).strip("-")
+            if canonical and canonical == existing_canonical:
+                return str(existing_slug)
+            if canonical and (
+                existing_canonical.startswith(canonical)
+                or canonical in existing_canonical
+            ):
+                partial_matches.append(str(existing_slug))
+            if isinstance(existing_fields, dict):
+                name_canonical = re.sub(
+                    r"[^a-z0-9]+", "-",
+                    str(existing_fields.get("name") or "").lower(),
+                ).strip("-")
+                if canonical and canonical == name_canonical:
+                    return str(existing_slug)
+                if canonical and (
+                    name_canonical.startswith(canonical)
+                    or canonical in name_canonical
+                ):
+                    partial_matches.append(str(existing_slug))
+        if canonical:
+            unique_matches = list(dict.fromkeys(partial_matches))
+            if len(unique_matches) == 1:
+                return unique_matches[0]
+        return None
+
+    @classmethod
+    def _apply_location_updates(
+        cls,
+        existing: dict[str, Any],
+        updates: dict[str, Any],
+        on_rails: bool = False,
+    ) -> dict[str, Any]:
+        def _normalize_priority(value: object) -> str | None:
+            text = re.sub(r"[^a-z]+", "-", str(value or "").strip().lower()).strip("-")
+            if not text:
+                return None
+            if text in {"critical", "always", "sticky", "persistent"}:
+                return "critical"
+            if text in {"scene", "active", "local"}:
+                return "scene"
+            if text in {"low", "minor", "ephemeral", "temporary"}:
