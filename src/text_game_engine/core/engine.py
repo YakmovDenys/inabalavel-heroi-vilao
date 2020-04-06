@@ -1494,3 +1494,72 @@ class GameEngine:
     @classmethod
     def _apply_character_updates(
         cls,
+        existing: dict[str, Any],
+        updates: dict[str, Any],
+        on_rails: bool = False,
+        game_time: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        merged = dict(existing) if isinstance(existing, dict) else {}
+        if not isinstance(updates, dict):
+            return merged
+        location_stamp: dict[str, Any] | None = None
+        if isinstance(game_time, dict) and game_time:
+            location_stamp = cls._extract_game_time_snapshot({"game_time": game_time})
+        for raw_slug, fields in updates.items():
+            slug = str(raw_slug).strip()
+            if not slug:
+                continue
+
+            target_slug = cls._resolve_existing_character_slug(merged, slug)
+
+            delete_requested = (
+                fields is None
+                or (
+                    isinstance(fields, str)
+                    and fields.strip().lower() in {"delete", "remove", "null"}
+                )
+                or (
+                    isinstance(fields, dict)
+                    and bool(
+                        fields.get("remove")
+                        or fields.get("delete")
+                        or fields.get("_delete")
+                        or fields.get("deleted")
+                    )
+                )
+            )
+            if delete_requested:
+                merged.pop(target_slug or slug, None)
+                continue
+
+            if not isinstance(fields, dict):
+                continue
+            if target_slug and target_slug in merged:
+                # Existing character — only accept mutable fields.
+                _IMMUTABLE: set[str] = {"location_last_updated"}
+                old_location = str(merged[target_slug].get("location") or "").strip().lower()
+                for key, value in fields.items():
+                    if key not in _IMMUTABLE:
+                        merged[target_slug][key] = value
+                new_location_raw = str(merged[target_slug].get("location") or "").strip()
+                new_location = new_location_raw.lower()
+                if location_stamp and new_location_raw and old_location != new_location:
+                    merged[target_slug]["location_last_updated"] = {
+                        **location_stamp,
+                        "loc": new_location_raw,
+                    }
+                # If location changed but current_status wasn't updated,
+                # clear the stale status to avoid contradictions.
+                if (
+                    "location" in fields
+                    and "current_status" not in fields
+                    and "current_status" in merged[target_slug]
+                ):
+                    new_location = str(fields["location"] or "").strip().lower()
+                    if old_location and new_location and old_location != new_location:
+                        merged[target_slug]["current_status"] = ""
+            else:
+                if on_rails:
+                    continue
+                # New character — store everything.
+                new_entry = dict(fields)
