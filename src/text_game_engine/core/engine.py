@@ -1772,3 +1772,72 @@ class GameEngine:
                     _add(row.get("location"))
         if isinstance(player_state, dict):
             _add(player_state.get("location"))
+        return slugs
+
+    @classmethod
+    def _relocate_entity_state_updates(
+        cls,
+        state_update: object,
+        *,
+        campaign_state: dict[str, Any],
+        existing_chars: dict[str, Any],
+        player_state: dict[str, Any] | None = None,
+        character_updates: object = None,
+        location_updates: object = None,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], int]:
+        if not isinstance(state_update, dict):
+            clean_character_updates = (
+                dict(character_updates) if isinstance(character_updates, dict) else {}
+            )
+            clean_location_updates = (
+                dict(location_updates) if isinstance(location_updates, dict) else {}
+            )
+            return {}, clean_character_updates, clean_location_updates, 0
+
+        out = dict(state_update)
+        merged_character_updates = (
+            dict(character_updates) if isinstance(character_updates, dict) else {}
+        )
+        merged_location_updates = (
+            dict(location_updates) if isinstance(location_updates, dict) else {}
+        )
+        existing_locations = {}
+        if isinstance(campaign_state, dict):
+            raw_locations = campaign_state.get(cls.LOCATION_CARDS_STATE_KEY)
+            if isinstance(raw_locations, dict):
+                existing_locations = dict(raw_locations)
+        known_location_slugs = cls._known_location_slugs_for_updates(
+            campaign_state,
+            existing_chars,
+            player_state,
+        )
+        consumed = 0
+
+        def _merge_overlay(
+            target: dict[str, Any],
+            slug: str,
+            value: object,
+        ) -> bool:
+            if value is None:
+                target[slug] = None
+                return True
+            if isinstance(value, dict):
+                current = target.get(slug)
+                if current is None or not isinstance(current, dict):
+                    current = {}
+                current.update(value)
+                target[slug] = current
+                return True
+            return False
+
+        for raw_key, value in list(out.items()):
+            resolved_char_slug = cls._resolve_existing_character_slug(existing_chars, raw_key)
+            if resolved_char_slug and _merge_overlay(merged_character_updates, resolved_char_slug, value):
+                out.pop(raw_key, None)
+                consumed += 1
+                continue
+            resolved_location_slug = None
+            if known_location_slugs:
+                resolved_location_slug = cls._resolve_existing_location_slug(
+                    {slug: existing_locations.get(slug, {}) for slug in known_location_slugs},
+                    raw_key,
