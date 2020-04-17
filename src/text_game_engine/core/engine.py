@@ -1911,3 +1911,72 @@ class GameEngine:
                 continue
             old_location_raw = str(entry.get("location") or "").strip()
             for field in overlay_mutable:
+                if field not in overlay:
+                    continue
+                new_val = overlay[field]
+                if new_val is None:
+                    continue
+                if entry.get(field) != new_val:
+                    entry[field] = new_val
+                    changed += 1
+            new_location_raw = str(entry.get("location") or "").strip()
+            if (
+                location_stamp
+                and new_location_raw
+                and old_location_raw.lower() != new_location_raw.lower()
+            ):
+                entry["location_last_updated"] = {
+                    **location_stamp,
+                    "loc": new_location_raw,
+                }
+        return merged, changed
+
+    @classmethod
+    def _resolve_existing_character_slug(
+        cls,
+        existing: dict[str, Any],
+        raw_slug: object,
+    ) -> str | None:
+        slug = str(raw_slug or "").strip()
+        if not slug:
+            return None
+        canonical = re.sub(r"[^a-z0-9]+", "-", slug.lower()).strip("-")
+        if slug in existing:
+            return slug
+        if canonical and canonical in existing:
+            return canonical
+        partial_matches: list[str] = []
+        for existing_slug, existing_fields in existing.items():
+            existing_canonical = re.sub(
+                r"[^a-z0-9]+", "-", str(existing_slug).lower()
+            ).strip("-")
+            if canonical and canonical == existing_canonical:
+                return str(existing_slug)
+            if canonical and (
+                existing_canonical.startswith(canonical)
+                or canonical in existing_canonical
+            ):
+                partial_matches.append(str(existing_slug))
+            if isinstance(existing_fields, dict):
+                name_canonical = re.sub(
+                    r"[^a-z0-9]+", "-",
+                    str(existing_fields.get("name") or "").lower(),
+                ).strip("-")
+                if canonical and canonical == name_canonical:
+                    return str(existing_slug)
+                if canonical and (
+                    name_canonical.startswith(canonical)
+                    or canonical in name_canonical
+                ):
+                    partial_matches.append(str(existing_slug))
+        if canonical:
+            unique_matches = list(dict.fromkeys(partial_matches))
+            if len(unique_matches) == 1:
+                return unique_matches[0]
+        return None
+
+    @classmethod
+    def _character_updates_from_state_nulls(
+        cls,
+        state_update: dict[str, Any] | Any,
+        existing_chars: dict[str, Any],
