@@ -1841,3 +1841,73 @@ class GameEngine:
                 resolved_location_slug = cls._resolve_existing_location_slug(
                     {slug: existing_locations.get(slug, {}) for slug in known_location_slugs},
                     raw_key,
+                )
+            if resolved_location_slug and _merge_overlay(merged_location_updates, resolved_location_slug, value):
+                out.pop(raw_key, None)
+                consumed += 1
+                continue
+
+        character_slugs = sorted(
+            [str(slug) for slug in existing_chars.keys()],
+            key=lambda row: len(cls._normalize_entity_field_key(row)),
+            reverse=True,
+        )
+        location_slugs = sorted(
+            known_location_slugs,
+            key=lambda row: len(cls._normalize_entity_field_key(row)),
+            reverse=True,
+        )
+        for raw_key, value in list(out.items()):
+            if isinstance(value, dict):
+                continue
+            matched_char_slug, char_field = cls._match_prefixed_entity_slug(raw_key, character_slugs)
+            if matched_char_slug and char_field:
+                current = merged_character_updates.get(matched_char_slug)
+                if current is None or not isinstance(current, dict):
+                    current = {}
+                current[char_field] = value
+                merged_character_updates[matched_char_slug] = current
+                out.pop(raw_key, None)
+                consumed += 1
+                continue
+            matched_location_slug, location_field = cls._match_prefixed_entity_slug(
+                raw_key,
+                location_slugs,
+            )
+            if matched_location_slug and location_field:
+                current = merged_location_updates.get(matched_location_slug)
+                if current is None or not isinstance(current, dict):
+                    current = {}
+                current[location_field] = value
+                merged_location_updates[matched_location_slug] = current
+                out.pop(raw_key, None)
+                consumed += 1
+
+        return out, merged_character_updates, merged_location_updates, consumed
+
+    @classmethod
+    def _sync_npc_locations_from_state_to_roster(
+        cls,
+        existing: dict[str, Any],
+        state_update: dict[str, Any],
+        game_time: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], int]:
+        merged = dict(existing) if isinstance(existing, dict) else {}
+        if not isinstance(state_update, dict) or not merged:
+            return merged, 0
+        overlay_mutable = {"location", "current_status", "allegiance", "evolving_personality"}
+        location_stamp: dict[str, Any] | None = None
+        if isinstance(game_time, dict) and game_time:
+            location_stamp = cls._extract_game_time_snapshot({"game_time": game_time})
+        changed = 0
+        for slug, overlay in state_update.items():
+            if not isinstance(overlay, dict):
+                continue
+            target_slug = cls._resolve_existing_character_slug(merged, slug)
+            if not target_slug or target_slug not in merged:
+                continue
+            entry = merged[target_slug]
+            if not isinstance(entry, dict):
+                continue
+            old_location_raw = str(entry.get("location") or "").strip()
+            for field in overlay_mutable:
