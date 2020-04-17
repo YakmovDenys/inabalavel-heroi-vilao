@@ -1980,3 +1980,73 @@ class GameEngine:
         cls,
         state_update: dict[str, Any] | Any,
         existing_chars: dict[str, Any],
+    ) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if not isinstance(state_update, dict) or not isinstance(existing_chars, dict):
+            return out
+        for key, value in state_update.items():
+            if value is not None:
+                continue
+            resolved = cls._resolve_existing_character_slug(existing_chars, key)
+            if resolved:
+                out[resolved] = None
+        return out
+
+    @classmethod
+    def _character_delete_requested(cls, fields: object) -> bool:
+        return bool(
+            fields is None
+            or (
+                isinstance(fields, str)
+                and fields.strip().lower() in {"delete", "remove", "null"}
+            )
+            or (
+                isinstance(fields, dict)
+                and bool(
+                    fields.get("remove")
+                    or fields.get("delete")
+                    or fields.get("_delete")
+                    or fields.get("deleted")
+                )
+            )
+        )
+
+    @classmethod
+    def _character_delete_allowed(
+        cls,
+        *,
+        raw_slug: str,
+        fields: object,
+        existing_row: dict[str, Any] | None,
+        context_text: str,
+    ) -> bool:
+        context = " ".join(str(context_text or "").lower().split())
+        if not context:
+            return False
+        if isinstance(fields, dict) and str(fields.get("deceased_reason") or "").strip():
+            return True
+
+        remove_cues = (
+            "remove from roster",
+            "roster remove",
+            "remove character",
+            "delete character",
+            "drop character",
+            "purge duplicate",
+            "duplicate",
+            "cleanup roster",
+            "roster cleanup",
+            "retcon",
+            "written out",
+            "no longer in story",
+        )
+        death_cues = (
+            "dead",
+            "dies",
+            "died",
+            "killed",
+            "murdered",
+            "executed",
+            "corpse",
+            "funeral",
+            "deceased",
