@@ -2050,3 +2050,72 @@ class GameEngine:
             "corpse",
             "funeral",
             "deceased",
+        )
+        has_delete_intent = any(cue in context for cue in remove_cues) or any(
+            cue in context for cue in death_cues
+        )
+        if not has_delete_intent:
+            return False
+
+        aliases: list[str] = []
+        slug_alias = re.sub(r"[^a-z0-9]+", " ", str(raw_slug or "").lower()).strip()
+        if slug_alias:
+            aliases.append(slug_alias)
+        if isinstance(existing_row, dict):
+            name_alias = re.sub(
+                r"[^a-z0-9]+", " ",
+                str(existing_row.get("name") or "").lower(),
+            ).strip()
+            if name_alias:
+                aliases.append(name_alias)
+        for alias in aliases:
+            if alias and alias in context:
+                return True
+            tokens = [t for t in alias.split() if len(t) >= 4]
+            if any(token in context for token in tokens):
+                return True
+        return False
+
+    @classmethod
+    def _sanitize_character_removals(
+        cls,
+        existing_chars: dict[str, Any],
+        updates: object,
+        *,
+        resolution_context: str = "",
+        campaign_state: dict[str, Any] | None = None,
+        counter_key: str = "character_remove_blocked",
+    ) -> dict[str, Any]:
+        if not isinstance(updates, dict):
+            return {}
+        # Character deletion is now fully model-controlled (reasoning + structured updates).
+        # Keep this hook for compatibility, but do not block removals.
+        return dict(updates)
+
+    @classmethod
+    def _guard_state_null_character_prunes(
+        cls,
+        state_update: object,
+        existing_chars: dict[str, Any],
+        *,
+        resolution_context: str = "",
+        campaign_state: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(state_update, dict):
+            return {}
+        if not isinstance(existing_chars, dict):
+            return dict(state_update)
+        candidate_deletes: dict[str, Any] = {}
+        for raw_key, value in state_update.items():
+            if value is not None:
+                continue
+            resolved = cls._resolve_existing_character_slug(existing_chars, raw_key)
+            if resolved:
+                candidate_deletes[str(raw_key)] = None
+        if not candidate_deletes:
+            return dict(state_update)
+        allowed_deletes = cls._sanitize_character_removals(
+            existing_chars,
+            candidate_deletes,
+            resolution_context=resolution_context,
+            campaign_state=campaign_state,
