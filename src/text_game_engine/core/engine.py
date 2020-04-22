@@ -2119,3 +2119,73 @@ class GameEngine:
             candidate_deletes,
             resolution_context=resolution_context,
             campaign_state=campaign_state,
+            counter_key="state_character_prune_blocked",
+        )
+        out = dict(state_update)
+        for raw_key in candidate_deletes.keys():
+            if raw_key not in allowed_deletes:
+                out.pop(raw_key, None)
+        return out
+
+    @staticmethod
+    def _extract_game_time_snapshot(state: dict[str, Any] | None) -> dict[str, int]:
+        game_time = state.get("game_time") if isinstance(state, dict) else {}
+        if not isinstance(game_time, dict):
+            game_time = {}
+        try:
+            day = int(game_time.get("day", 1))
+        except (TypeError, ValueError):
+            day = 1
+        try:
+            hour = int(game_time.get("hour", 8))
+        except (TypeError, ValueError):
+            hour = 8
+        try:
+            minute = int(game_time.get("minute", 0))
+        except (TypeError, ValueError):
+            minute = 0
+        day = max(1, day)
+        hour = min(23, max(0, hour))
+        minute = min(59, max(0, minute))
+        return {"day": day, "hour": hour, "minute": minute}
+
+    @staticmethod
+    def _coerce_non_negative_int(value: object, default: int = 0) -> int:
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return default
+        return parsed if parsed >= 0 else default
+
+    @staticmethod
+    def _scene_output_to_jsonl(
+        *,
+        turn_id: int | None,
+        game_time: dict[str, int],
+        scene_output: dict[str, Any] | None,
+        turn_visibility: dict[str, Any] | None,
+    ) -> str:
+        """Serialize scene_output beats to JSONL for structured storage."""
+        if not isinstance(scene_output, dict):
+            return ""
+        beats = scene_output.get("beats")
+        if not isinstance(beats, list) or not beats:
+            return ""
+        _int = GameEngine._coerce_non_negative_int
+        gt = game_time if isinstance(game_time, dict) else {}
+        lines: list[str] = []
+        header = {
+            "kind": "turn",
+            "turn_id": turn_id,
+            "day": _int(gt.get("day", 1), default=1),
+            "hour": _int(gt.get("hour", 0), default=0),
+            "minute": _int(gt.get("minute", 0), default=0),
+            "location_key": scene_output.get("location_key"),
+            "context_key": scene_output.get("context_key"),
+            "visibility": str((turn_visibility or {}).get("scope") or "").strip().lower() or "local",
+        }
+        lines.append(json.dumps(header, ensure_ascii=False, separators=(",", ":")))
+        for beat_index, beat in enumerate(beats):
+            if not isinstance(beat, dict):
+                continue
+            line = {
