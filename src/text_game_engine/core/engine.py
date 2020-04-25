@@ -2328,3 +2328,73 @@ class GameEngine:
             return 30
         if any(token in combined for token in ("fight", "combat", "attack", "shoot", "chase", "run")):
             return 8
+        if any(token in action_l for token in ("look", "examine", "inspect", "ask", "say", "talk")):
+            return 3
+        return cls.DEFAULT_TURN_ADVANCE_MINUTES
+
+    @classmethod
+    def _extract_time_skip_request(cls, action_text: object) -> dict[str, Any] | None:
+        text = " ".join(str(action_text or "").strip().split())
+        if not text:
+            return None
+        match = re.match(
+            r"^(?:time[\s-]*skip|timeskip)\b(?:\s+(.*))?$",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            return None
+        desc = str(match.group(1) or "").strip()
+        minutes = 60
+        total = 0
+        found = False
+        for raw_value, unit in re.findall(
+            r"(\d+(?:\.\d+)?)\s*(d(?:ays?)?|h(?:ours?|rs?)?|m(?:in(?:ute)?s?)?)\b",
+            desc,
+            flags=re.IGNORECASE,
+        ):
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError):
+                continue
+            unit_l = unit.lower()
+            if unit_l.startswith("d"):
+                total += int(round(value * 24 * 60))
+            elif unit_l.startswith("h"):
+                total += int(round(value * 60))
+            else:
+                total += int(round(value))
+            found = True
+        if found and total > 0:
+            minutes = total
+        minutes = max(1, min(7 * 24 * 60, int(minutes)))
+        return {"minutes": minutes, "description": desc}
+
+    @classmethod
+    def _ensure_game_time_progress(
+        cls,
+        campaign_state: dict[str, Any],
+        pre_turn_game_time: dict[str, int],
+        *,
+        action_text: str,
+        narration_text: str,
+    ) -> dict[str, Any]:
+        if not isinstance(campaign_state, dict):
+            return campaign_state
+        pre_snapshot = (
+            pre_turn_game_time
+            if isinstance(pre_turn_game_time, dict)
+            else cls._extract_game_time_snapshot(campaign_state)
+        )
+        cur_snapshot = cls._extract_game_time_snapshot(campaign_state)
+        pre_total = cls._game_time_to_total_minutes(pre_snapshot)
+        cur_total = cls._game_time_to_total_minutes(cur_snapshot)
+        time_skip_request = cls._extract_time_skip_request(action_text)
+        start_day_of_week = cls._campaign_start_day_of_week(campaign_state)
+
+        if cur_total > pre_total:
+            if time_skip_request is None and not cls._is_ooc_action_text(action_text):
+                speed_multiplier = cls._speed_multiplier_from_state(campaign_state)
+                min_step = max(1, int(round(cls.MIN_TURN_ADVANCE_MINUTES * speed_multiplier)))
+                min_total = pre_total + min_step
+                cur_total = max(cur_total, min_total)
