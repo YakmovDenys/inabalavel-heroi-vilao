@@ -2259,3 +2259,72 @@ class GameEngine:
             return "monday"
         return cls._normalize_weekday_name(
             campaign_state.get(cls.CLOCK_START_DAY_OF_WEEK_KEY, "monday")
+        )
+
+    @classmethod
+    def _weekday_for_day(cls, *, day: int, start_day_of_week: str) -> str:
+        start = cls._normalize_weekday_name(start_day_of_week)
+        try:
+            start_idx = cls.WEEKDAY_NAMES.index(start)
+        except ValueError:
+            start_idx = 0
+        offset = max(1, int(day)) - 1
+        return cls.WEEKDAY_NAMES[(start_idx + offset) % len(cls.WEEKDAY_NAMES)]
+
+    @classmethod
+    def _game_time_from_total_minutes(
+        cls,
+        total_minutes: int,
+        *,
+        start_day_of_week: str = "monday",
+    ) -> dict[str, Any]:
+        total = max(0, int(total_minutes))
+        day = (total // (24 * 60)) + 1
+        within = total % (24 * 60)
+        hour = within // 60
+        minute = within % 60
+        period = cls._game_period_from_hour(hour)
+        day_of_week = cls._weekday_for_day(
+            day=day,
+            start_day_of_week=start_day_of_week,
+        )
+        return {
+            "day": day,
+            "hour": hour,
+            "minute": minute,
+            "period": period,
+            "day_of_week": day_of_week,
+            "date_label": f"{day_of_week.title()}, Day {day}, {period.title()}",
+        }
+
+    @classmethod
+    def _speed_multiplier_from_state(cls, campaign_state: dict[str, Any]) -> float:
+        raw = campaign_state.get("speed_multiplier", 1.0) if isinstance(campaign_state, dict) else 1.0
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = 1.0
+        if value <= 0:
+            return 1.0
+        return max(0.1, min(10.0, value))
+
+    @classmethod
+    def _time_model_from_state(cls, campaign_state: dict[str, Any] | None) -> str:
+        raw = str((campaign_state or {}).get("time_model") or "").strip().lower()
+        if raw == cls.TIME_MODEL_INDIVIDUAL_CLOCKS:
+            return cls.TIME_MODEL_INDIVIDUAL_CLOCKS
+        return cls.TIME_MODEL_SHARED_CLOCK
+
+    @classmethod
+    def _estimate_turn_time_advance_minutes(cls, action_text: str, narration_text: str) -> int:
+        action_l = str(action_text or "").lower()
+        combined = f"{action_l}\n{str(narration_text or '').lower()}"
+        if any(token in combined for token in ("time skip", "timeskip", "time-skip")):
+            return 60
+        if any(
+            token in combined
+            for token in ("sleep", "rest", "nap", "wait", "travel", "drive", "ride", "fly", "journey")
+        ):
+            return 30
+        if any(token in combined for token in ("fight", "combat", "attack", "shoot", "chase", "run")):
+            return 8
