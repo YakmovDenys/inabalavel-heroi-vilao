@@ -2189,3 +2189,73 @@ class GameEngine:
             if not isinstance(beat, dict):
                 continue
             line = {
+                "kind": "beat",
+                "turn_id": turn_id,
+                "index": beat_index,
+                "reasoning": str(beat.get("reasoning") or "").strip(),
+                "type": str(beat.get("type") or "narration").strip(),
+                "speaker": str(beat.get("speaker") or "narrator").strip(),
+                "actors": list(beat.get("actors") or []),
+                "listeners": list(beat.get("listeners") or []),
+                "visibility": str(beat.get("visibility") or "local").strip(),
+                "visible_actor_ids": list(beat.get("visible_actor_ids") or beat.get("aware_discord_ids") or []),
+                "aware_npc_slugs": list(beat.get("aware_npc_slugs") or []),
+                "location_key": beat.get("location_key"),
+                "context_key": beat.get("context_key"),
+                "text": str(beat.get("text") or "").strip(),
+            }
+            lines.append(json.dumps(line, ensure_ascii=False, separators=(",", ":")))
+        return "\n".join(lines)
+
+    @staticmethod
+    def _is_ooc_action_text(action_text: object) -> bool:
+        return bool(re.match(r"\s*\[OOC\b", str(action_text or ""), re.IGNORECASE))
+
+    @staticmethod
+    def _game_period_from_hour(hour: int) -> str:
+        if 5 <= hour <= 11:
+            return "morning"
+        if 12 <= hour <= 16:
+            return "afternoon"
+        if 17 <= hour <= 20:
+            return "evening"
+        return "night"
+
+    @classmethod
+    def _game_time_to_total_minutes(cls, game_time: dict[str, Any]) -> int:
+        day = cls._coerce_non_negative_int(game_time.get("day", 1), default=1) or 1
+        hour = min(
+            23,
+            max(0, cls._coerce_non_negative_int(game_time.get("hour", 0), default=0)),
+        )
+        minute = min(
+            59,
+            max(0, cls._coerce_non_negative_int(game_time.get("minute", 0), default=0)),
+        )
+        return ((max(1, day) - 1) * 24 * 60) + (hour * 60) + minute
+
+    @classmethod
+    def _normalize_weekday_name(cls, value: object) -> str:
+        text = " ".join(str(value or "").strip().lower().split())
+        if text in cls.WEEKDAY_NAMES:
+            return text
+        alias_map = {
+            "mon": "monday",
+            "tue": "tuesday",
+            "tues": "tuesday",
+            "wed": "wednesday",
+            "thu": "thursday",
+            "thur": "thursday",
+            "thurs": "thursday",
+            "fri": "friday",
+            "sat": "saturday",
+            "sun": "sunday",
+        }
+        return alias_map.get(text, "monday")
+
+    @classmethod
+    def _campaign_start_day_of_week(cls, campaign_state: dict[str, Any] | None) -> str:
+        if not isinstance(campaign_state, dict):
+            return "monday"
+        return cls._normalize_weekday_name(
+            campaign_state.get(cls.CLOCK_START_DAY_OF_WEEK_KEY, "monday")
