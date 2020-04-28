@@ -2398,3 +2398,72 @@ class GameEngine:
                 min_step = max(1, int(round(cls.MIN_TURN_ADVANCE_MINUTES * speed_multiplier)))
                 min_total = pre_total + min_step
                 cur_total = max(cur_total, min_total)
+            campaign_state["game_time"] = cls._game_time_from_total_minutes(
+                cur_total,
+                start_day_of_week=start_day_of_week,
+            )
+            return campaign_state
+        if cls._is_ooc_action_text(action_text):
+            campaign_state["game_time"] = cls._game_time_from_total_minutes(
+                cur_total,
+                start_day_of_week=start_day_of_week,
+            )
+            return campaign_state
+
+        if time_skip_request is not None:
+            base_minutes = cls._coerce_non_negative_int(
+                time_skip_request.get("minutes", 60), default=60
+            )
+        else:
+            base_minutes = cls._estimate_turn_time_advance_minutes(action_text, narration_text)
+        speed_multiplier = cls._speed_multiplier_from_state(campaign_state)
+        min_step = max(1, int(round(cls.MIN_TURN_ADVANCE_MINUTES * speed_multiplier)))
+        scaled = int(round(base_minutes * speed_multiplier))
+        delta_minutes = max(min_step, scaled)
+        if time_skip_request is None:
+            delta_minutes = min(cls.MAX_TURN_ADVANCE_MINUTES, delta_minutes)
+        else:
+            delta_minutes = min(7 * 24 * 60, delta_minutes)
+        new_total = max(pre_total, cur_total) + delta_minutes
+        campaign_state["game_time"] = cls._game_time_from_total_minutes(
+            new_total,
+            start_day_of_week=start_day_of_week,
+        )
+        cls._increment_auto_fix_counter(campaign_state, "game_time_auto_advance")
+        return campaign_state
+
+    @staticmethod
+    def _normalize_location_text(value: object) -> str:
+        return re.sub(r"\s+", " ", str(value or "").strip())
+
+    @classmethod
+    def _resolve_player_location_for_state_sync(cls, player_state: dict[str, Any]) -> str:
+        if not isinstance(player_state, dict):
+            return ""
+        for key in ("location", "room_title", "room_summary"):
+            text = cls._normalize_location_text(player_state.get(key))
+            if text:
+                return text[:160]
+        return ""
+
+    @staticmethod
+    def _entity_name_candidates_for_sync(state_key: object, entity_state: dict[str, Any]) -> list[str]:
+        candidates: list[str] = []
+        raw_name = ""
+        if isinstance(entity_state, dict):
+            raw_name = str(entity_state.get("name") or "").strip().lower()
+        if raw_name:
+            candidates.append(re.sub(r"\s+", " ", raw_name))
+        key_text = re.sub(r"[_\-]+", " ", str(state_key or "").strip().lower())
+        key_text = re.sub(r"\s+", " ", key_text).strip()
+        if key_text:
+            candidates.append(key_text)
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for candidate in candidates:
+            if len(candidate) < 3 or candidate in seen:
+                continue
+            seen.add(candidate)
+            deduped.append(candidate)
+        return deduped
+
