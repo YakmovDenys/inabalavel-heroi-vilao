@@ -2467,3 +2467,73 @@ class GameEngine:
             deduped.append(candidate)
         return deduped
 
+    @classmethod
+    def _narration_implies_entity_with_player(cls, narration_text: str, name_candidates: list[str]) -> bool:
+        text = str(narration_text or "").strip().lower()
+        if not text or not name_candidates:
+            return False
+        cues = (
+            "at your heels",
+            "by your side",
+            "beside you",
+            "with you",
+            "follows you",
+            "following you",
+            "trailing you",
+            "walks with you",
+            "stays close",
+        )
+        if not any(cue in text for cue in cues):
+            return False
+        for name in name_candidates:
+            if re.search(rf"\b{re.escape(name)}\b", text):
+                return True
+        return False
+
+    @classmethod
+    def _narration_mentions_entity_in_active_scene(
+        cls,
+        narration_text: str,
+        name_candidates: list[str],
+    ) -> bool:
+        text = str(narration_text or "").strip().lower()
+        if not text or not name_candidates:
+            return False
+        remote_cues = (
+            "sms",
+            "text message",
+            "calls you",
+            "on the phone",
+            "voicemail",
+            "news feed",
+            "on tv",
+            "radio says",
+            "video call",
+        )
+        if any(cue in text for cue in remote_cues):
+            return False
+        presence_cues = (
+            "is here",
+            "in the room",
+            "across from you",
+            "beside you",
+            "nearby",
+            "waits",
+            "stands",
+            "sits",
+            "arrives",
+            "at the desk",
+            "at reception",
+        )
+        if not any(cue in text for cue in presence_cues):
+            return False
+        for name in name_candidates:
+            if re.search(rf"\b{re.escape(name)}\b", text):
+                return True
+        return False
+
+    @classmethod
+    def _sync_active_player_character_location(
+        cls,
+        campaign_characters: dict[str, Any],
+        *,
