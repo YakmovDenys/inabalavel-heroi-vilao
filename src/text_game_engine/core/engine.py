@@ -2537,3 +2537,72 @@ class GameEngine:
         cls,
         campaign_characters: dict[str, Any],
         *,
+        player_state: dict[str, Any],
+    ) -> int:
+        if not isinstance(campaign_characters, dict):
+            return 0
+        player_location = cls._resolve_player_location_for_state_sync(player_state)
+        if not player_location:
+            return 0
+        character_name = cls._normalize_location_text(player_state.get("character_name")).lower()
+        if not character_name:
+            return 0
+        target_slug = cls._resolve_existing_character_slug(campaign_characters, character_name)
+        if target_slug is None:
+            for slug, entry in campaign_characters.items():
+                if not isinstance(entry, dict):
+                    continue
+                entry_name = cls._normalize_location_text(entry.get("name")).lower()
+                if entry_name and entry_name == character_name:
+                    target_slug = slug
+                    break
+        if target_slug is None:
+            return 0
+        entry = campaign_characters.get(target_slug)
+        if not isinstance(entry, dict):
+            return 0
+        current_location = cls._normalize_location_text(entry.get("location"))
+        if current_location == player_location:
+            return 0
+        entry["location"] = player_location
+        return 1
+
+    @classmethod
+    def _auto_sync_character_locations(
+        cls,
+        campaign_characters: dict[str, Any],
+        *,
+        player_state: dict[str, Any],
+        narration_text: str,
+    ) -> int:
+        if not isinstance(campaign_characters, dict):
+            return 0
+        player_location = cls._resolve_player_location_for_state_sync(player_state)
+        if not player_location:
+            return 0
+        changed = 0
+        for slug, entry in campaign_characters.items():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("deceased_reason"):
+                continue
+            current_location = cls._normalize_location_text(entry.get("location"))
+            if not current_location or current_location == player_location:
+                continue
+            names = cls._entity_name_candidates_for_sync(slug, entry)
+            if not (
+                cls._narration_implies_entity_with_player(narration_text, names)
+                or cls._narration_mentions_entity_in_active_scene(narration_text, names)
+            ):
+                continue
+            entry["location"] = player_location
+            changed += 1
+        return changed
+
+    def _normalize_story_progress_update(
+        self,
+        campaign_state: dict[str, Any],
+        state_update: dict[str, Any],
+    ) -> dict[str, Any]:
+        if not isinstance(state_update, dict):
+            return {}
