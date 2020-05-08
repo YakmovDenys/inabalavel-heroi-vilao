@@ -2606,3 +2606,73 @@ class GameEngine:
     ) -> dict[str, Any]:
         if not isinstance(state_update, dict):
             return {}
+        if not isinstance(campaign_state, dict):
+            return state_update
+
+        if not bool(campaign_state.get("on_rails", False)):
+            return dict(state_update)
+
+        outline = campaign_state.get("story_outline")
+        chapters = outline.get("chapters") if isinstance(outline, dict) else []
+        if not isinstance(chapters, list) or not chapters:
+            return state_update
+
+        out = dict(state_update)
+        old_ch = self._coerce_non_negative_int(campaign_state.get("current_chapter", 0), default=0)
+        old_ch = min(old_ch, len(chapters) - 1)
+
+        has_ch = "current_chapter" in out
+        has_sc = "current_scene" in out
+
+        if has_ch:
+            ch = self._coerce_non_negative_int(out.get("current_chapter"), default=old_ch)
+            out["current_chapter"] = min(ch, len(chapters) - 1)
+
+        if has_sc:
+            scene_ch = out.get("current_chapter", old_ch)
+            scene_ch = self._coerce_non_negative_int(scene_ch, default=old_ch)
+            scene_ch = min(scene_ch, len(chapters) - 1)
+            raw_scene = out.get("current_scene")
+            sc = self._coerce_non_negative_int(raw_scene, default=0)
+            chapter_scenes = chapters[scene_ch].get("scenes", [])
+            if isinstance(chapter_scenes, list) and chapter_scenes:
+                sc = min(sc, len(chapter_scenes) - 1)
+            else:
+                sc = 0
+            out["current_scene"] = sc
+
+        # Chapter transition defaults to first scene unless model explicitly sets one.
+        if has_ch and not has_sc and out.get("current_chapter") != old_ch:
+            out["current_scene"] = 0
+
+        return out
+
+    @staticmethod
+    def _calendar_resolve_fire_point(
+        current_day: int,
+        current_hour: int,
+        time_remaining: object,
+        time_unit: object,
+    ) -> tuple[int, int]:
+        try:
+            day = int(current_day)
+        except (TypeError, ValueError):
+            day = 1
+        try:
+            hour = int(current_hour)
+        except (TypeError, ValueError):
+            hour = 8
+        day = max(1, day)
+        hour = min(23, max(0, hour))
+        try:
+            remaining = int(time_remaining)
+        except (TypeError, ValueError):
+            remaining = 1
+        unit = str(time_unit or "days").strip().lower()
+        base_hours = (day - 1) * 24 + hour
+        if unit.startswith("hour"):
+            fire_abs_hours = base_hours + remaining
+        else:
+            fire_abs_hours = base_hours + (remaining * 24)
+        fire_abs_hours = max(0, int(fire_abs_hours))
+        fire_day = (fire_abs_hours // 24) + 1
