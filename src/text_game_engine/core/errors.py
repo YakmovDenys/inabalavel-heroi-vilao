@@ -1,1 +1,2 @@
 class TurnBusyError(Exception):
+    pass
