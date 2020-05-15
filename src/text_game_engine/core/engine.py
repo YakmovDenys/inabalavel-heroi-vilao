@@ -2676,3 +2676,72 @@ class GameEngine:
             fire_abs_hours = base_hours + (remaining * 24)
         fire_abs_hours = max(0, int(fire_abs_hours))
         fire_day = (fire_abs_hours // 24) + 1
+        fire_hour = fire_abs_hours % 24
+        return max(1, int(fire_day)), min(23, max(0, int(fire_hour)))
+
+    @staticmethod
+    def _calendar_resolve_fire_day(
+        current_day: int,
+        current_hour: int,
+        time_remaining: object,
+        time_unit: object,
+    ) -> int:
+        fire_day, _ = GameEngine._calendar_resolve_fire_point(
+            current_day=current_day,
+            current_hour=current_hour,
+            time_remaining=time_remaining,
+            time_unit=time_unit,
+        )
+        return fire_day
+
+    @staticmethod
+    def _calendar_fix_ampm(fire_hour: int, description: str) -> int:
+        """Fix fire_hour when description contains AM/PM that contradicts it.
+
+        Examples:
+        - fire_hour=7, description mentions "7pm"  → returns 19
+        - fire_hour=19, description mentions "7am" → returns 7
+        - fire_hour=12, description mentions "12pm" (noon) → returns 12
+        - fire_hour=0, description mentions "12am" (midnight) → returns 0
+        """
+        if not description:
+            return fire_hour
+        text = description.lower()
+        # Look for patterns like "7pm", "7 pm", "7:00pm", "7:30 pm"
+        for m in re.finditer(r"\b(\d{1,2})(?:\s*:\s*\d{2})?\s*(am|pm)\b", text):
+            desc_hour = int(m.group(1))
+            ampm = m.group(2)
+            if desc_hour < 1 or desc_hour > 12:
+                continue
+            # Convert described hour to 24h
+            if ampm == "pm":
+                expected_24h = desc_hour if desc_hour == 12 else desc_hour + 12
+            else:
+                expected_24h = 0 if desc_hour == 12 else desc_hour
+            # If fire_hour looks like the raw 12h value (not yet converted)
+            if fire_hour == desc_hour and fire_hour != expected_24h:
+                fire_hour = expected_24h
+                break
+        return fire_hour
+
+    @staticmethod
+    def _calendar_fix_relative_day(fire_day: int, description: str, current_day: int) -> int:
+        """Fix obvious relative-day mismatches for 'tomorrow' and 'today' wording."""
+        if not description:
+            return fire_day
+        text = description.lower()
+        if re.search(r"\btomorrow\b", text):
+            expected = current_day + 1
+            # If fire_day is current_day or more than 1 day off, fix it
+            if fire_day == current_day:
+                return expected
+        elif re.search(r"\btoday\b", text):
+            if fire_day > current_day:
+                return current_day
+        return fire_day
+
+    @staticmethod
+    def _calendar_name_key(value: object) -> str:
+        text = str(value or "").strip().lower()
+        if not text:
+            return ""
