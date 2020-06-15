@@ -53,3 +53,21 @@ class MinigameState:
             board=data.get("board"),
             player_mark=str(data.get("player_mark", "X")),
             npc_mark=str(data.get("npc_mark", "O")),
+            status=str(data.get("status", "player_turn")),
+            turn_count=int(data.get("turn_count", 0)),
+            max_turns=int(data.get("max_turns", 50)),
+            extra=dict(data.get("extra") or {}),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Tic-Tac-Toe
+# ---------------------------------------------------------------------------
+
+_TTT_POSITION_MAP: dict[str, tuple[int, int]] = {
+    "a1": (0, 0), "b1": (0, 1), "c1": (0, 2),
+    "a2": (1, 0), "b2": (1, 1), "c2": (1, 2),
+    "a3": (2, 0), "b3": (2, 1), "c3": (2, 2),
+    "1": (0, 0), "2": (0, 1), "3": (0, 2),
+    "4": (1, 0), "5": (1, 1), "6": (1, 2),
+    "7": (2, 0), "8": (2, 1), "9": (2, 2),
