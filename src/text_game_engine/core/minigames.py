@@ -71,3 +71,22 @@ _TTT_POSITION_MAP: dict[str, tuple[int, int]] = {
     "1": (0, 0), "2": (0, 1), "3": (0, 2),
     "4": (1, 0), "5": (1, 1), "6": (1, 2),
     "7": (2, 0), "8": (2, 1), "9": (2, 2),
+    "top left": (0, 0), "top center": (0, 1), "top right": (0, 2),
+    "top middle": (0, 1),
+    "middle left": (1, 0), "center": (1, 1), "middle": (1, 1),
+    "middle right": (1, 2),
+    "bottom left": (2, 0), "bottom center": (2, 1), "bottom right": (2, 2),
+    "bottom middle": (2, 1),
+}
+
+
+def _ttt_new_board() -> list[list[None]]:
+    return [[None, None, None] for _ in range(3)]
+
+
+def _ttt_winner(board: list[list]) -> str | None:
+    """Return 'X', 'O', or None."""
+    for row in board:
+        if row[0] and row[0] == row[1] == row[2]:
+            return row[0]
+    for col in range(3):
