@@ -166,3 +166,21 @@ def _ttt_render(board: list[list]) -> str:
     return "\n".join(lines)
 
 
+def _ttt_player_move(state: MinigameState, move_input: str) -> tuple[bool, str]:
+    pos = _ttt_parse_move(move_input)
+    if pos is None:
+        return False, "Invalid position. Use A1-C3, 1-9, or descriptions like 'center'."
+
+    r, c = pos
+    board = state.board
+    if board[r][c] is not None:
+        return False, "That position is already taken."
+
+    board[r][c] = state.player_mark
+    state.turn_count += 1
+
+    winner = _ttt_winner(board)
+    if winner == state.player_mark:
+        state.status = "player_won"
+        return True, "You win!"
+    if _ttt_full(board):
