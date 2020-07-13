@@ -128,3 +128,22 @@ def _ttt_minimax(board: list[list], mark: str, other: str, is_maximizing: bool) 
             board[r][c] = other
             best = min(best, _ttt_minimax(board, mark, other, True))
             board[r][c] = None
+        return best
+
+
+def _ttt_npc_move(board: list[list], npc_mark: str, player_mark: str) -> tuple[int, int] | None:
+    """Minimax-based NPC move for tic-tac-toe."""
+    avail = _ttt_available(board)
+    if not avail:
+        return None
+    best_score = -2
+    best_move = avail[0]
+    for r, c in avail:
+        board[r][c] = npc_mark
+        score = _ttt_minimax(board, npc_mark, player_mark, False)
+        board[r][c] = None
+        if score > best_score:
+            best_score = score
+            best_move = (r, c)
+    return best_move
+
