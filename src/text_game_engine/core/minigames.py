@@ -109,3 +109,22 @@ def _ttt_available(board: list[list]) -> list[tuple[int, int]]:
 
 def _ttt_minimax(board: list[list], mark: str, other: str, is_maximizing: bool) -> int:
     winner = _ttt_winner(board)
+    if winner == mark:
+        return 1
+    if winner == other:
+        return -1
+    if _ttt_full(board):
+        return 0
+    if is_maximizing:
+        best = -2
+        for r, c in _ttt_available(board):
+            board[r][c] = mark
+            best = max(best, _ttt_minimax(board, mark, other, False))
+            board[r][c] = None
+        return best
+    else:
+        best = 2
+        for r, c in _ttt_available(board):
+            board[r][c] = other
+            best = min(best, _ttt_minimax(board, mark, other, True))
+            board[r][c] = None
