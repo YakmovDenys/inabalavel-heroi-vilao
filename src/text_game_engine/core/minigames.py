@@ -147,3 +147,22 @@ def _ttt_npc_move(board: list[list], npc_mark: str, player_mark: str) -> tuple[i
             best_move = (r, c)
     return best_move
 
+
+def _ttt_parse_move(move_input: str) -> tuple[int, int] | None:
+    normalized = move_input.strip().lower()
+    if normalized in _TTT_POSITION_MAP:
+        return _TTT_POSITION_MAP[normalized]
+    return None
+
+
+def _ttt_render(board: list[list]) -> str:
+    def cell(v):
+        return v if v else "."
+    lines = ["     A   B   C"]
+    for i, row in enumerate(board):
+        lines.append(f"  {i+1}  {cell(row[0])} | {cell(row[1])} | {cell(row[2])}")
+        if i < 2:
+            lines.append("    ---+---+---")
+    return "\n".join(lines)
+
+
