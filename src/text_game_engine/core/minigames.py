@@ -184,3 +184,22 @@ def _ttt_player_move(state: MinigameState, move_input: str) -> tuple[bool, str]:
         state.status = "player_won"
         return True, "You win!"
     if _ttt_full(board):
+        state.status = "draw"
+        return True, "It's a draw!"
+
+    # NPC move
+    npc_pos = _ttt_npc_move(board, state.npc_mark, state.player_mark)
+    if npc_pos:
+        board[npc_pos[0]][npc_pos[1]] = state.npc_mark
+        state.turn_count += 1
+
+    winner = _ttt_winner(board)
+    if winner == state.npc_mark:
+        state.status = "npc_won"
+        return True, "The opponent wins."
+    if _ttt_full(board):
+        state.status = "draw"
+        return True, "It's a draw!"
+
+    state.status = "player_turn"
+    return True, "Move accepted."
