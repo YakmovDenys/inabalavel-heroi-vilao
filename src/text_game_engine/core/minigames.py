@@ -222,3 +222,22 @@ def _nim_render(piles: list[int]) -> str:
     for i, count in enumerate(piles):
         stones = "O " * count if count > 0 else "(empty)"
         lines.append(f"  Pile {i+1}: {stones.strip()} ({count})")
+    lines.append("Take stones: 'take N from pile M'")
+    lines.append("Rule: The player who takes the LAST stone LOSES.")
+    return "\n".join(lines)
+
+
+def _nim_parse_move(move_input: str) -> tuple[int, int] | None:
+    """Parse 'take N from pile M' → (pile_index, count)."""
+    m = re.match(r"take\s+(\d+)\s+from\s+pile\s+(\d+)", move_input.strip().lower())
+    if m:
+        count = int(m.group(1))
+        pile = int(m.group(2)) - 1  # 0-indexed
+        return pile, count
+    return None
+
+
+def _nim_xor(piles: list[int]) -> int:
+    result = 0
+    for p in piles:
+        result ^= p
