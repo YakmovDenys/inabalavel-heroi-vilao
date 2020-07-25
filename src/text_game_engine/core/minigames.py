@@ -203,3 +203,22 @@ def _ttt_player_move(state: MinigameState, move_input: str) -> tuple[bool, str]:
 
     state.status = "player_turn"
     return True, "Move accepted."
+
+
+def _ttt_is_move(player_input: str) -> bool:
+    return _ttt_parse_move(player_input) is not None
+
+
+# ---------------------------------------------------------------------------
+# Nim
+# ---------------------------------------------------------------------------
+
+def _nim_new_board() -> list[int]:
+    return [3, 5, 7]
+
+
+def _nim_render(piles: list[int]) -> str:
+    lines = ["Piles:"]
+    for i, count in enumerate(piles):
+        stones = "O " * count if count > 0 else "(empty)"
+        lines.append(f"  Pile {i+1}: {stones.strip()} ({count})")
