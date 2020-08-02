@@ -241,3 +241,22 @@ def _nim_xor(piles: list[int]) -> int:
     result = 0
     for p in piles:
         result ^= p
+    return result
+
+
+def _nim_npc_move(piles: list[int]) -> tuple[int, int]:
+    """Optimal nim strategy using XOR."""
+    xor_val = _nim_xor(piles)
+    if xor_val == 0:
+        # Losing position — take 1 from first non-empty pile
+        for i, p in enumerate(piles):
+            if p > 0:
+                return i, 1
+    # Find a pile to reduce to make XOR = 0
+    for i, p in enumerate(piles):
+        target = p ^ xor_val
+        if target < p:
+            take = p - target
+            # In misere, if all other piles are 0 or 1, leave exactly 1
+            others = [piles[j] for j in range(len(piles)) if j != i]
+            if all(x <= 1 for x in others):
