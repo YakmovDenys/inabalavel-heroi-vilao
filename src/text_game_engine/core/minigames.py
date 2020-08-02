@@ -260,3 +260,22 @@ def _nim_npc_move(piles: list[int]) -> tuple[int, int]:
             # In misere, if all other piles are 0 or 1, leave exactly 1
             others = [piles[j] for j in range(len(piles)) if j != i]
             if all(x <= 1 for x in others):
+                non_empty_others = sum(1 for x in others if x == 1)
+                # Leave odd number of 1-piles total
+                if non_empty_others % 2 == 0:
+                    take = p  # take all
+                else:
+                    take = p - 1 if p > 1 else p  # leave 1
+            return i, take
+    # Fallback
+    for i, p in enumerate(piles):
+        if p > 0:
+            return i, 1
+    return 0, 0
+
+
+def _nim_is_over(piles: list[int]) -> bool:
+    return sum(piles) == 0
+
+
+def _nim_player_move(state: MinigameState, move_input: str) -> tuple[bool, str]:
