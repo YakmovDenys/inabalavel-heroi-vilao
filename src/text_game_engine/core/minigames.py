@@ -279,3 +279,21 @@ def _nim_is_over(piles: list[int]) -> bool:
 
 
 def _nim_player_move(state: MinigameState, move_input: str) -> tuple[bool, str]:
+    parsed = _nim_parse_move(move_input)
+    if parsed is None:
+        return False, "Invalid move. Use 'take N from pile M' (e.g. 'take 2 from pile 1')."
+
+    pile_idx, count = parsed
+    piles = state.board
+    if pile_idx < 0 or pile_idx >= len(piles):
+        return False, f"Invalid pile. Choose pile 1-{len(piles)}."
+    if count < 1:
+        return False, "You must take at least 1 stone."
+    if count > piles[pile_idx]:
+        return False, f"Pile {pile_idx + 1} only has {piles[pile_idx]} stones."
+
+    piles[pile_idx] -= count
+    state.turn_count += 1
+
+    # Check if player took the last stone (player loses in misere)
+    if _nim_is_over(piles):
