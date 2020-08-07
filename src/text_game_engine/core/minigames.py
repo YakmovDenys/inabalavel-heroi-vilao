@@ -297,3 +297,22 @@ def _nim_player_move(state: MinigameState, move_input: str) -> tuple[bool, str]:
 
     # Check if player took the last stone (player loses in misere)
     if _nim_is_over(piles):
+        state.status = "npc_won"
+        return True, "You took the last stone. You lose!"
+
+    # NPC move
+    npc_pile, npc_count = _nim_npc_move(piles)
+    if npc_count > 0:
+        piles[npc_pile] -= npc_count
+        state.turn_count += 1
+
+    if _nim_is_over(piles):
+        state.status = "player_won"
+        return True, f"The opponent took the last stone from pile {npc_pile + 1}. You win!"
+
+    state.status = "player_turn"
+    return True, f"Opponent takes {npc_count} from pile {npc_pile + 1}."
+
+
+def _nim_is_move(player_input: str) -> bool:
+    return _nim_parse_move(player_input) is not None
