@@ -316,3 +316,22 @@ def _nim_player_move(state: MinigameState, move_input: str) -> tuple[bool, str]:
 
 def _nim_is_move(player_input: str) -> bool:
     return _nim_parse_move(player_input) is not None
+
+
+# ---------------------------------------------------------------------------
+# Dice Duel
+# ---------------------------------------------------------------------------
+
+def _dice_duel_new_extra() -> dict[str, Any]:
+    return {"player_wins": 0, "npc_wins": 0, "rounds_played": 0, "best_of": 3, "dice_count": 3}
+
+
+def _dice_duel_render(state: MinigameState) -> str:
+    extra = state.extra
+    lines = [
+        f"Dice Duel — Best of {extra.get('best_of', 3)}",
+        f"  You: {extra.get('player_wins', 0)} wins  |  Opponent: {extra.get('npc_wins', 0)} wins",
+        f"  Rounds played: {extra.get('rounds_played', 0)}",
+        "",
+        "Type 'roll' to roll your dice!",
+    ]
