@@ -335,3 +335,22 @@ def _dice_duel_render(state: MinigameState) -> str:
         "",
         "Type 'roll' to roll your dice!",
     ]
+    return "\n".join(lines)
+
+
+def _dice_duel_player_move(state: MinigameState, move_input: str) -> tuple[bool, str]:
+    if move_input.strip().lower() != "roll":
+        return False, "Type 'roll' to roll your dice."
+
+    extra = state.extra
+    dice_count = extra.get("dice_count", 3)
+    best_of = extra.get("best_of", 3)
+    wins_needed = (best_of // 2) + 1
+
+    player_dice = [random.randint(1, 6) for _ in range(dice_count)]
+    npc_dice = [random.randint(1, 6) for _ in range(dice_count)]
+    player_total = sum(player_dice)
+    npc_total = sum(npc_dice)
+
+    extra["rounds_played"] = extra.get("rounds_played", 0) + 1
+    state.turn_count += 1
