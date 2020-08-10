@@ -354,3 +354,22 @@ def _dice_duel_player_move(state: MinigameState, move_input: str) -> tuple[bool,
 
     extra["rounds_played"] = extra.get("rounds_played", 0) + 1
     state.turn_count += 1
+
+    result_line = (
+        f"You rolled: {player_dice} = {player_total}\n"
+        f"Opponent rolled: {npc_dice} = {npc_total}"
+    )
+
+    if player_total > npc_total:
+        extra["player_wins"] = extra.get("player_wins", 0) + 1
+        result_line += "\nYou win this round!"
+    elif npc_total > player_total:
+        extra["npc_wins"] = extra.get("npc_wins", 0) + 1
+        result_line += "\nOpponent wins this round!"
+    else:
+        result_line += "\nTie! No point awarded."
+
+    if extra.get("player_wins", 0) >= wins_needed:
+        state.status = "player_won"
+        result_line += f"\n\nYou win the duel {extra['player_wins']}-{extra['npc_wins']}!"
+    elif extra.get("npc_wins", 0) >= wins_needed:
