@@ -410,3 +410,22 @@ def _coin_flip_player_move(state: MinigameState, move_input: str) -> tuple[bool,
     if call not in ("heads", "tails"):
         return False, "Call 'heads' or 'tails'."
 
+    extra = state.extra
+    best_of = extra.get("best_of", 1)
+    wins_needed = (best_of // 2) + 1
+
+    result = random.choice(["heads", "tails"])
+    extra["rounds_played"] = extra.get("rounds_played", 0) + 1
+    state.turn_count += 1
+
+    if call == result:
+        extra["player_wins"] = extra.get("player_wins", 0) + 1
+        msg = f"The coin shows {result}. You called it!"
+    else:
+        extra["npc_wins"] = extra.get("npc_wins", 0) + 1
+        msg = f"The coin shows {result}. You called {call} — wrong!"
+
+    if extra.get("player_wins", 0) >= wins_needed:
+        state.status = "player_won"
+        msg += " You win!"
+    elif extra.get("npc_wins", 0) >= wins_needed:
