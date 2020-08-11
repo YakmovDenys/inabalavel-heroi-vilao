@@ -429,3 +429,22 @@ def _coin_flip_player_move(state: MinigameState, move_input: str) -> tuple[bool,
         state.status = "player_won"
         msg += " You win!"
     elif extra.get("npc_wins", 0) >= wins_needed:
+        state.status = "npc_won"
+        msg += " You lose!"
+    else:
+        state.status = "player_turn"
+
+    return True, msg
+
+
+def _coin_flip_is_move(player_input: str) -> bool:
+    return player_input.strip().lower() in ("heads", "tails")
+
+
+# ---------------------------------------------------------------------------
+# Game type registry
+# ---------------------------------------------------------------------------
+
+_GAME_INIT = {
+    "tic_tac_toe": lambda: {"board": _ttt_new_board()},
+    "nim": lambda: {"board": _nim_new_board()},
