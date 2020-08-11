@@ -373,3 +373,21 @@ def _dice_duel_player_move(state: MinigameState, move_input: str) -> tuple[bool,
         state.status = "player_won"
         result_line += f"\n\nYou win the duel {extra['player_wins']}-{extra['npc_wins']}!"
     elif extra.get("npc_wins", 0) >= wins_needed:
+        state.status = "npc_won"
+        result_line += f"\n\nOpponent wins the duel {extra['npc_wins']}-{extra['player_wins']}!"
+    else:
+        state.status = "player_turn"
+
+    return True, result_line
+
+
+def _dice_duel_is_move(player_input: str) -> bool:
+    return player_input.strip().lower() in ("roll", "roll dice", "roll the dice")
+
+
+# ---------------------------------------------------------------------------
+# Coin Flip
+# ---------------------------------------------------------------------------
+
+def _coin_flip_new_extra() -> dict[str, Any]:
+    return {"player_wins": 0, "npc_wins": 0, "rounds_played": 0, "best_of": 1}
