@@ -391,3 +391,22 @@ def _dice_duel_is_move(player_input: str) -> bool:
 
 def _coin_flip_new_extra() -> dict[str, Any]:
     return {"player_wins": 0, "npc_wins": 0, "rounds_played": 0, "best_of": 1}
+
+
+def _coin_flip_render(state: MinigameState) -> str:
+    extra = state.extra
+    best_of = extra.get("best_of", 1)
+    lines = [
+        f"Coin Flip — Best of {best_of}",
+        f"  You: {extra.get('player_wins', 0)}  |  Opponent: {extra.get('npc_wins', 0)}",
+        "",
+        "Call it: 'heads' or 'tails'",
+    ]
+    return "\n".join(lines)
+
+
+def _coin_flip_player_move(state: MinigameState, move_input: str) -> tuple[bool, str]:
+    call = move_input.strip().lower()
+    if call not in ("heads", "tails"):
+        return False, "Call 'heads' or 'tails'."
+
