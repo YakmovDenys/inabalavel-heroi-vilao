@@ -448,3 +448,22 @@ def _coin_flip_is_move(player_input: str) -> bool:
 _GAME_INIT = {
     "tic_tac_toe": lambda: {"board": _ttt_new_board()},
     "nim": lambda: {"board": _nim_new_board()},
+    "dice_duel": lambda: {"board": None, "extra": _dice_duel_new_extra()},
+    "coin_flip": lambda: {"board": None, "extra": _coin_flip_new_extra()},
+}
+
+_GAME_PLAYER_MOVE = {
+    "tic_tac_toe": _ttt_player_move,
+    "nim": _nim_player_move,
+    "dice_duel": _dice_duel_player_move,
+    "coin_flip": _coin_flip_player_move,
+}
+
+_GAME_RENDER = {
+    "tic_tac_toe": lambda s: _ttt_render(s.board),
+    "nim": lambda s: _nim_render(s.board),
+    "dice_duel": _dice_duel_render,
+    "coin_flip": _coin_flip_render,
+}
+
+_GAME_IS_MOVE = {
