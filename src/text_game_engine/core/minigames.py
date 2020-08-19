@@ -467,3 +467,22 @@ _GAME_RENDER = {
 }
 
 _GAME_IS_MOVE = {
+    "tic_tac_toe": _ttt_is_move,
+    "nim": _nim_is_move,
+    "dice_duel": _dice_duel_is_move,
+    "coin_flip": _coin_flip_is_move,
+}
+
+
+# ---------------------------------------------------------------------------
+# MinigameEngine — static interface
+# ---------------------------------------------------------------------------
+
+class MinigameEngine:
+    @staticmethod
+    def new_game(challenge: MinigameChallenge) -> MinigameState:
+        """Create a new minigame instance from a challenge."""
+        init = _GAME_INIT.get(challenge.game_type)
+        if init is None:
+            raise ValueError(f"Unknown game type: {challenge.game_type}")
+        init_data = init()
