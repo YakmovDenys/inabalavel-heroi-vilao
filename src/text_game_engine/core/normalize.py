@@ -23,3 +23,8 @@ def parse_json_dict(text: str | None) -> dict[str, Any]:
     if not text:
         return {}
     try:
+        data = json.loads(text)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
