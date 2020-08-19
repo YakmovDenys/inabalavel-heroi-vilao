@@ -28,3 +28,9 @@ def parse_json_dict(text: str | None) -> dict[str, Any]:
         return {}
     return data if isinstance(data, dict) else {}
 
+
+def dump_json(data: dict[str, Any]) -> str:
+    return json.dumps(data, ensure_ascii=True, separators=(",", ":"))
+
+
+def strip_reserved_campaign_state(data: dict[str, Any] | None) -> dict[str, Any]:
