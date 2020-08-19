@@ -17,3 +17,9 @@ def normalize_campaign_name(value: str) -> str:
     value = re.sub(r"\s+", " ", value)
     value = re.sub(r"[^a-zA-Z0-9 _-]", "", value)
     return (value.lower()[:64] or "main")
+
+
+def parse_json_dict(text: str | None) -> dict[str, Any]:
+    if not text:
+        return {}
+    try:
