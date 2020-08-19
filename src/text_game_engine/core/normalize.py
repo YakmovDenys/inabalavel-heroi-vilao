@@ -11,3 +11,9 @@ RESERVED_CAMPAIGN_STATE_KEYS = frozenset({
     "game_backend_config",
 })
 
+
+def normalize_campaign_name(value: str) -> str:
+    value = (value or "").strip()
+    value = re.sub(r"\s+", " ", value)
+    value = re.sub(r"[^a-zA-Z0-9 _-]", "", value)
+    return (value.lower()[:64] or "main")
