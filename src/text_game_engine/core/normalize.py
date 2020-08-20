@@ -40,3 +40,9 @@ def strip_reserved_campaign_state(data: dict[str, Any] | None) -> dict[str, Any]
         key: value
         for key, value in data.items()
         if str(key) not in RESERVED_CAMPAIGN_STATE_KEYS
+    }
+
+
+def apply_patch(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, value in patch.items():
