@@ -51,3 +51,9 @@ def apply_patch(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
         else:
             merged[key] = value
     return merged
+
+
+def normalize_give_item(
+    raw: dict[str, Any] | None,
+    actor_resolver: ActorResolverPort | None,
+) -> tuple[GiveItemInstruction | None, str | None]:
