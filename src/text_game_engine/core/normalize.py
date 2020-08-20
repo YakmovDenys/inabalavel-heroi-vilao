@@ -34,3 +34,9 @@ def dump_json(data: dict[str, Any]) -> str:
 
 
 def strip_reserved_campaign_state(data: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        return {}
+    return {
+        key: value
+        for key, value in data.items()
+        if str(key) not in RESERVED_CAMPAIGN_STATE_KEYS
