@@ -46,3 +46,8 @@ def strip_reserved_campaign_state(data: dict[str, Any] | None) -> dict[str, Any]
 def apply_patch(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
     merged = dict(base)
     for key, value in patch.items():
+        if value is None:
+            merged.pop(key, None)
+        else:
+            merged[key] = value
+    return merged
