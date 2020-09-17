@@ -57,3 +57,9 @@ def normalize_give_item(
     raw: dict[str, Any] | None,
     actor_resolver: ActorResolverPort | None,
 ) -> tuple[GiveItemInstruction | None, str | None]:
+    if not isinstance(raw, dict):
+        return None, None
+    item = str(raw.get("item") or "").strip()
+    if not item:
+        return None, "missing_item"
+
