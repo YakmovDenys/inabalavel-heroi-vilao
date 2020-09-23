@@ -63,3 +63,8 @@ def normalize_give_item(
     if not item:
         return None, "missing_item"
 
+    to_actor_id = raw.get("to_actor_id")
+    if to_actor_id is not None:
+        to_actor_id = str(to_actor_id).strip() or None
+
+    mention = raw.get("to_discord_mention")
