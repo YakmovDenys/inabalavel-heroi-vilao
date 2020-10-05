@@ -8,3 +8,5 @@ from .types import LLMTurnOutput, TurnContext
 # It may be sync (returning None) or async (returning an awaitable).
 # Callers must treat it as best-effort: exceptions are swallowed and sync
 # return values are accepted.
+#
+# Defined phases (open-ended — implementations may add more):
