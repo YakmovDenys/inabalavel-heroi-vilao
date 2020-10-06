@@ -10,3 +10,6 @@ from .types import LLMTurnOutput, TurnContext
 # return values are accepted.
 #
 # Defined phases (open-ended — implementations may add more):
+#   "thinking"  — LLM inference started; metadata is None
+#   "tool_call" — a tool call is being executed; metadata {"tool": "<name>"}
+#   "writing"   — final narration pass started; metadata is None
