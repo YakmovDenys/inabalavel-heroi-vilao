@@ -13,3 +13,5 @@ from .types import LLMTurnOutput, TurnContext
 #   "thinking"  — LLM inference started; metadata is None
 #   "tool_call" — a tool call is being executed; metadata {"tool": "<name>"}
 #   "writing"   — final narration pass started; metadata is None
+#   "refining"  — auto-fix / retry pass started; metadata is None
+ProgressCallback = Callable[[str, dict[str, Any] | None], Awaitable[None] | None]
