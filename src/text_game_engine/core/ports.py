@@ -20,3 +20,5 @@ ProgressCallback = Callable[[str, dict[str, Any] | None], Awaitable[None] | None
 class LLMPort(Protocol):
     async def complete_turn(
         self,
+        context: TurnContext,
+        *,
