@@ -22,3 +22,6 @@ class LLMPort(Protocol):
         self,
         context: TurnContext,
         *,
+        progress: ProgressCallback | None = None,
+    ) -> LLMTurnOutput:
+        ...
