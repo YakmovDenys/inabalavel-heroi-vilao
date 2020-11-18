@@ -18,3 +18,15 @@ from __future__ import annotations
 import re
 
 _BANNED_TAG_WORDS: frozenset[str] = frozenset(
+    {
+        # State/posture labels
+        "absent",
+        "certain",
+        "connected",
+        "direct",
+        "filing",
+        "flat",
+        "holding",
+        "naming",
+        "noting",
+        "present",
