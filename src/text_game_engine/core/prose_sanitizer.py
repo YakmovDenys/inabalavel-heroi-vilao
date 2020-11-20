@@ -75,3 +75,15 @@ def _drop_if_banned(match: re.Match[str]) -> str:
 
 
 def strip_invalid_tts_closing_tags(text: object) -> str:
+    """Remove closing tags emitted for standalone TTS/emotive markers."""
+    if not isinstance(text, str) or not text:
+        return text if isinstance(text, str) else ""
+    text = _INVALID_TTS_CLOSING_TAG_RE.sub("", text)
+    return _INVALID_TTS_BRACKET_CLOSING_RE.sub("", text)
+
+
+def normalize_leading_emotive_dialogue(text: object) -> str:
+    """Move unquoted emotive markers inside adjacent or missing dialogue quotes."""
+    if not isinstance(text, str) or not text:
+        return text if isinstance(text, str) else ""
+
