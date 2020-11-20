@@ -52,3 +52,15 @@ _BANNED_TAG_WORDS: frozenset[str] = frozenset(
         "pity",
         "question",
         "teasing",
+        "testing",
+    }
+)
+
+_A_BEAT_RE = re.compile(
+    r"(?<![\w'])A beat(?:\s+of\s+\w+)?\.(?=\s|$|[\"')])",
+)
+_NOT_X_Y_RE = re.compile(
+    r"(?<![\w'])Not\s+[A-Za-z]+\.\s+[A-Z][A-Za-z]+\.(?=\s|$|[\"')])",
+)
+_TAG_FRAGMENT_RE = re.compile(
+    r"(?<![\w'])([A-Z][a-z]+)\.(?=\s|$|[\"')])",
