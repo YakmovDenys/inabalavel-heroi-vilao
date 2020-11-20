@@ -64,3 +64,14 @@ _NOT_X_Y_RE = re.compile(
 )
 _TAG_FRAGMENT_RE = re.compile(
     r"(?<![\w'])([A-Z][a-z]+)\.(?=\s|$|[\"')])",
+)
+_INVALID_TTS_CLOSING_TAG_RE = re.compile(r"</\s*[A-Za-z][^>\n]{0,80}>")
+_INVALID_TTS_BRACKET_CLOSING_RE = re.compile(r"\[/\s*emotive\s*\]", re.IGNORECASE)
+_EMOTIVE_MARKER_RE = re.compile(r"\[emotive:[^\]\r\n]{1,80}\]", re.IGNORECASE)
+
+
+def _drop_if_banned(match: re.Match[str]) -> str:
+    return "" if match.group(1).lower() in _BANNED_TAG_WORDS else match.group(0)
+
+
+def strip_invalid_tts_closing_tags(text: object) -> str:
