@@ -109,3 +109,15 @@ def normalize_leading_emotive_dialogue(text: object) -> str:
     def _next_inline_non_space(start: int) -> int:
         i = start
         while i < len(text) and text[i] in " \t":
+            i += 1
+        return i
+
+    out: list[str] = []
+    in_quote = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == '"' and not _is_escaped(i):
+            in_quote = not in_quote
+            out.append(ch)
+            i += 1
