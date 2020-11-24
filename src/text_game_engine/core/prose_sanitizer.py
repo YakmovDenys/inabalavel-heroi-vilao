@@ -121,3 +121,14 @@ def normalize_leading_emotive_dialogue(text: object) -> str:
             in_quote = not in_quote
             out.append(ch)
             i += 1
+            continue
+        marker_match = _EMOTIVE_MARKER_RE.match(text, i)
+        if marker_match and not in_quote and _has_closing_quote_same_line(marker_match.end()):
+            next_non_space = _next_inline_non_space(marker_match.end())
+            out.append('"')
+            out.append(marker_match.group(0))
+            if (
+                next_non_space < len(text)
+                and text[next_non_space] == '"'
+                and not _is_escaped(next_non_space)
+            ):
