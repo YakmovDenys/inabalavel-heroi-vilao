@@ -98,3 +98,14 @@ def normalize_leading_emotive_dialogue(text: object) -> str:
     def _has_closing_quote_same_line(start: int) -> bool:
         i = start
         while i < len(text):
+            ch = text[i]
+            if ch in "\r\n":
+                return False
+            if ch == '"' and not _is_escaped(i):
+                return True
+            i += 1
+        return False
+
+    def _next_inline_non_space(start: int) -> int:
+        i = start
+        while i < len(text) and text[i] in " \t":
