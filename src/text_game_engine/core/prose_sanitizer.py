@@ -87,3 +87,14 @@ def normalize_leading_emotive_dialogue(text: object) -> str:
     if not isinstance(text, str) or not text:
         return text if isinstance(text, str) else ""
 
+    def _is_escaped(pos: int) -> bool:
+        backslashes = 0
+        i = pos - 1
+        while i >= 0 and text[i] == "\\":
+            backslashes += 1
+            i -= 1
+        return backslashes % 2 == 1
+
+    def _has_closing_quote_same_line(start: int) -> bool:
+        i = start
+        while i < len(text):
