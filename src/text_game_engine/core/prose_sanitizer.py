@@ -166,3 +166,14 @@ def sanitize_prose(text: object) -> str:
     text = strip_invalid_tts_closing_tags(text)
     if '"' not in text:
         out = _sanitize_unquoted(text)
+    else:
+        pieces: list[str] = []
+        n = len(text)
+        last = 0
+        in_quote = False
+        i = 0
+        while i < n:
+            if text[i] == '"':
+                if not in_quote:
+                    pieces.append(_sanitize_unquoted(text[last:i]))
+                    last = i
