@@ -155,3 +155,14 @@ def _sanitize_unquoted(text: str) -> str:
 
 
 def sanitize_prose(text: object) -> str:
+    """Strip banned LLM-tic patterns outside of quoted dialogue.
+
+    Quoted spans (text inside ``"..."``) are preserved verbatim.
+    Returns the input unchanged if it isn't a string.
+    """
+    if not isinstance(text, str) or not text:
+        return text if isinstance(text, str) else ""
+    text = normalize_leading_emotive_dialogue(text)
+    text = strip_invalid_tts_closing_tags(text)
+    if '"' not in text:
+        out = _sanitize_unquoted(text)
