@@ -143,3 +143,15 @@ def normalize_leading_emotive_dialogue(text: object) -> str:
 
     return "".join(out)
 
+
+def _sanitize_unquoted(text: str) -> str:
+    if not text:
+        return text
+    text = _A_BEAT_RE.sub("", text)
+    text = _NOT_X_Y_RE.sub("", text)
+    text = _TAG_FRAGMENT_RE.sub(_drop_if_banned, text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return text
+
+
+def sanitize_prose(text: object) -> str:
