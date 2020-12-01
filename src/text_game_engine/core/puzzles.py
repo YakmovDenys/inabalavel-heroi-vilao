@@ -93,3 +93,21 @@ _RIDDLE_BANK: dict[str, list[dict[str, Any]]] = {
             "accept_patterns": ["a bottle"],
             "hints": ["I can hold liquid.", "I'm often made of glass.", "You drink from me."],
         },
+        {
+            "question": "What can you catch but not throw?",
+            "answer": "cold",
+            "accept_patterns": ["a cold", "the cold"],
+            "hints": ["You might stay in bed with me.", "I'm not a ball.", "Achoo!"],
+        },
+        {
+            "question": "What gets wetter the more it dries?",
+            "answer": "towel",
+            "accept_patterns": ["a towel"],
+            "hints": ["You use me after bathing.", "I'm made of cloth.", "I hang in bathrooms."],
+        },
+        {
+            "question": "What has an eye but cannot see?",
+            "answer": "needle",
+            "accept_patterns": ["a needle"],
+            "hints": ["I'm used with thread.", "I'm very sharp.", "Tailors use me."],
+        },
