@@ -58,3 +58,21 @@ _ACTION_VERBS = frozenset(
         "sleep",
         "wait",
         "inventory",
+        "equip",
+        "cast",
+    }
+)
+
+
+# ---------------------------------------------------------------------------
+# Riddle bank — curated per difficulty tier
+# ---------------------------------------------------------------------------
+_RIDDLE_BANK: dict[str, list[dict[str, Any]]] = {
+    "easy": [
+        {
+            "question": "I have hands but I can't clap. What am I?",
+            "answer": "clock",
+            "accept_patterns": ["a clock", "watch", "a watch"],
+            "hints": ["I hang on walls.", "I tell you something about the day.", "Tick tock."],
+        },
+        {
