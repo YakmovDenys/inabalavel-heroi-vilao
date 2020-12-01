@@ -76,3 +76,20 @@ _RIDDLE_BANK: dict[str, list[dict[str, Any]]] = {
             "hints": ["I hang on walls.", "I tell you something about the day.", "Tick tock."],
         },
         {
+            "question": "I have a head and a tail but no body. What am I?",
+            "answer": "coin",
+            "accept_patterns": ["a coin", "penny", "a penny"],
+            "hints": ["You might flip me.", "I'm found in pockets.", "I'm currency."],
+        },
+        {
+            "question": "What has keys but no locks?",
+            "answer": "piano",
+            "accept_patterns": ["a piano", "keyboard", "a keyboard"],
+            "hints": ["I make music.", "I have black and white parts.", "You press my keys."],
+        },
+        {
+            "question": "What has a neck but no head?",
+            "answer": "bottle",
+            "accept_patterns": ["a bottle"],
+            "hints": ["I can hold liquid.", "I'm often made of glass.", "You drink from me."],
+        },
