@@ -111,3 +111,21 @@ _RIDDLE_BANK: dict[str, list[dict[str, Any]]] = {
             "accept_patterns": ["a needle"],
             "hints": ["I'm used with thread.", "I'm very sharp.", "Tailors use me."],
         },
+        {
+            "question": "I go up but never come down. What am I?",
+            "answer": "age",
+            "accept_patterns": ["your age", "my age"],
+            "hints": ["Everyone has me.", "I increase with time.", "Birthdays mark me."],
+        },
+        {
+            "question": "What has teeth but cannot bite?",
+            "answer": "comb",
+            "accept_patterns": ["a comb"],
+            "hints": ["You use me on your head.", "I help with tangles.", "I'm found on a dresser."],
+        },
+        {
+            "question": "What can travel around the world while staying in a corner?",
+            "answer": "stamp",
+            "accept_patterns": ["a stamp", "postage stamp", "a postage stamp"],
+            "hints": ["I go on envelopes.", "The post office sells me.", "I'm small and sticky."],
+        },
