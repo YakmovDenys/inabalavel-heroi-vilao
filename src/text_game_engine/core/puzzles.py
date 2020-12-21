@@ -146,3 +146,21 @@ _RIDDLE_BANK: dict[str, list[dict[str, Any]]] = {
         {
             "question": "I speak without a mouth and hear without ears. I have no body but I come alive with wind. What am I?",
             "answer": "echo",
+            "accept_patterns": ["an echo"],
+            "hints": ["Mountains know me well.", "I repeat what you say.", "I'm a reflection of sound."],
+        },
+        {
+            "question": "What can fill a room but takes up no space?",
+            "answer": "light",
+            "accept_patterns": ["sunlight", "darkness"],
+            "hints": ["Flip a switch.", "I travel very fast.", "Without me you can't see."],
+        },
+        {
+            "question": "I have lakes with no water, mountains with no stone, and cities with no buildings. What am I?",
+            "answer": "map",
+            "accept_patterns": ["a map"],
+            "hints": ["I'm flat.", "Cartographers make me.", "I represent the world."],
+        },
+        {
+            "question": "What is seen in the middle of March and April that can't be seen at the beginning or end of either month?",
+            "answer": "r",
