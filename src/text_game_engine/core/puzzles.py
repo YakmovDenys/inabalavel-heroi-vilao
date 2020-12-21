@@ -129,3 +129,20 @@ _RIDDLE_BANK: dict[str, list[dict[str, Any]]] = {
             "accept_patterns": ["a stamp", "postage stamp", "a postage stamp"],
             "hints": ["I go on envelopes.", "The post office sells me.", "I'm small and sticky."],
         },
+    ],
+    "medium": [
+        {
+            "question": "I have cities but no houses, forests but no trees, water but no fish. What am I?",
+            "answer": "map",
+            "accept_patterns": ["a map"],
+            "hints": ["I represent something larger.", "Explorers carry me.", "I show you where to go."],
+        },
+        {
+            "question": "The more you take, the more you leave behind. What am I?",
+            "answer": "footsteps",
+            "accept_patterns": ["footstep", "steps", "footprints", "footprint"],
+            "hints": ["Think about walking.", "You leave these in sand.", "They're on the ground behind you."],
+        },
+        {
+            "question": "I speak without a mouth and hear without ears. I have no body but I come alive with wind. What am I?",
+            "answer": "echo",
