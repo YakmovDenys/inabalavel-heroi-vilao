@@ -164,3 +164,21 @@ _RIDDLE_BANK: dict[str, list[dict[str, Any]]] = {
         {
             "question": "What is seen in the middle of March and April that can't be seen at the beginning or end of either month?",
             "answer": "r",
+            "accept_patterns": ["the letter r", "letter r"],
+            "hints": ["Think about the words, not the calendar.", "It's a single character.", "Look at the spelling."],
+        },
+        {
+            "question": "What has a heart that doesn't beat?",
+            "answer": "artichoke",
+            "accept_patterns": ["an artichoke"],
+            "hints": ["I'm a vegetable.", "My heart is the best part to eat.", "I have layered leaves."],
+        },
+        {
+            "question": "I can be cracked, made, told, and played. What am I?",
+            "answer": "joke",
+            "accept_patterns": ["a joke", "jokes"],
+            "hints": ["I make people laugh.", "Comedians deal in me.", "I have a punchline."],
+        },
+        {
+            "question": "What disappears as soon as you say its name?",
+            "answer": "silence",
