@@ -182,3 +182,20 @@ _RIDDLE_BANK: dict[str, list[dict[str, Any]]] = {
         {
             "question": "What disappears as soon as you say its name?",
             "answer": "silence",
+            "accept_patterns": ["the silence"],
+            "hints": ["It's the absence of something.", "Libraries prefer me.", "Speaking destroys me."],
+        },
+        {
+            "question": "What has words but never speaks?",
+            "answer": "book",
+            "accept_patterns": ["a book", "books"],
+            "hints": ["You find me in libraries.", "I have pages.", "Authors create me."],
+        },
+    ],
+    "hard": [
+        {
+            "question": "I am not alive, but I grow; I don't have lungs, but I need air; I don't have a mouth, but water kills me. What am I?",
+            "answer": "fire",
+            "accept_patterns": ["a fire", "flame", "a flame"],
+            "hints": ["I'm hot.", "I consume fuel.", "Firefighters fight me."],
+        },
