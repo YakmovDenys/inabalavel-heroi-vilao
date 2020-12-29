@@ -217,3 +217,21 @@ _RIDDLE_BANK: dict[str, list[dict[str, Any]]] = {
             "accept_patterns": ["a key", "lock", "a lock"],
             "hints": ["I work with doors.", "I'm made of metal.", "You carry me on a ring."],
         },
+        {
+            "question": "The person who makes it, sells it. The person who buys it never uses it. The person who uses it never knows they're using it. What is it?",
+            "answer": "coffin",
+            "accept_patterns": ["a coffin", "casket", "a casket"],
+            "hints": ["It's related to death.", "It's made of wood or metal.", "You lie in it."],
+        },
+        {
+            "question": "What word in the English language does the following: the first two letters signify a male, the first three letters signify a female, the first four letters signify a great one, while the entire word signifies a great woman?",
+            "answer": "heroine",
+            "accept_patterns": ["a heroine"],
+            "hints": ["He, her, hero...", "The answer is a person.", "She saves the day."],
+        },
+        {
+            "question": "I have branches but no fruit, trunk, or leaves. What am I?",
+            "answer": "bank",
+            "accept_patterns": ["a bank"],
+            "hints": ["I deal with money.", "I have multiple locations.", "People open accounts with me."],
+        },
