@@ -199,3 +199,21 @@ _RIDDLE_BANK: dict[str, list[dict[str, Any]]] = {
             "accept_patterns": ["a fire", "flame", "a flame"],
             "hints": ["I'm hot.", "I consume fuel.", "Firefighters fight me."],
         },
+        {
+            "question": "I can be long or short, grown or bought, painted or left bare, round or square. What am I?",
+            "answer": "nails",
+            "accept_patterns": ["nail", "a nail", "fingernails", "fingernail"],
+            "hints": ["You have them on your body.", "Hammers work with one kind of me.", "Manicurists know me well."],
+        },
+        {
+            "question": "What English word has three consecutive double letters?",
+            "answer": "bookkeeper",
+            "accept_patterns": ["book-keeper", "book keeper"],
+            "hints": ["Think about someone who manages records.", "oo, kk, ee.", "It's a profession."],
+        },
+        {
+            "question": "I turn once, what is out will not get in. I turn again, what is in will not get out. What am I?",
+            "answer": "key",
+            "accept_patterns": ["a key", "lock", "a lock"],
+            "hints": ["I work with doors.", "I'm made of metal.", "You carry me on a ring."],
+        },
