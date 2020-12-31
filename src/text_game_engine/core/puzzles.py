@@ -235,3 +235,20 @@ _RIDDLE_BANK: dict[str, list[dict[str, Any]]] = {
             "accept_patterns": ["a bank"],
             "hints": ["I deal with money.", "I have multiple locations.", "People open accounts with me."],
         },
+        {
+            "question": "Forward I am heavy, but backward I am not. What am I?",
+            "answer": "ton",
+            "accept_patterns": ["a ton"],
+            "hints": ["I'm a unit of measurement.", "Spell me backward.", "I measure weight."],
+        },
+        {
+            "question": "What is it that given one, you'll have either two or none?",
+            "answer": "choice",
+            "accept_patterns": ["a choice", "option", "an option"],
+            "hints": ["It's abstract.", "You make me every day.", "Decisions involve me."],
+        },
+        {
+            "question": "I am always hungry, I must always be fed. The finger I touch will soon turn red. What am I?",
+            "answer": "fire",
+            "accept_patterns": ["a fire", "flame"],
+            "hints": ["I consume things.", "I produce heat.", "Water puts me out."],
