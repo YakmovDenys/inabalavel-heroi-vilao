@@ -252,3 +252,21 @@ _RIDDLE_BANK: dict[str, list[dict[str, Any]]] = {
             "answer": "fire",
             "accept_patterns": ["a fire", "flame"],
             "hints": ["I consume things.", "I produce heat.", "Water puts me out."],
+        },
+    ],
+}
+
+
+# ---------------------------------------------------------------------------
+# PuzzleState dataclass
+# ---------------------------------------------------------------------------
+@dataclass
+class PuzzleState:
+    """Serializable puzzle state stored in campaign_state['_active_puzzle']."""
+
+    puzzle_type: str
+    context: str
+    difficulty: str
+    question: str
+    answer: str
+    accept_patterns: list[str] = field(default_factory=list)
