@@ -270,3 +270,21 @@ class PuzzleState:
     question: str
     answer: str
     accept_patterns: list[str] = field(default_factory=list)
+    hints: list[str] = field(default_factory=list)
+    attempts: int = 0
+    max_attempts: int = 3
+    hints_used: int = 0
+    solved: bool = False
+    failed: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "puzzle_type": self.puzzle_type,
+            "context": self.context,
+            "difficulty": self.difficulty,
+            "question": self.question,
+            "answer": self.answer,
+            "accept_patterns": list(self.accept_patterns),
+            "hints": list(self.hints),
+            "attempts": self.attempts,
+            "max_attempts": self.max_attempts,
