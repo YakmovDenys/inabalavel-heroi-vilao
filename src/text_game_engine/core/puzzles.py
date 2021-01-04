@@ -288,3 +288,21 @@ class PuzzleState:
             "hints": list(self.hints),
             "attempts": self.attempts,
             "max_attempts": self.max_attempts,
+            "hints_used": self.hints_used,
+            "solved": self.solved,
+            "failed": self.failed,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PuzzleState:
+        return cls(
+            puzzle_type=str(data.get("puzzle_type", "")),
+            context=str(data.get("context", "")),
+            difficulty=str(data.get("difficulty", "medium")),
+            question=str(data.get("question", "")),
+            answer=str(data.get("answer", "")),
+            accept_patterns=list(data.get("accept_patterns") or []),
+            hints=list(data.get("hints") or []),
+            attempts=int(data.get("attempts", 0)),
+            max_attempts=int(data.get("max_attempts", 3)),
+            hints_used=int(data.get("hints_used", 0)),
