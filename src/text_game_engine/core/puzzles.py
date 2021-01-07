@@ -323,3 +323,21 @@ def _generate_riddle(trigger: PuzzleTrigger) -> PuzzleState:
     idx = int(hashlib.sha256(trigger.context.encode()).hexdigest(), 16) % len(bank)
     entry = bank[idx]
     return PuzzleState(
+        puzzle_type="riddle",
+        context=trigger.context,
+        difficulty=difficulty,
+        question=entry["question"],
+        answer=entry["answer"].lower().strip(),
+        accept_patterns=[p.lower().strip() for p in entry.get("accept_patterns", [])],
+        hints=list(entry.get("hints", [])),
+    )
+
+
+def _generate_math(trigger: PuzzleTrigger) -> PuzzleState:
+    """Generate a deterministic math puzzle."""
+    seed = int(hashlib.sha256(trigger.context.encode()).hexdigest(), 16) % (2**32)
+    rng = random.Random(seed)
+    difficulty = trigger.difficulty
+
+    if difficulty == "easy":
+        a, b = rng.randint(2, 20), rng.randint(2, 20)
