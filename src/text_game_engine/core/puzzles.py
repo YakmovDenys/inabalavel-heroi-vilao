@@ -306,3 +306,20 @@ class PuzzleState:
             attempts=int(data.get("attempts", 0)),
             max_attempts=int(data.get("max_attempts", 3)),
             hints_used=int(data.get("hints_used", 0)),
+            solved=bool(data.get("solved", False)),
+            failed=bool(data.get("failed", False)),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Puzzle type generators
+# ---------------------------------------------------------------------------
+
+def _generate_riddle(trigger: PuzzleTrigger) -> PuzzleState:
+    """Select a riddle from the curated bank using the context as seed."""
+    difficulty = trigger.difficulty if trigger.difficulty in _RIDDLE_BANK else "medium"
+    bank = _RIDDLE_BANK[difficulty]
+    # Deterministic selection based on context hash
+    idx = int(hashlib.sha256(trigger.context.encode()).hexdigest(), 16) % len(bank)
+    entry = bank[idx]
+    return PuzzleState(
