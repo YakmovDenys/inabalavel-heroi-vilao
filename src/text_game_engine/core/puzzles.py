@@ -341,3 +341,21 @@ def _generate_math(trigger: PuzzleTrigger) -> PuzzleState:
 
     if difficulty == "easy":
         a, b = rng.randint(2, 20), rng.randint(2, 20)
+        op = rng.choice(["+", "-", "*"])
+        if op == "+":
+            answer = a + b
+            question = f"What is {a} + {b}?"
+        elif op == "-":
+            a, b = max(a, b), min(a, b)
+            answer = a - b
+            question = f"What is {a} - {b}?"
+        else:
+            a, b = rng.randint(2, 12), rng.randint(2, 12)
+            answer = a * b
+            question = f"What is {a} x {b}?"
+        hints = [
+            f"This is a simple {op} problem.",
+            f"The answer is between {answer - 5} and {answer + 5}.",
+            f"The first digit is {str(answer)[0]}.",
+        ]
+    elif difficulty == "hard":
