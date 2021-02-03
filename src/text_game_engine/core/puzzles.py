@@ -359,3 +359,20 @@ def _generate_math(trigger: PuzzleTrigger) -> PuzzleState:
             f"The first digit is {str(answer)[0]}.",
         ]
     elif difficulty == "hard":
+        # Word problem with two unknowns
+        x = rng.randint(3, 15)
+        y = rng.randint(3, 15)
+        total = x + y
+        diff = abs(x - y)
+        question = (
+            f"A merchant has two crates. Together they hold {total} items. "
+            f"The larger crate holds {diff} more items than the smaller. "
+            f"How many items are in the larger crate?"
+        )
+        answer = max(x, y)
+        hints = [
+            "Set up two equations: a + b = total, a - b = difference.",
+            f"The smaller crate has {min(x, y)} items.",
+            f"Add the total and difference, then divide by 2.",
+        ]
+    else:  # medium
