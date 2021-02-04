@@ -394,3 +394,21 @@ def _generate_math(trigger: PuzzleTrigger) -> PuzzleState:
         question=question,
         answer=str(answer),
         accept_patterns=[],
+        hints=hints,
+    )
+
+
+def _generate_sequence(trigger: PuzzleTrigger) -> PuzzleState:
+    """Generate a number sequence puzzle."""
+    seed = int(hashlib.sha256(trigger.context.encode()).hexdigest(), 16) % (2**32)
+    rng = random.Random(seed)
+    difficulty = trigger.difficulty
+
+    if difficulty == "easy":
+        start = rng.randint(1, 10)
+        step = rng.randint(2, 5)
+        seq = [start + step * i for i in range(5)]
+        answer = start + step * 5
+        question = f"What comes next in the sequence? {', '.join(str(n) for n in seq)}, ?"
+        hints = [
+            "Look for a constant difference between numbers.",
