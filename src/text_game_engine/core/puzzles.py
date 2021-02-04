@@ -376,3 +376,21 @@ def _generate_math(trigger: PuzzleTrigger) -> PuzzleState:
             f"Add the total and difference, then divide by 2.",
         ]
     else:  # medium
+        a = rng.randint(5, 25)
+        b = rng.randint(2, 10)
+        c = rng.randint(1, 15)
+        answer = a * b + c
+        question = f"What is {a} x {b} + {c}?"
+        hints = [
+            "Multiply first, then add.",
+            f"{a} x {b} = {a * b}.",
+            f"The answer is {answer}.",
+        ]
+
+    return PuzzleState(
+        puzzle_type="math",
+        context=trigger.context,
+        difficulty=difficulty,
+        question=question,
+        answer=str(answer),
+        accept_patterns=[],
