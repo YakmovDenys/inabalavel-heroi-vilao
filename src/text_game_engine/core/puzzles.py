@@ -447,3 +447,21 @@ def _generate_sequence(trigger: PuzzleTrigger) -> PuzzleState:
         difficulty=difficulty,
         question=question,
         answer=str(answer),
+        accept_patterns=[],
+        hints=hints,
+    )
+
+
+def _generate_cipher(trigger: PuzzleTrigger) -> PuzzleState:
+    """Generate a Caesar cipher puzzle."""
+    seed = int(hashlib.sha256(trigger.context.encode()).hexdigest(), 16) % (2**32)
+    rng = random.Random(seed)
+    difficulty = trigger.difficulty
+
+    phrases = [
+        "the treasure is hidden",
+        "seek the golden key",
+        "trust no one here",
+        "danger lurks ahead",
+        "the answer lies within",
+        "follow the ancient path",
