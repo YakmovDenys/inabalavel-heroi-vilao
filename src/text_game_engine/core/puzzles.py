@@ -465,3 +465,20 @@ def _generate_cipher(trigger: PuzzleTrigger) -> PuzzleState:
         "danger lurks ahead",
         "the answer lies within",
         "follow the ancient path",
+        "look beyond the veil",
+        "time reveals all secrets",
+    ]
+    phrase = rng.choice(phrases)
+
+    if difficulty == "easy":
+        shift = rng.randint(1, 3)
+    elif difficulty == "hard":
+        shift = rng.randint(8, 13)
+    else:  # medium
+        shift = rng.randint(4, 7)
+
+    encrypted = ""
+    for ch in phrase:
+        if ch.isalpha():
+            base = ord("a") if ch.islower() else ord("A")
+            encrypted += chr((ord(ch) - base + shift) % 26 + base)
