@@ -429,3 +429,21 @@ def _generate_sequence(trigger: PuzzleTrigger) -> PuzzleState:
             f"The pattern starts with {a} and {b}.",
             f"{seq[5]} + {seq[4]} = ?",
         ]
+    else:  # medium
+        start = rng.randint(1, 5)
+        ratio = rng.randint(2, 3)
+        seq = [start * (ratio ** i) for i in range(5)]
+        answer = start * (ratio ** 5)
+        question = f"What comes next in the sequence? {', '.join(str(n) for n in seq)}, ?"
+        hints = [
+            "Look for a constant ratio between numbers.",
+            f"Each number is multiplied by {ratio}.",
+            f"The last shown number is {seq[-1]}.",
+        ]
+
+    return PuzzleState(
+        puzzle_type="sequence",
+        context=trigger.context,
+        difficulty=difficulty,
+        question=question,
+        answer=str(answer),
