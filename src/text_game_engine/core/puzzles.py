@@ -482,3 +482,21 @@ def _generate_cipher(trigger: PuzzleTrigger) -> PuzzleState:
         if ch.isalpha():
             base = ord("a") if ch.islower() else ord("A")
             encrypted += chr((ord(ch) - base + shift) % 26 + base)
+        else:
+            encrypted += ch
+
+    question = (
+        f"Decode this Caesar cipher (each letter has been shifted forward): {encrypted}"
+    )
+    hints_list = [
+        f"The shift is {shift} positions forward.",
+        f"The first word decodes to '{phrase.split()[0]}'.",
+        f"Try shifting each letter back by {shift}.",
+    ]
+
+    return PuzzleState(
+        puzzle_type="cipher",
+        context=trigger.context,
+        difficulty=difficulty,
+        question=question,
+        answer=phrase.lower().strip(),
