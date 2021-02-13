@@ -412,3 +412,20 @@ def _generate_sequence(trigger: PuzzleTrigger) -> PuzzleState:
         question = f"What comes next in the sequence? {', '.join(str(n) for n in seq)}, ?"
         hints = [
             "Look for a constant difference between numbers.",
+            f"Each number increases by {step}.",
+            f"The last shown number is {seq[-1]}.",
+        ]
+    elif difficulty == "hard":
+        # Fibonacci-variant
+        a, b = rng.randint(1, 5), rng.randint(1, 5)
+        seq = [a, b]
+        for _ in range(4):
+            seq.append(seq[-1] + seq[-2])
+        answer = seq[-1] + seq[-2]
+        seq_display = seq[:5]
+        question = f"What comes next in the sequence? {', '.join(str(n) for n in seq_display)}, {seq[5]}, ?"
+        hints = [
+            "Each number is the sum of the two before it.",
+            f"The pattern starts with {a} and {b}.",
+            f"{seq[5]} + {seq[4]} = ?",
+        ]
