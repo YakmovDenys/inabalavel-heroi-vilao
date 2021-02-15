@@ -1,0 +1,106 @@
+from __future__ import annotations
+
+import logging
+import os
+import re
+import sqlite3
+import threading
+import hashlib
+from typing import Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
+
+_model_minilm = None
+_model_snowflake = None
+_MODEL_LOCK = threading.Lock()
+_MAX_INPUT_CHARS = 512
+_SOURCE_SNIPPET_MAX_CHARS = 1200
+_EMBED_DIM = 384  # dimension shared by MiniLM-L6-v2 and Snowflake arctic-embed-s
+_EMBED_FALLBACK_WARNED = False
+
+EMBED_SOURCE_MINILM = "minilm"
+EMBED_SOURCE_SNOWFLAKE = "snowflake"
+EMBED_SOURCE_DEFAULT = EMBED_SOURCE_SNOWFLAKE
+
+# Snowflake arctic-embed models are trained with a query prefix that improves
+# retrieval quality.  The prefix is prepended to *queries only*, never to
+# stored document chunks.
+_SNOWFLAKE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+
+_DB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "data")
+_DB_PATH = os.path.join(_DB_DIR, "tge_source_embeddings.db")
+
+# Optional overrides set via configure().
+_DB_PATH_OVERRIDE: Optional[str] = None
+_CAMPAIGN_ID_TRANSLATOR: Optional[object] = None  # callable(str) -> str
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS source_material_chunks (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id     TEXT    NOT NULL,
+    document_key    TEXT    NOT NULL,
+    document_label  TEXT    NOT NULL,
+    chunk_index     INTEGER NOT NULL,
+    chunk_text      TEXT    NOT NULL,
+    embedding       BLOB    NOT NULL,
+    embed_source    TEXT NOT NULL DEFAULT 'minilm',
+    created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_tge_sm_campaign ON source_material_chunks(campaign_id);
+CREATE INDEX IF NOT EXISTS idx_tge_sm_campaign_doc ON source_material_chunks(campaign_id, document_key);
+
+CREATE TABLE IF NOT EXISTS source_material_digests (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    campaign_id     TEXT    NOT NULL,
+    document_key    TEXT    NOT NULL,
+    digest_text     TEXT    NOT NULL,
+    created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tge_smd_campaign_doc
+    ON source_material_digests(campaign_id, document_key);
+"""
+
+
+_VALID_EMBED_SOURCES = {EMBED_SOURCE_MINILM, EMBED_SOURCE_SNOWFLAKE}
+
+
+def _get_model(source: str = EMBED_SOURCE_DEFAULT):
+    global _model_minilm, _model_snowflake
+    source = (source or "").strip().lower()
+    if source not in _VALID_EMBED_SOURCES:
+        logger.warning("Unknown embed source %r, falling back to %s", source, EMBED_SOURCE_DEFAULT)
+        source = EMBED_SOURCE_DEFAULT
+    if source == EMBED_SOURCE_MINILM:
+        if _model_minilm is not None:
+            return _model_minilm
+        with _MODEL_LOCK:
+            if _model_minilm is not None:
+                return _model_minilm
+            from sentence_transformers import SentenceTransformer
+
+            _model_minilm = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
+            return _model_minilm
+    else:
+        if _model_snowflake is not None:
+            return _model_snowflake
+        with _MODEL_LOCK:
+            if _model_snowflake is not None:
+                return _model_snowflake
+            from sentence_transformers import SentenceTransformer
+
+            _model_snowflake = SentenceTransformer("Snowflake/snowflake-arctic-embed-s")
+            return _model_snowflake
+
+
+def _embed(text: str, source: str = EMBED_SOURCE_DEFAULT, *, query: bool = False) -> bytes:
+    """Encode *text* into a normalised float32 embedding vector.
+
+    When *query* is True the appropriate model-specific query prefix is
+    prepended (e.g. the Snowflake ``Represent this sentence …`` prefix).
+    Pass ``query=False`` (the default) when embedding document chunks for
+    storage.
+    """
+    import numpy as np
+
+    try:
+        model = _get_model(source)
