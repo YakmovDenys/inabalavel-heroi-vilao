@@ -518,3 +518,20 @@ _GENERATORS: dict[str, Any] = {
 # ---------------------------------------------------------------------------
 class PuzzleEngine:
     @staticmethod
+    def generate(trigger: PuzzleTrigger) -> PuzzleState:
+        """Create a new puzzle from a trigger."""
+        gen = _GENERATORS.get(trigger.puzzle_type, _generate_riddle)
+        return gen(trigger)
+
+    @staticmethod
+    def validate_answer(state: PuzzleState, player_input: str) -> tuple[bool, str]:
+        """Check *player_input* against the puzzle answer.
+
+        Returns ``(correct, feedback_message)``.
+        """
+        if state.solved or state.failed:
+            return False, "This puzzle is already finished."
+
+        normalized = player_input.strip().lower()
+
+        # For math/sequence puzzles, try numeric comparison
