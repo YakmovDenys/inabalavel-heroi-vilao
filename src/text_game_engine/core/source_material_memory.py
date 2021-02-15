@@ -104,3 +104,26 @@ def _embed(text: str, source: str = EMBED_SOURCE_DEFAULT, *, query: bool = False
 
     try:
         model = _get_model(source)
+    except Exception:
+        global _EMBED_FALLBACK_WARNED
+        with _MODEL_LOCK:
+            if not _EMBED_FALLBACK_WARNED:
+                logger.warning(
+                    "sentence-transformers not available; storing zero-vector embeddings. "
+                    "Install text-game-engine[embeddings] for semantic search."
+                )
+                _EMBED_FALLBACK_WARNED = True
+        return np.zeros(_EMBED_DIM, dtype=np.float32).tobytes()
+    if query and source == EMBED_SOURCE_SNOWFLAKE:
+        max_text = _MAX_INPUT_CHARS - len(_SNOWFLAKE_QUERY_PREFIX)
+        raw = _SNOWFLAKE_QUERY_PREFIX + (text or "")[:max_text]
+    else:
+        raw = (text or "")[:_MAX_INPUT_CHARS]
+    vector = model.encode(raw, normalize_embeddings=True)
+    return np.asarray(vector, dtype=np.float32).tobytes()
+
+
+def _bytes_to_vector(blob: bytes):
+    import numpy as np
+
+    return np.frombuffer(blob, dtype=np.float32)
