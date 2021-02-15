@@ -500,3 +500,21 @@ def _generate_cipher(trigger: PuzzleTrigger) -> PuzzleState:
         difficulty=difficulty,
         question=question,
         answer=phrase.lower().strip(),
+        accept_patterns=[],
+        hints=hints_list,
+    )
+
+
+_GENERATORS: dict[str, Any] = {
+    "riddle": _generate_riddle,
+    "math": _generate_math,
+    "sequence": _generate_sequence,
+    "cipher": _generate_cipher,
+}
+
+
+# ---------------------------------------------------------------------------
+# PuzzleEngine — static interface
+# ---------------------------------------------------------------------------
+class PuzzleEngine:
+    @staticmethod
