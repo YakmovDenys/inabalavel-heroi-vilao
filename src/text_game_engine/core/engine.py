@@ -2815,3 +2815,323 @@ class GameEngine:
             out.append(text[:160])
             if len(out) >= 12:
                 break
+        return out
+
+    @classmethod
+    def _calendar_normalize_event(
+        cls,
+        event: Any,
+        *,
+        current_day: int,
+        current_hour: int,
+    ) -> dict[str, Any] | None:
+        if not isinstance(event, dict):
+            return None
+        name = str(event.get("name") or "").strip()
+        if not name:
+            return None
+        fire_day_raw = event.get("fire_day")
+        fire_hour_raw = event.get("fire_hour")
+        if (
+            isinstance(fire_day_raw, (int, float))
+            and not isinstance(fire_day_raw, bool)
+            and isinstance(fire_hour_raw, (int, float))
+            and not isinstance(fire_hour_raw, bool)
+        ):
+            fire_day = max(1, int(fire_day_raw))
+            fire_hour = min(23, max(0, int(fire_hour_raw)))
+        elif isinstance(fire_day_raw, (int, float)) and not isinstance(
+            fire_day_raw, bool
+        ):
+            fire_day = max(1, int(fire_day_raw))
+            # Backward compatibility for legacy day-only events.
+            fire_hour = 23
+        else:
+            fire_day, fire_hour = cls._calendar_resolve_fire_point(
+                current_day=current_day,
+                current_hour=current_hour,
+                time_remaining=event.get("time_remaining", 1),
+                time_unit=event.get("time_unit", "days"),
+            )
+        # Cross-check fire_hour against description AM/PM mentions.
+        # If description says "7pm" but fire_hour is 7 (AM), fix it.
+        description = str(event.get("description") or "")[:200]
+        fire_hour = cls._calendar_fix_ampm(fire_hour, description)
+        # Cross-check fire_day against "tomorrow"/"today" in description.
+        fire_day = cls._calendar_fix_relative_day(fire_day, description, current_day)
+        if cls._calendar_event_is_recurring(event):
+            fire_day = max(1, int(current_day))
+
+        normalized: dict[str, Any] = {
+            "name": name,
+            "fire_day": fire_day,
+            "fire_hour": fire_hour,
+            "description": description,
+            "known_by": cls._calendar_known_by_from_event(event),
+        }
+        if cls._calendar_event_is_recurring(event):
+            normalized["recurring"] = True
+        target_players = cls._calendar_target_tokens_from_event(event)
+        if target_players:
+            normalized["target_players"] = target_players
+        for key in ("created_day", "created_hour"):
+            raw = event.get(key)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                normalized[key] = int(raw)
+        for key in ("fired_notice_key", "fired_notice_day", "fired_notice_hour"):
+            raw = event.get(key)
+            if raw is None:
+                continue
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                normalized[key] = int(raw)
+            elif isinstance(raw, str):
+                normalized[key] = raw[:160]
+        return normalized
+
+    @staticmethod
+    def _calendar_event_is_recurring(event: Any) -> bool:
+        if not isinstance(event, dict):
+            return False
+        recurring = event.get("recurring")
+        if isinstance(recurring, bool):
+            return recurring
+        recurring_text = " ".join(str(recurring or "").strip().lower().split())
+        if recurring_text in {"1", "true", "yes", "y", "daily", "recurring", "rolling"}:
+            return True
+        for key in ("status", "_status", "recurrence", "repeat"):
+            value_text = " ".join(str(event.get(key) or "").strip().lower().split())
+            if value_text in {"daily", "recurring", "rolling"}:
+                return True
+        return False
+
+    def _apply_calendar_update(
+        self,
+        campaign_state: dict[str, Any],
+        calendar_update: Any,
+        resolution_context: str = "",
+        effective_game_time: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(calendar_update, dict):
+            return campaign_state
+
+        calendar_raw = list(campaign_state.get("calendar") or [])
+        # Under individual_clocks the acting player's personal clock is the
+        # correct frame of reference for calendar normalization — not the
+        # global campaign clock. Callers pass the effective pre-turn clock
+        # explicitly; fall back to the campaign clock for legacy call sites.
+        if isinstance(effective_game_time, dict) and effective_game_time:
+            game_time = effective_game_time
+        else:
+            game_time = campaign_state.get("game_time") or {}
+        current_day = game_time.get("day", 1)
+        current_hour = game_time.get("hour", 8)
+        day_int = int(current_day) if isinstance(current_day, (int, float)) else 1
+        hour_int = int(current_hour) if isinstance(current_hour, (int, float)) else 8
+        calendar: list[dict[str, Any]] = []
+        for event in calendar_raw:
+            normalized = self._calendar_normalize_event(
+                event,
+                current_day=day_int,
+                current_hour=hour_int,
+            )
+            if normalized is not None:
+                calendar.append(normalized)
+
+        to_remove = calendar_update.get("remove")
+        if isinstance(to_remove, list):
+            remove_set = {str(name).strip().lower() for name in to_remove if name}
+            context_text = " ".join(str(resolution_context or "").lower().split())
+            allowed_remove_set: set[str] = set()
+            blocked = 0
+            for event in calendar:
+                name_raw = str(event.get("name", "")).strip()
+                if not name_raw:
+                    continue
+                key = name_raw.lower()
+                if key not in remove_set:
+                    continue
+                name_norm = re.sub(r"[^a-z0-9]+", " ", key).strip()
+                name_tokens = [t for t in name_norm.split() if len(t) > 2]
+                name_mentioned = (
+                    name_norm in context_text
+                    or any(token in context_text for token in name_tokens)
+                )
+                completion_cues = (
+                    "completed",
+                    "finished",
+                    "resolved",
+                    "result delivered",
+                    "results delivered",
+                    "outcome delivered",
+                    "concluded",
+                    "cancelled",
+                    "abandoned",
+                    "closed out",
+                    "already left",
+                    "already departed",
+                    "already en route",
+                    "cleared from your schedule",
+                    "off your schedule",
+                )
+                cleanup_cues = (
+                    "remove from calendar",
+                    "remove it from calendar",
+                    "take it off the calendar",
+                    "take it off calendar",
+                    "clear it from the calendar",
+                    "clear from your schedule",
+                    "overdue",
+                    "already",
+                    "done",
+                )
+                premature_cues = (
+                    "arrives",
+                    "arrived",
+                    "in progress",
+                    "processing",
+                    "pending",
+                    "awaiting",
+                    "sample",
+                    "blood drawn",
+                    "not back yet",
+                )
+                has_completion = any(cue in context_text for cue in completion_cues)
+                has_cleanup_intent = any(cue in context_text for cue in cleanup_cues)
+                has_premature = any(cue in context_text for cue in premature_cues)
+                fire_day = event.get("fire_day")
+                fire_hour = event.get("fire_hour")
+                event_is_past = False
+                if isinstance(fire_day, (int, float)) and isinstance(fire_hour, (int, float)):
+                    fire_day_int = int(fire_day)
+                    fire_hour_int = int(fire_hour)
+                    event_is_past = (
+                        fire_day_int < day_int
+                        or (fire_day_int == day_int and fire_hour_int <= hour_int)
+                    )
+                if self._calendar_event_is_recurring(event):
+                    event_is_past = False
+                if event_is_past or (
+                    name_mentioned and not has_premature and (has_completion or has_cleanup_intent)
+                ):
+                    allowed_remove_set.add(key)
+                else:
+                    blocked += 1
+            calendar = [
+                event
+                for event in calendar
+                if str(event.get("name", "")).strip().lower() not in allowed_remove_set
+            ]
+            if blocked > 0:
+                self._increment_auto_fix_counter(
+                    campaign_state,
+                    "calendar_remove_blocked",
+                    amount=blocked,
+                )
+
+        to_add = calendar_update.get("add")
+        if isinstance(to_add, list):
+            for entry in to_add:
+                if not isinstance(entry, dict):
+                    continue
+                name = str(
+                    entry.get("name")
+                    or entry.get("title")
+                    or entry.get("event_key")
+                    or ""
+                ).strip()
+                if not name:
+                    continue
+                fire_day = entry.get("fire_day")
+                fire_hour = entry.get("fire_hour")
+                if not isinstance(fire_day, (int, float)) or isinstance(fire_day, bool):
+                    day_alias = entry.get("day")
+                    if isinstance(day_alias, (int, float)) and not isinstance(day_alias, bool):
+                        fire_day = int(day_alias)
+                if not isinstance(fire_hour, (int, float)) or isinstance(fire_hour, bool):
+                    hour_alias = entry.get("hour")
+                    if isinstance(hour_alias, (int, float)) and not isinstance(hour_alias, bool):
+                        fire_hour = int(hour_alias)
+                if not isinstance(fire_hour, (int, float)) or isinstance(fire_hour, bool):
+                    time_alias = str(entry.get("time") or "").strip()
+                    if time_alias:
+                        match = re.search(
+                            r"(?:day\s*(?P<day>\d+)[,\s-]*)?(?P<hour>\d{1,2}):(?P<minute>\d{2})\s*(?P<ampm>[ap]m)?",
+                            time_alias,
+                            re.IGNORECASE,
+                        )
+                        if match:
+                            if not isinstance(fire_day, (int, float)) or isinstance(fire_day, bool):
+                                day_group = match.group("day")
+                                if day_group:
+                                    fire_day = int(day_group)
+                            parsed_hour = int(match.group("hour"))
+                            ampm = str(match.group("ampm") or "").strip().lower()
+                            if ampm == "pm" and parsed_hour < 12:
+                                parsed_hour += 12
+                            elif ampm == "am" and parsed_hour == 12:
+                                parsed_hour = 0
+                            fire_hour = parsed_hour
+                if (
+                    isinstance(fire_day, (int, float))
+                    and not isinstance(fire_day, bool)
+                    and isinstance(fire_hour, (int, float))
+                    and not isinstance(fire_hour, bool)
+                ):
+                    resolved_fire_day = max(1, int(fire_day))
+                    resolved_fire_hour = min(23, max(0, int(fire_hour)))
+                elif isinstance(fire_day, (int, float)) and not isinstance(
+                    fire_day, bool
+                ):
+                    resolved_fire_day = max(1, int(fire_day))
+                    resolved_fire_hour = 23
+                else:
+                    resolved_fire_day, resolved_fire_hour = self._calendar_resolve_fire_point(
+                        current_day=day_int,
+                        current_hour=hour_int,
+                        time_remaining=entry.get("time_remaining", 1),
+                        time_unit=entry.get("time_unit", "days"),
+                    )
+                event = {
+                    "name": name,
+                    "fire_day": resolved_fire_day,
+                    "fire_hour": resolved_fire_hour,
+                    "created_day": current_day,
+                    "created_hour": current_hour,
+                    "description": str(
+                        entry.get("description")
+                        or entry.get("notes")
+                        or entry.get("details")
+                        or entry.get("context")
+                        or ""
+                    )[:200],
+                    "known_by": self._calendar_known_by_from_event(entry),
+                }
+                if self._calendar_event_is_recurring(entry):
+                    event["recurring"] = True
+                location_text = str(entry.get("location") or "").strip()
+                if location_text and not str(event.get("description") or "").strip():
+                    event["description"] = f"Location: {location_text}"[:200]
+                elif location_text:
+                    event["description"] = (
+                        f"{str(event.get('description') or '').strip()} Location: {location_text}"
+                    )[:200]
+                target_players = self._calendar_target_tokens_from_event(entry)
+                if target_players:
+                    event["target_players"] = target_players
+                calendar.append(event)
+
+        if isinstance(to_add, list):
+            seen_names: set[str] = set()
+            deduped: list[dict[str, Any]] = []
+            for event in reversed(calendar):
+                key = str(event.get("name", "")).strip().lower()
+                if key in seen_names:
+                    continue
+                seen_names.add(key)
+                deduped.append(event)
+            calendar = list(reversed(deduped))
+
+        if len(calendar) > 10:
+            calendar = calendar[-10:]
+
+        campaign_state["calendar"] = calendar
