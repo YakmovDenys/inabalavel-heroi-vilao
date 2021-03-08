@@ -127,3 +127,27 @@ def _bytes_to_vector(blob: bytes):
     import numpy as np
 
     return np.frombuffer(blob, dtype=np.float32)
+
+
+_ALLOWED_EMBED_TABLES = {"source_material_chunks"}
+
+
+def _campaign_embed_sources(conn, table: str, campaign_id) -> set:
+    """Return the set of distinct embed_source values for a campaign in *table*."""
+    if table not in _ALLOWED_EMBED_TABLES:
+        raise ValueError(f"Invalid table name for embed source query: {table!r}")
+    rows = conn.execute(
+        f"SELECT DISTINCT embed_source FROM {table} WHERE campaign_id = ?",
+        (str(campaign_id),),
+    ).fetchall()
+    return {str(r[0] or EMBED_SOURCE_MINILM) for r in rows}
+
+
+class SourceMaterialMemory:
+    _conn_local = threading.local()
+
+    @classmethod
+    def configure(
+        cls,
+        *,
+        db_path: Optional[str] = None,
