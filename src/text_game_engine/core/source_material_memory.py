@@ -174,3 +174,27 @@ class SourceMaterialMemory:
         if campaign_id_translator is not None:
             _CAMPAIGN_ID_TRANSLATOR = campaign_id_translator
 
+    @classmethod
+    def _resolve_campaign_id(cls, campaign_id: str) -> str:
+        if _CAMPAIGN_ID_TRANSLATOR is not None:
+            try:
+                return str(_CAMPAIGN_ID_TRANSLATOR(campaign_id))
+            except Exception:
+                pass
+        return str(campaign_id)
+
+    @classmethod
+    def _get_conn(cls) -> sqlite3.Connection:
+        conn = getattr(cls._conn_local, "conn", None)
+        if conn is not None:
+            return conn
+        db_path = _DB_PATH_OVERRIDE or _DB_PATH
+        db_dir = os.path.dirname(db_path)
+        os.makedirs(db_dir, exist_ok=True)
+        conn = sqlite3.connect(db_path, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(_SCHEMA_SQL)
+        cls._ensure_schema(conn)
+        cls._conn_local.conn = conn
+        return conn
+
