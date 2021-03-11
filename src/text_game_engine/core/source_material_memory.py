@@ -151,3 +151,26 @@ class SourceMaterialMemory:
         cls,
         *,
         db_path: Optional[str] = None,
+        campaign_id_translator: Optional[object] = None,
+    ) -> None:
+        """Override the default SQLite database path and/or campaign-ID translator.
+
+        Parameters
+        ----------
+        db_path:
+            Absolute path to an existing SQLite database that contains a
+            ``source_material_chunks`` table.  When set, SourceMaterialMemory
+            reads from this database instead of the built-in TGE one.
+        campaign_id_translator:
+            A callable ``(str) -> str`` that maps TGE campaign IDs (UUIDs) to
+            the campaign-ID format used in the target database (e.g. legacy
+            integer IDs).  Applied transparently before every query.
+        """
+        global _DB_PATH_OVERRIDE, _CAMPAIGN_ID_TRANSLATOR  # noqa: PLW0603
+        if db_path is not None:
+            _DB_PATH_OVERRIDE = str(db_path)
+            # Reset cached connections so the next call opens the new DB.
+            cls._conn_local = threading.local()
+        if campaign_id_translator is not None:
+            _CAMPAIGN_ID_TRANSLATOR = campaign_id_translator
+
