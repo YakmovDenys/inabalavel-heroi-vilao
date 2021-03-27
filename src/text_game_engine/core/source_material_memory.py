@@ -222,3 +222,26 @@ class SourceMaterialMemory:
         if not clean:
             return []
         fragments = [line.strip() for line in clean.splitlines() if line.strip()]
+        if not fragments:
+            fragments = [clean]
+        out: List[str] = []
+        for fragment in fragments:
+            if len(fragment) <= _SOURCE_SNIPPET_MAX_CHARS:
+                out.append(fragment)
+                continue
+            words = fragment.split()
+            current: List[str] = []
+            current_len = 0
+            for word in words:
+                wlen = len(word) + (1 if current else 0)
+                if current and current_len + wlen > _SOURCE_SNIPPET_MAX_CHARS:
+                    out.append(" ".join(current).strip())
+                    current = [word]
+                    current_len = len(word)
+                else:
+                    current.append(word)
+                    current_len += wlen
+            if current:
+                out.append(" ".join(current).strip())
+        return [s for s in out if s]
+
