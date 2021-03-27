@@ -198,3 +198,27 @@ class SourceMaterialMemory:
         cls._conn_local.conn = conn
         return conn
 
+    @classmethod
+    def _ensure_schema(cls, conn: sqlite3.Connection) -> None:
+        cols = conn.execute("PRAGMA table_info(source_material_chunks)").fetchall()
+        existing = {str(r[1] or "").strip() for r in cols}
+        if "embed_source" not in existing:
+            conn.execute(
+                "ALTER TABLE source_material_chunks "
+                "ADD COLUMN embed_source TEXT NOT NULL DEFAULT 'minilm'"
+            )
+            conn.commit()
+
+    @staticmethod
+    def _normalize_source_document_key(value: str) -> str:
+        key = str(value or "").strip().lower()
+        key = "".join(ch if ch.isalnum() else "-" for ch in key)
+        key = "-".join(part for part in key.split("-") if part)
+        return key[:80] or "source-material"
+
+    @classmethod
+    def _split_source_line_fragments(cls, text: str) -> List[str]:
+        clean = str(text or "").strip()
+        if not clean:
+            return []
+        fragments = [line.strip() for line in clean.splitlines() if line.strip()]
