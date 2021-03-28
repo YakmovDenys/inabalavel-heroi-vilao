@@ -245,3 +245,27 @@ class SourceMaterialMemory:
                 out.append(" ".join(current).strip())
         return [s for s in out if s]
 
+    @classmethod
+    def _normalize_source_unit_mode(cls, mode: str) -> str:
+        mode_clean = str(mode or "line").strip().lower()
+        if mode_clean in {"story", "paragraph", "paragraphs", "scene"}:
+            return "story"
+        if mode_clean in {"rulebook", "line", "lines"}:
+            return "rulebook"
+        if mode_clean in {"generic", "chunk", "chunked", "dump"}:
+            return "generic"
+        return "line"
+
+    @classmethod
+    def _dedupe_source_units(cls, units: List[str]) -> List[str]:
+        deduped: List[str] = []
+        seen = set()
+        for unit in units:
+            key = " ".join(str(unit or "").lower().split())
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            deduped.append(str(unit).strip()[:8000])
+        return deduped
+
+    @staticmethod
