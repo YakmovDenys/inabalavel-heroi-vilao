@@ -292,3 +292,27 @@ class SourceMaterialMemory:
     ) -> List[str]:
         """Convert source-material chunks into source lookup units.
 
+        Supported modes:
+        - line (default): one unit per non-empty line.
+        - story: split each chunk into paragraph units.
+        - generic: preserve chunk boundaries.
+        """
+        source_mode = cls._normalize_source_unit_mode(mode)
+        units: List[str] = []
+        for chunk in chunks or []:
+            raw = str(chunk or "")
+            if not raw.strip():
+                continue
+            if source_mode == "rulebook":
+                current_fact: str | None = None
+                for line in raw.splitlines():
+                    line_clean = line.strip()
+                    if not line_clean:
+                        continue
+                    if cls._is_rulebook_fact_line(line_clean):
+                        if current_fact:
+                            units.append(current_fact)
+                        current_fact = line_clean
+                        continue
+                    if current_fact:
+                        current_fact = f"{current_fact} {line_clean}"
