@@ -316,3 +316,26 @@ class SourceMaterialMemory:
                         continue
                     if current_fact:
                         current_fact = f"{current_fact} {line_clean}"
+                if current_fact:
+                    units.append(current_fact)
+                continue
+            if source_mode == "story":
+                paragraphs = [line.strip() for line in raw.split("\n\n") if line.strip()]
+                if not paragraphs:
+                    paragraphs = [raw]
+                for paragraph in paragraphs:
+                    paragraph_unit = " ".join(paragraph.split())
+                    if paragraph_unit:
+                        units.extend(cls._split_source_line_fragments(paragraph_unit))
+                continue
+
+            compact = " ".join(raw.split())
+            if compact:
+                units.extend(cls._split_source_line_fragments(compact))
+
+        return cls._dedupe_source_units(units)
+
+    @classmethod
+    def list_source_material_documents(
+        cls,
+        campaign_id: str,
