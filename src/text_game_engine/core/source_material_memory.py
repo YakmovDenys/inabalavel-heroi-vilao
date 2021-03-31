@@ -269,3 +269,26 @@ class SourceMaterialMemory:
         return deduped
 
     @staticmethod
+    def _is_rulebook_fact_line(line: str) -> bool:
+        stripped = str(line or "").strip()
+        if ":" not in stripped:
+            return False
+        key, value = stripped.split(":", 1)
+        key = key.strip()
+        value = value.strip()
+        if not key or not value:
+            return False
+        if len(key) > 140:
+            return False
+        return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _/\-()&'.]*", key))
+
+    @classmethod
+    def source_material_units_from_chunks(cls, chunks: List[str]) -> List[str]:
+        return cls.source_material_units_from_chunks_with_mode(chunks, mode="line")
+
+    @classmethod
+    def source_material_units_from_chunks_with_mode(
+        cls, chunks: List[str], *, mode: str = "line"
+    ) -> List[str]:
+        """Convert source-material chunks into source lookup units.
+
