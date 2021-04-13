@@ -410,3 +410,27 @@ class SourceMaterialMemory:
                 return []
             conn = cls._get_conn()
             rows = conn.execute(
+                """
+                SELECT chunk_text
+                FROM source_material_chunks
+                WHERE campaign_id = ? AND document_key = ?
+                ORDER BY chunk_index ASC
+                """,
+                (str(campaign_id), key),
+            ).fetchall()
+            return [
+                str(row[0] or "").strip()
+                for row in rows
+                if str(row[0] or "").strip()
+            ]
+        except Exception:
+            logger.exception(
+                "Source material: get document units failed for campaign %s key %s",
+                campaign_id,
+                document_key,
+            )
+            return []
+
+    @classmethod
+    def _normalize_rulebook_fact_key(cls, value: str) -> str:
+        return " ".join(str(value or "").strip().split())
