@@ -457,3 +457,27 @@ class SourceMaterialMemory:
             return entries
         except Exception:
             logger.exception(
+                "Source material: list_rulebook_entries failed for campaign %s key %s",
+                campaign_id,
+                document_key,
+            )
+            return []
+
+    @classmethod
+    def get_rulebook_entry(
+        cls,
+        campaign_id: str,
+        document_key: str,
+        rule_key: str,
+    ) -> Dict[str, str] | None:
+        normalized_key = cls._normalize_rulebook_fact_key(rule_key).lower()
+        if not normalized_key:
+            return None
+        for entry in cls.list_rulebook_entries(campaign_id, document_key):
+            if cls._normalize_rulebook_fact_key(entry.get("key") or "").lower() == normalized_key:
+                return entry
+        return None
+
+    @classmethod
+    def put_rulebook_entry(
+        cls,
