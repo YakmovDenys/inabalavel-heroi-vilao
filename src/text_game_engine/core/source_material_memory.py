@@ -434,3 +434,26 @@ class SourceMaterialMemory:
     @classmethod
     def _normalize_rulebook_fact_key(cls, value: str) -> str:
         return " ".join(str(value or "").strip().split())
+
+    @classmethod
+    def list_rulebook_entries(
+        cls,
+        campaign_id: str,
+        document_key: str,
+    ) -> List[Dict[str, str]]:
+        try:
+            units = cls.get_source_material_document_units(campaign_id, document_key)
+            entries: List[Dict[str, str]] = []
+            for unit in units:
+                text = str(unit or "").strip()
+                if not cls._is_rulebook_fact_line(text):
+                    continue
+                key, value = text.split(":", 1)
+                key_clean = cls._normalize_rulebook_fact_key(key)
+                value_clean = " ".join(value.strip().split())
+                if not key_clean or not value_clean:
+                    continue
+                entries.append({"key": key_clean, "value": value_clean})
+            return entries
+        except Exception:
+            logger.exception(
