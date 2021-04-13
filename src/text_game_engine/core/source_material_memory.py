@@ -339,3 +339,27 @@ class SourceMaterialMemory:
     def list_source_material_documents(
         cls,
         campaign_id: str,
+        limit: int = 20,
+    ) -> List[Dict[str, object]]:
+        try:
+            campaign_id = cls._resolve_campaign_id(campaign_id)
+            conn = cls._get_conn()
+            rows = conn.execute(
+                """
+                SELECT
+                    document_key,
+                    document_label,
+                    COUNT(*) AS n,
+                    MAX(created_at) AS last_at
+                FROM source_material_chunks
+                WHERE campaign_id = ?
+                GROUP BY document_key, document_label
+                ORDER BY last_at DESC, n DESC
+                LIMIT ?
+                """,
+                (str(campaign_id), max(1, int(limit))),
+            ).fetchall()
+            out: List[Dict[str, object]] = []
+            for document_key, document_label, count, last_at in rows:
+                sample_chunk = ""
+                if document_key:
