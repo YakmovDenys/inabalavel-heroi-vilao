@@ -363,3 +363,27 @@ class SourceMaterialMemory:
             for document_key, document_label, count, last_at in rows:
                 sample_chunk = ""
                 if document_key:
+                    sample_rows = conn.execute(
+                        """
+                        SELECT chunk_text
+                        FROM source_material_chunks
+                        WHERE campaign_id = ? AND document_key = ?
+                        ORDER BY chunk_index ASC
+                        LIMIT 6
+                        """,
+                        (str(campaign_id), document_key),
+                    ).fetchall()
+                    sample_parts = [
+                        str(sample_row[0] or "").strip()
+                        for sample_row in sample_rows
+                        if str(sample_row[0] or "").strip()
+                    ]
+                    if sample_parts:
+                        sample_chunk = "\n".join(sample_parts)
+                out.append(
+                    {
+                        "document_key": str(document_key or ""),
+                        "document_label": str(document_label or ""),
+                        "chunk_count": int(count or 0),
+                        "last_at": str(last_at or ""),
+                        "sample_chunk": sample_chunk,
