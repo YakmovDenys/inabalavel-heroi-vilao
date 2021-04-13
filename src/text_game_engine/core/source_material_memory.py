@@ -387,3 +387,26 @@ class SourceMaterialMemory:
                         "chunk_count": int(count or 0),
                         "last_at": str(last_at or ""),
                         "sample_chunk": sample_chunk,
+                    }
+                )
+            return out
+        except Exception:
+            logger.exception(
+                "Source material: list documents failed for campaign %s",
+                campaign_id,
+            )
+            return []
+
+    @classmethod
+    def get_source_material_document_units(
+        cls,
+        campaign_id: str,
+        document_key: str,
+    ) -> List[str]:
+        try:
+            campaign_id = cls._resolve_campaign_id(campaign_id)
+            key = str(document_key or "").strip()
+            if not key:
+                return []
+            conn = cls._get_conn()
+            rows = conn.execute(
