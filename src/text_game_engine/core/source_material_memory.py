@@ -481,3 +481,26 @@ class SourceMaterialMemory:
     @classmethod
     def put_rulebook_entry(
         cls,
+        campaign_id: str,
+        *,
+        document_label: str,
+        rule_key: str,
+        rule_text: str,
+        replace_existing: bool = False,
+    ) -> Dict[str, object]:
+        label = " ".join(str(document_label or "").strip().split())[:120] or "campaign-rulebook"
+        document_key = cls._normalize_source_document_key(label)
+        key_clean = cls._normalize_rulebook_fact_key(rule_key)
+        value_clean = " ".join(str(rule_text or "").strip().split())
+        if not key_clean or not value_clean:
+            return {
+                "ok": False,
+                "document_key": document_key,
+                "document_label": label,
+                "reason": "invalid",
+            }
+
+        entries = cls.list_rulebook_entries(campaign_id, document_key)
+        match_index = -1
+        old_value = None
+        normalized_lookup = key_clean.lower()
