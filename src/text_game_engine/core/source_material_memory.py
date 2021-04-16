@@ -504,3 +504,27 @@ class SourceMaterialMemory:
         match_index = -1
         old_value = None
         normalized_lookup = key_clean.lower()
+        for idx, entry in enumerate(entries):
+            entry_key = cls._normalize_rulebook_fact_key(entry.get("key") or "")
+            if entry_key.lower() == normalized_lookup:
+                match_index = idx
+                key_clean = entry_key or key_clean
+                old_value = str(entry.get("value") or "").strip()
+                break
+
+        if match_index >= 0 and not replace_existing:
+            return {
+                "ok": False,
+                "document_key": document_key,
+                "document_label": label,
+                "reason": "exists",
+                "key": key_clean,
+                "old_value": old_value or "",
+                "new_value": value_clean,
+            }
+
+        if match_index >= 0:
+            entries[match_index] = {"key": key_clean, "value": value_clean}
+        else:
+            entries.append({"key": key_clean, "value": value_clean})
+
