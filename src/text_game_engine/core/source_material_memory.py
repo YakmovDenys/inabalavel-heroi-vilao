@@ -528,3 +528,26 @@ class SourceMaterialMemory:
         else:
             entries.append({"key": key_clean, "value": value_clean})
 
+        lines = [f"{entry['key']}: {entry['value']}" for entry in entries if entry.get("key") and entry.get("value")]
+        stored_count, stored_key = cls.store_source_material_chunks(
+            campaign_id,
+            document_label=label,
+            chunks=["\n".join(lines)],
+            source_mode="rulebook",
+            replace_document=True,
+        )
+        return {
+            "ok": stored_count > 0,
+            "document_key": stored_key,
+            "document_label": label,
+            "key": key_clean,
+            "old_value": old_value or "",
+            "new_value": value_clean,
+            "created": match_index < 0,
+            "replaced": match_index >= 0,
+        }
+
+    @classmethod
+    def _source_units_signature(cls, units: List[str]) -> str:
+        normalized = "\n".join(
+            " ".join(str(unit or "").strip().lower().split())
