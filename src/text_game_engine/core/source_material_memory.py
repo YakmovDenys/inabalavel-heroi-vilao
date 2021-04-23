@@ -551,3 +551,27 @@ class SourceMaterialMemory:
     def _source_units_signature(cls, units: List[str]) -> str:
         normalized = "\n".join(
             " ".join(str(unit or "").strip().lower().split())
+            for unit in units
+            if str(unit or "").strip()
+        )
+        return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def find_duplicate_source_material_document(
+        cls,
+        campaign_id: str,
+        *,
+        chunks: List[str],
+        source_mode: str = "line",
+    ) -> Optional[Dict[str, object]]:
+        try:
+            candidate_units = cls.source_material_units_from_chunks_with_mode(
+                chunks,
+                mode=source_mode,
+            )
+            if not candidate_units:
+                return None
+            candidate_sig = cls._source_units_signature(candidate_units)
+            for row in cls.list_source_material_documents(campaign_id, limit=200):
+                document_key = str(row.get("document_key") or "").strip()
+                if not document_key:
