@@ -599,3 +599,26 @@ class SourceMaterialMemory:
 
     @classmethod
     def delete_source_material_document(
+        cls,
+        campaign_id: str,
+        document_key: str,
+    ) -> int:
+        try:
+            campaign_id = cls._resolve_campaign_id(campaign_id)
+            key = str(document_key or "").strip()
+            if not key:
+                return 0
+            conn = cls._get_conn()
+            cur = conn.execute(
+                """
+                DELETE FROM source_material_chunks
+                WHERE campaign_id = ? AND document_key = ?
+                """,
+                (str(campaign_id), key),
+            )
+            conn.execute(
+                """
+                DELETE FROM source_material_digests
+                WHERE campaign_id = ? AND document_key = ?
+                """,
+                (str(campaign_id), key),
