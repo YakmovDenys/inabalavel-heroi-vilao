@@ -575,3 +575,27 @@ class SourceMaterialMemory:
             for row in cls.list_source_material_documents(campaign_id, limit=200):
                 document_key = str(row.get("document_key") or "").strip()
                 if not document_key:
+                    continue
+                existing_units = cls.get_source_material_document_units(
+                    campaign_id,
+                    document_key,
+                )
+                if not existing_units:
+                    continue
+                if cls._source_units_signature(existing_units) != candidate_sig:
+                    continue
+                return {
+                    "document_key": document_key,
+                    "document_label": str(row.get("document_label") or ""),
+                    "chunk_count": int(row.get("chunk_count") or 0),
+                }
+            return None
+        except Exception:
+            logger.exception(
+                "Source material: duplicate document lookup failed for campaign %s",
+                campaign_id,
+            )
+            return None
+
+    @classmethod
+    def delete_source_material_document(
