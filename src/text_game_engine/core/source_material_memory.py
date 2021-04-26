@@ -622,3 +622,27 @@ class SourceMaterialMemory:
                 WHERE campaign_id = ? AND document_key = ?
                 """,
                 (str(campaign_id), key),
+            )
+            conn.commit()
+            return int(getattr(cur, "rowcount", 0) or 0)
+        except Exception:
+            logger.exception(
+                "Source material: delete document failed for campaign %s key %s",
+                campaign_id,
+                document_key,
+            )
+            return 0
+
+    @classmethod
+    def clear_source_material_documents(cls, campaign_id: str) -> int:
+        try:
+            campaign_id = cls._resolve_campaign_id(campaign_id)
+            conn = cls._get_conn()
+            cur = conn.execute(
+                """
+                DELETE FROM source_material_chunks
+                WHERE campaign_id = ?
+                """,
+                (str(campaign_id),),
+            )
+            conn.execute(
