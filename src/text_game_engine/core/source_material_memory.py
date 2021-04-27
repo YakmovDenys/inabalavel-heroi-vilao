@@ -646,3 +646,26 @@ class SourceMaterialMemory:
                 (str(campaign_id),),
             )
             conn.execute(
+                """
+                DELETE FROM source_material_digests
+                WHERE campaign_id = ?
+                """,
+                (str(campaign_id),),
+            )
+            conn.commit()
+            return int(getattr(cur, "rowcount", 0) or 0)
+        except Exception:
+            logger.exception(
+                "Source material: clear documents failed for campaign %s",
+                campaign_id,
+            )
+            return 0
+
+    @classmethod
+    def store_source_material_chunks(
+        cls,
+        campaign_id: str,
+        *,
+        document_label: str,
+        chunks: List[str],
+        source_mode: str = "line",
