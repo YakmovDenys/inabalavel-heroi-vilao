@@ -669,3 +669,27 @@ class SourceMaterialMemory:
         document_label: str,
         chunks: List[str],
         source_mode: str = "line",
+        replace_document: bool = True,
+        embed_source: str = EMBED_SOURCE_DEFAULT,
+    ) -> Tuple[int, str]:
+        try:
+            campaign_id = cls._resolve_campaign_id(campaign_id)
+            label = " ".join(str(document_label or "").strip().split())[:120]
+            if not label:
+                label = "source-material"
+            document_key = cls._normalize_source_document_key(label)
+            mode = cls._normalize_source_unit_mode(source_mode)
+            clean_chunks = [
+                str(chunk or "").strip()
+                for chunk in (chunks or [])
+                if str(chunk or "").strip()
+            ]
+            if not clean_chunks:
+                return 0, document_key
+            sentence_units = cls.source_material_units_from_chunks_with_mode(
+                clean_chunks, mode=mode
+            )
+            if not sentence_units:
+                return 0, document_key
+
+            conn = cls._get_conn()
