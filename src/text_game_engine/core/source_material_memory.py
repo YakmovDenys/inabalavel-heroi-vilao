@@ -693,3 +693,26 @@ class SourceMaterialMemory:
                 return 0, document_key
 
             conn = cls._get_conn()
+            if replace_document:
+                conn.execute(
+                    """
+                    DELETE FROM source_material_chunks
+                    WHERE campaign_id = ? AND document_key = ?
+                    """,
+                    (str(campaign_id), document_key),
+                )
+            for idx, chunk_text in enumerate(sentence_units, start=1):
+                conn.execute(
+                    """
+                    INSERT INTO source_material_chunks
+                    (campaign_id, document_key, document_label, chunk_index, chunk_text, embedding, embed_source)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(campaign_id),
+                        document_key,
+                        label,
+                        idx,
+                        chunk_text,
+                        _embed(chunk_text, source=embed_source),
+                        embed_source,
