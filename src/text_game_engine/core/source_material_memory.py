@@ -740,3 +740,26 @@ class SourceMaterialMemory:
             text = str(digest_text or "").strip()
             if not key or not text:
                 return False
+            conn = cls._get_conn()
+            conn.execute(
+                """
+                INSERT INTO source_material_digests (campaign_id, document_key, digest_text)
+                VALUES (?, ?, ?)
+                ON CONFLICT(campaign_id, document_key)
+                DO UPDATE SET digest_text = excluded.digest_text,
+                              created_at = CURRENT_TIMESTAMP
+                """,
+                (str(campaign_id), key, text),
+            )
+            conn.commit()
+            return True
+        except Exception:
+            logger.exception(
+                "Source material: store digest failed for campaign %s key %s",
+                campaign_id,
+                document_key,
+            )
+            return False
+
+    @classmethod
+    def get_source_material_digest(
