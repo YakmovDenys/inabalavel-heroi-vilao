@@ -716,3 +716,27 @@ class SourceMaterialMemory:
                         chunk_text,
                         _embed(chunk_text, source=embed_source),
                         embed_source,
+                    ),
+                )
+            conn.commit()
+            return len(sentence_units), document_key
+        except Exception:
+            logger.exception(
+                "Source material: store failed for campaign %s",
+                campaign_id,
+            )
+            return 0, "source-material"
+
+    @classmethod
+    def store_source_material_digest(
+        cls,
+        campaign_id: str,
+        document_key: str,
+        digest_text: str,
+    ) -> bool:
+        try:
+            campaign_id = cls._resolve_campaign_id(campaign_id)
+            key = cls._normalize_source_document_key(document_key)
+            text = str(digest_text or "").strip()
+            if not key or not text:
+                return False
