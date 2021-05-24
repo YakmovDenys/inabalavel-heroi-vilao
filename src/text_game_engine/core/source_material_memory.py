@@ -763,3 +763,27 @@ class SourceMaterialMemory:
 
     @classmethod
     def get_source_material_digest(
+        cls,
+        campaign_id: str,
+        document_key: str,
+    ) -> Optional[str]:
+        try:
+            campaign_id = cls._resolve_campaign_id(campaign_id)
+            key = cls._normalize_source_document_key(document_key)
+            if not key:
+                return None
+            conn = cls._get_conn()
+            row = conn.execute(
+                """
+                SELECT digest_text
+                FROM source_material_digests
+                WHERE campaign_id = ? AND document_key = ?
+                """,
+                (str(campaign_id), key),
+            ).fetchone()
+            if row and str(row[0] or "").strip():
+                return str(row[0]).strip()
+            return None
+        except Exception:
+            logger.exception(
+                "Source material: get digest failed for campaign %s key %s",
