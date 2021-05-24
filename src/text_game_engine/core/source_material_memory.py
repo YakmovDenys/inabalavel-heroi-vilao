@@ -787,3 +787,27 @@ class SourceMaterialMemory:
         except Exception:
             logger.exception(
                 "Source material: get digest failed for campaign %s key %s",
+                campaign_id,
+                document_key,
+            )
+            return None
+
+    @classmethod
+    def get_all_source_material_digests(
+        cls,
+        campaign_id: str,
+    ) -> Dict[str, str]:
+        try:
+            campaign_id = cls._resolve_campaign_id(campaign_id)
+            conn = cls._get_conn()
+            rows = conn.execute(
+                """
+                SELECT document_key, digest_text
+                FROM source_material_digests
+                WHERE campaign_id = ?
+                """,
+                (str(campaign_id),),
+            ).fetchall()
+            return {
+                str(row[0]): str(row[1]).strip()
+                for row in rows
