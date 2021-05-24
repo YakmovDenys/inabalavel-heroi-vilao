@@ -858,3 +858,26 @@ class SourceMaterialMemory:
         document_key: Optional[str] = None,
         top_k: int = 5,
         before_lines: int = 0,
+        after_lines: int = 0,
+    ) -> List[Tuple[str, str, int, str, float]]:
+        try:
+            import numpy as np
+
+            campaign_id = cls._resolve_campaign_id(campaign_id)
+            conn = cls._get_conn()
+            sources = _campaign_embed_sources(conn, "source_material_chunks", campaign_id)
+            if not sources:
+                return []
+            before_n = max(0, min(50, int(before_lines)))
+            after_n = max(0, min(50, int(after_lines)))
+            key = str(document_key or "").strip()
+
+            # Build by_doc index from all rows (for window expansion).
+            if key:
+                all_rows = conn.execute(
+                    """
+                    SELECT document_key, chunk_index, chunk_text
+                    FROM source_material_chunks
+                    WHERE campaign_id = ? AND document_key = ?
+                    """,
+                    (str(campaign_id), key),
