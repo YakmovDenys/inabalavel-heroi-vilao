@@ -834,3 +834,27 @@ class SourceMaterialMemory:
             conn = cls._get_conn()
             conn.execute(
                 """
+                DELETE FROM source_material_digests
+                WHERE campaign_id = ? AND document_key = ?
+                """,
+                (str(campaign_id), key),
+            )
+            conn.commit()
+            return True
+        except Exception:
+            logger.exception(
+                "Source material: delete digest failed for campaign %s key %s",
+                campaign_id,
+                document_key,
+            )
+            return False
+
+    @classmethod
+    def search_source_material(
+        cls,
+        query: str,
+        campaign_id: str,
+        *,
+        document_key: Optional[str] = None,
+        top_k: int = 5,
+        before_lines: int = 0,
