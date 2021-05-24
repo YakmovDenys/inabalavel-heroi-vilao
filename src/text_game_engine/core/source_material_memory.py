@@ -811,3 +811,26 @@ class SourceMaterialMemory:
             return {
                 str(row[0]): str(row[1]).strip()
                 for row in rows
+                if str(row[0] or "").strip() and str(row[1] or "").strip()
+            }
+        except Exception:
+            logger.exception(
+                "Source material: get all digests failed for campaign %s",
+                campaign_id,
+            )
+            return {}
+
+    @classmethod
+    def delete_source_material_digest(
+        cls,
+        campaign_id: str,
+        document_key: str,
+    ) -> bool:
+        try:
+            campaign_id = cls._resolve_campaign_id(campaign_id)
+            key = cls._normalize_source_document_key(document_key)
+            if not key:
+                return False
+            conn = cls._get_conn()
+            conn.execute(
+                """
