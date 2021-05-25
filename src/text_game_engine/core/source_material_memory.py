@@ -905,3 +905,26 @@ class SourceMaterialMemory:
                 if key:
                     rows = conn.execute(
                         """
+                        SELECT document_key, document_label, chunk_index, chunk_text, embedding
+                        FROM source_material_chunks
+                        WHERE campaign_id = ? AND document_key = ? AND embed_source = ?
+                        """,
+                        (str(campaign_id), key, source),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT document_key, document_label, chunk_index, chunk_text, embedding
+                        FROM source_material_chunks
+                        WHERE campaign_id = ? AND embed_source = ?
+                        """,
+                        (str(campaign_id), source),
+                    ).fetchall()
+
+                for row_key, row_label, row_chunk_idx, row_chunk_text, row_blob in rows:
+                    doc_key_str = str(row_key or "")
+                    chunk_idx = int(row_chunk_idx or 0)
+                    chunk_text = str(row_chunk_text or "")
+                    vec = _bytes_to_vector(row_blob)
+                    score = float(np.dot(query_vec, vec))
+                    scored.append(
