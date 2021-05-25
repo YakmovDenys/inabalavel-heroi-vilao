@@ -881,3 +881,27 @@ class SourceMaterialMemory:
                     WHERE campaign_id = ? AND document_key = ?
                     """,
                     (str(campaign_id), key),
+                ).fetchall()
+            else:
+                all_rows = conn.execute(
+                    """
+                    SELECT document_key, chunk_index, chunk_text
+                    FROM source_material_chunks
+                    WHERE campaign_id = ?
+                    """,
+                    (str(campaign_id),),
+                ).fetchall()
+            by_doc: Dict[str, Dict[int, str]] = {}
+            for r_key, r_idx, r_text in all_rows:
+                doc_k = str(r_key or "")
+                ci = int(r_idx or 0)
+                ct = str(r_text or "")
+                if ci > 0 and ct:
+                    by_doc.setdefault(doc_k, {})[ci] = ct
+
+            scored: List[Tuple[str, str, int, str, float]] = []
+            for source in sources:
+                query_vec = _bytes_to_vector(_embed(query or "", source=source, query=True))
+                if key:
+                    rows = conn.execute(
+                        """
