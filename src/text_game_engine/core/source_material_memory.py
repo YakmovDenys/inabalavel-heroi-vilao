@@ -928,3 +928,27 @@ class SourceMaterialMemory:
                     vec = _bytes_to_vector(row_blob)
                     score = float(np.dot(query_vec, vec))
                     scored.append(
+                        (
+                            doc_key_str,
+                            str(row_label or ""),
+                            chunk_idx,
+                            chunk_text,
+                            score,
+                        )
+                    )
+
+            scored.sort(key=lambda t: t[4], reverse=True)
+            selected = scored[: max(1, int(top_k))]
+            expanded: List[Tuple[str, str, int, str, float]] = []
+            mark_center = bool(before_n or after_n)
+            for doc_key_s, doc_label, center_idx, center_text, score in selected:
+                doc_chunks = by_doc.get(doc_key_s, {})
+                if center_idx <= 0:
+                    expanded.append((doc_key_s, doc_label, center_idx, center_text, score))
+                    continue
+                start_idx = max(1, center_idx - before_n)
+                end_idx = center_idx + after_n
+                window_parts: List[str] = []
+                for idx in range(start_idx, end_idx + 1):
+                    part = str(doc_chunks.get(idx) or "").strip()
+                    if not part:
