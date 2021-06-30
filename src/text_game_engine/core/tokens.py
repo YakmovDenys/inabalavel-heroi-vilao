@@ -9,3 +9,6 @@ _GLM_MODEL_ID = "zai-org/GLM-5"
 
 
 def _get_glm_tokenizer():
+    """Return the cached GLM tokenizer, loading on first call."""
+    global _glm_tokenizer
+    if _glm_tokenizer is None:
