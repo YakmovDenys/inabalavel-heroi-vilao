@@ -12,3 +12,6 @@ def _get_glm_tokenizer():
     """Return the cached GLM tokenizer, loading on first call."""
     global _glm_tokenizer
     if _glm_tokenizer is None:
+        try:
+            from transformers import AutoTokenizer
+
