@@ -15,3 +15,6 @@ def _get_glm_tokenizer():
         try:
             from transformers import AutoTokenizer
 
+            _glm_tokenizer = AutoTokenizer.from_pretrained(
+                _GLM_MODEL_ID,
+                trust_remote_code=True,
