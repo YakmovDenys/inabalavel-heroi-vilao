@@ -18,3 +18,6 @@ def _get_glm_tokenizer():
             _glm_tokenizer = AutoTokenizer.from_pretrained(
                 _GLM_MODEL_ID,
                 trust_remote_code=True,
+            )
+            logger.info("GLM tokenizer loaded from %s", _GLM_MODEL_ID)
+        except Exception as exc:
