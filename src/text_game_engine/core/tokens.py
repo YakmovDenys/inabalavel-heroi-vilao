@@ -23,3 +23,6 @@ def _get_glm_tokenizer():
         except Exception as exc:
             logger.warning("Failed to load GLM tokenizer: %s", exc)
     return _glm_tokenizer
+
+
+def glm_token_count(text: str) -> int:
