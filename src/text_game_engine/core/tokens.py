@@ -21,3 +21,5 @@ def _get_glm_tokenizer():
             )
             logger.info("GLM tokenizer loaded from %s", _GLM_MODEL_ID)
         except Exception as exc:
+            logger.warning("Failed to load GLM tokenizer: %s", exc)
+    return _glm_tokenizer
