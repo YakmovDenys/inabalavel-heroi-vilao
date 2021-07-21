@@ -28,3 +28,12 @@ class DiceCheckOutcome:
     player_state_update: dict[str, Any] = field(default_factory=dict)
     xp_awarded: int = 0
 
+
+@dataclass
+class DiceCheckRequest:
+    attribute: str
+    dc: int
+    context: str
+    on_success: DiceCheckOutcome
+    on_failure: DiceCheckOutcome
+
