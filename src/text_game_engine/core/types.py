@@ -20,3 +20,11 @@ class GiveItemInstruction:
     to_actor_id: Optional[str] = None
     to_discord_mention: Optional[str] = None
 
+
+@dataclass
+class DiceCheckOutcome:
+    narration: str
+    state_update: dict[str, Any] = field(default_factory=dict)
+    player_state_update: dict[str, Any] = field(default_factory=dict)
+    xp_awarded: int = 0
+
