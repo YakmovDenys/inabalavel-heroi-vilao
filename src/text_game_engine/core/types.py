@@ -11,3 +11,12 @@ class TimerInstruction:
     event_text: str
     interruptible: bool = True
     interrupt_action: Optional[str] = None
+    interrupt_scope: str = "global"
+
+
+@dataclass
+class GiveItemInstruction:
+    item: str
+    to_actor_id: Optional[str] = None
+    to_discord_mention: Optional[str] = None
+
