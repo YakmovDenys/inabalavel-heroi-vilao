@@ -37,3 +37,11 @@ class DiceCheckRequest:
     on_success: DiceCheckOutcome
     on_failure: DiceCheckOutcome
 
+
+@dataclass
+class DiceCheckResult:
+    attribute: str
+    attribute_value: int
+    dc: int
+    roll: int
+    modifier: int
