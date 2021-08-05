@@ -45,3 +45,12 @@ class DiceCheckResult:
     dc: int
     roll: int
     modifier: int
+    total: int
+    success: bool
+    context: str
+
+
+@dataclass
+class PuzzleTrigger:
+    puzzle_type: str
+    context: str
