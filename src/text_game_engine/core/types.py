@@ -54,3 +54,12 @@ class DiceCheckResult:
 class PuzzleTrigger:
     puzzle_type: str
     context: str
+    difficulty: str = "medium"
+
+
+@dataclass
+class MinigameChallenge:
+    game_type: str
+    opponent_slug: str
+    stakes: str = ""
+
