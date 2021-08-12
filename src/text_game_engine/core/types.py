@@ -63,3 +63,11 @@ class MinigameChallenge:
     opponent_slug: str
     stakes: str = ""
 
+
+@dataclass
+class LLMTurnOutput:
+    narration: str
+    reasoning: Optional[str] = None
+    scene_output: dict[str, Any] | None = None
+    state_update: dict[str, Any] = field(default_factory=dict)
+    summary_update: Optional[str] = None
