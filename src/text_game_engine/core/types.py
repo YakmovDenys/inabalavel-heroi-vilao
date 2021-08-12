@@ -71,3 +71,12 @@ class LLMTurnOutput:
     scene_output: dict[str, Any] | None = None
     state_update: dict[str, Any] = field(default_factory=dict)
     summary_update: Optional[str] = None
+    xp_awarded: int = 0
+    player_state_update: dict[str, Any] = field(default_factory=dict)
+    other_player_state_updates: dict[str, dict[str, Any]] = field(default_factory=dict)
+    co_located_player_slugs: list[str] = field(default_factory=list)
+    turn_visibility: dict[str, Any] | None = None
+    scene_image_prompt: Optional[str] = None
+    timer_instruction: Optional[TimerInstruction] = None
+    character_updates: dict[str, Any] = field(default_factory=dict)
+    location_updates: dict[str, Any] = field(default_factory=dict)
