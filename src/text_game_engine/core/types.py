@@ -80,3 +80,11 @@ class LLMTurnOutput:
     timer_instruction: Optional[TimerInstruction] = None
     character_updates: dict[str, Any] = field(default_factory=dict)
     location_updates: dict[str, Any] = field(default_factory=dict)
+    give_item: Optional[GiveItemInstruction] = None
+    dice_check: Optional[DiceCheckRequest] = None
+    puzzle_trigger: Optional[PuzzleTrigger] = None
+    minigame_challenge: Optional[MinigameChallenge] = None
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
