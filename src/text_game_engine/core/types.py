@@ -97,3 +97,11 @@ class TurnContext:
     campaign_summary: str
     campaign_characters: dict[str, Any]
     player_state: dict[str, Any]
+    player_level: int
+    player_xp: int
+    recent_turns: list[dict[str, Any]]
+    start_row_version: int
+    now: datetime
+
+
+@dataclass
