@@ -88,3 +88,12 @@ class LLMTurnOutput:
 
 
 @dataclass
+class TurnContext:
+    campaign_id: str
+    actor_id: str
+    session_id: Optional[str]
+    action: str
+    campaign_state: dict[str, Any]
+    campaign_summary: str
+    campaign_characters: dict[str, Any]
+    player_state: dict[str, Any]
