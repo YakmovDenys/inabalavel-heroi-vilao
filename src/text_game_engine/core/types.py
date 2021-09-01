@@ -105,3 +105,12 @@ class TurnContext:
 
 
 @dataclass
+class ResolveTurnInput:
+    campaign_id: str
+    actor_id: str
+    action: str
+    session_id: Optional[str] = None
+    record_player_turn: bool = True
+    allow_timer_instruction: bool = True
+
+
