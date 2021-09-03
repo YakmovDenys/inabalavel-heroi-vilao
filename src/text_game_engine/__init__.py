@@ -42,3 +42,12 @@ from .game_emulator import GameEmulator
 
 __all__ = [
     "PHASE_NARRATION",
+    "PHASE_RESEARCH",
+    "current_phase",
+    "phase",
+    "GameEngine",
+    "GameEmulator",
+    "DeterministicLLM",
+    "ToolAwareGameLLM",
+    "GameToolAwareLLM",
+    "AttachmentProcessingConfig",
