@@ -33,3 +33,12 @@ from .core.tokens import glm_token_count
 from .core.types import (
     DiceCheckOutcome,
     DiceCheckRequest,
+    DiceCheckResult,
+    MinigameChallenge,
+    PuzzleTrigger,
+)
+from .tool_aware_llm import DeterministicLLM, ToolAwareGameLLM, GameToolAwareLLM
+from .game_emulator import GameEmulator
+
+__all__ = [
+    "PHASE_NARRATION",
