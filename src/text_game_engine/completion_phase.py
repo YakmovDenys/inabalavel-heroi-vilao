@@ -5,3 +5,6 @@ from contextvars import ContextVar
 from typing import Iterator
 
 PHASE_RESEARCH = "research"
+PHASE_NARRATION = "narration"
+
+_PHASE: ContextVar[str] = ContextVar("tge_completion_phase", default=PHASE_NARRATION)
