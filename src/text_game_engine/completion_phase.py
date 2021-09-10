@@ -8,3 +8,6 @@ PHASE_RESEARCH = "research"
 PHASE_NARRATION = "narration"
 
 _PHASE: ContextVar[str] = ContextVar("tge_completion_phase", default=PHASE_NARRATION)
+
+
+def current_phase() -> str:
