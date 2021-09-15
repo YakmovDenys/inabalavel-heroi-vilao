@@ -13,3 +13,6 @@ _PHASE: ContextVar[str] = ContextVar("tge_completion_phase", default=PHASE_NARRA
 def current_phase() -> str:
     return _PHASE.get()
 
+
+@contextmanager
+def phase(name: str) -> Iterator[None]:
