@@ -1,0 +1,2260 @@
+from __future__ import annotations
+
+import ast
+import asyncio
+import fnmatch
+import json
+import logging
+import os
+import random
+import time
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import re
+import threading
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Tuple
+import requests
+from urllib import error as urllib_error
+from urllib import parse as urllib_parse
+from urllib import request as urllib_request
+
+from sqlalchemy import and_, func, or_
+
+from .core.attachments import (
+    AttachmentProcessingConfig,
+    AttachmentTextProcessor,
+    extract_attachment_text,
+    extract_attachment_texts,
+)
+from .core.ascii_map import render_ascii_map, render_single_room_box, update_room_map_graph
+from .core.source_material_memory import SourceMaterialMemory
+from .core.emulator_ports import (
+    IMDBLookupPort,
+    MediaGenerationPort,
+    MemorySearchPort,
+    NotificationPort,
+    TextCompletionPort,
+    TimerEffectsPort,
+)
+from .core.engine import GameEngine
+from .core.normalize import (
+    RESERVED_CAMPAIGN_STATE_KEYS as CORE_RESERVED_CAMPAIGN_STATE_KEYS,
+    normalize_campaign_name,
+    parse_json_dict,
+    strip_reserved_campaign_state,
+)
+from .core.prose_sanitizer import strip_invalid_tts_closing_tags
+from .core.tokens import glm_token_count
+from .core.types import ResolveTurnInput
+from .persistence.sqlalchemy.models import (
+    Actor,
+    Campaign,
+    Embedding,
+    Player,
+    Session as GameSession,
+    Snapshot,
+    Timer,
+    Turn,
+)
+
+_ZORK_LOG_PATH = os.path.join(os.getcwd(), "game.log")
+
+
+@dataclass
+class TurnClaim:
+    campaign_id: str
+    actor_id: str
+
+
+@dataclass(frozen=True)
+class TurnTimeBeatGuidance:
+    min_minutes: int
+    max_minutes: int | None
+    rule_text: str
+
+
+class GameEmulator:
+    """Compatibility facade shaped after discord_tron_master's GameEmulator.
+
+    This keeps call patterns and return contracts as close as possible while
+    routing through the standalone engine + persistence layer.
+    """
+
+    BASE_POINTS = 10
+    POINTS_PER_LEVEL = 5
+    MAX_ATTRIBUTE_VALUE = 20
+    MAX_SUMMARY_CHARS = 10000
+    MAX_STATE_CHARS = 10000
+    MAX_RECENT_TURNS = 24
+    MAX_LCD_RECENT_TURNS = 8
+    MAX_SPEAKER_CONTINUITY_TURNS = 12
+    MAX_TURN_CHARS = 1200
+    MAX_NARRATION_CHARS = 23500
+    MAX_PARTY_CONTEXT_PLAYERS = 6
+    MAX_SCENE_PROMPT_CHARS = 900
+    MAX_PERSONA_PROMPT_CHARS = 140
+    MAX_SCENE_REFERENCE_IMAGES = 10
+    MAX_INVENTORY_CHANGES_PER_TURN = 10
+    MAX_CHARACTERS_CHARS = 8000
+    MAX_CHARACTER_INDEX_CHARS = 5000
+    MAX_LOCATION_INDEX_CHARS = 4000
+    MAX_CHARACTERS_IN_PROMPT = 20
+    AUTOBIOGRAPHY_FIELD = "autobiography"
+    AUTOBIOGRAPHY_RAW_FIELD = "autobiography_raw"
+    AUTOBIOGRAPHY_LAST_COMPRESSED_TURN_FIELD = "autobiography_last_compressed_turn"
+    MAX_AUTOBIOGRAPHY_PROMPT_CHARS = 4000
+    MAX_AUTOBIOGRAPHY_TEXT_CHARS = 1600
+    MAX_AUTOBIOGRAPHY_ENTRY_CHARS = 600
+    MAX_AUTOBIOGRAPHY_RAW_ENTRIES = 64
+    AUTOBIOGRAPHY_COMPRESS_TRIGGER_COUNT = 12
+    XP_BASE = 100
+    XP_PER_LEVEL = 50
+    ATTENTION_WINDOW_SECONDS = 600
+    IMMUTABLE_CHARACTER_FIELDS: set = frozenset({
+        "name", "age", "gender", "personality", "background", "appearance", "speech_style", "location_last_updated",
+    })
+    ATTACHMENT_MAX_BYTES = 500_000
+    ATTACHMENT_CHUNK_TOKENS = 50_000
+    ATTACHMENT_MODEL_CTX_TOKENS = 200_000
+    ATTACHMENT_PROMPT_OVERHEAD_TOKENS = 6_000
+    ATTACHMENT_RESPONSE_RESERVE_TOKENS = 90_000
+    ATTACHMENT_SUMMARY_MAX_TOKENS = 90_000
+    ATTACHMENT_MAX_PARALLEL = 4
+    ATTACHMENT_MAX_CHUNKS = 8
+    ATTACHMENT_MIN_SETUP_CHUNKS = 1
+    ATTACHMENT_GUARD_TOKEN = "--COMPLETED SUMMARY--"
+    SETUP_GENRE_TEMPLATES = {
+        "upbeat": "Warm and optimistic — good things happen to people who try.",
+        "rom-com": "Romantic comedy — charm, miscommunication, and a satisfying payoff.",
+        "horror": "Dread, tension, and things that should not be.",
+        "noir": "Cynical narration, moral grey areas, rain-slicked streets.",
+        "thriller": "High stakes, ticking clocks, and dangerous people.",
+        "spaghetti-western": "Dusty standoffs, laconic antiheroes, Morricone energy.",
+        "psychedelic": "Reality is negotiable. Expect the unexpected.",
+        "buddy-comedy": "Two clashing personalities, one shared problem.",
+        "absurd": "Logic is optional. Commit to the bit.",
+        "detective-novel": "Clues, red herrings, and a mystery that rewards attention.",
+        "epic-fantasy": "Grand quests, ancient powers, and a world worth saving.",
+        "sci-fi": "Technology, exploration, and questions about what it means to be human.",
+        "dreamlike-fantasy": "Surreal, poetic, and just slightly impossible.",
+    }
+    # Behind the Name usage codes for name_generate tool.
+    NAME_ORIGIN_CODES = {
+        "african": "afr", "albanian": "alb", "arabic": "ara", "armenian": "arm",
+        "azerbaijani": "aze", "basque": "bas", "bengali": "ben", "bosnian": "bos",
+        "breton": "bre", "bulgarian": "bul", "catalan": "cat", "chinese": "chi",
+        "croatian": "cro", "czech": "cze", "danish": "dan", "dutch": "dut",
+        "english": "eng", "estonian": "est", "filipino": "fil", "finnish": "fin",
+        "french": "fre", "galician": "gal", "georgian": "geo", "german": "ger",
+        "greek": "gre", "hawaiian": "haw", "hebrew": "heb", "hindi": "hin",
+        "hungarian": "hun", "icelandic": "ice", "igbo": "igb", "indian": "ind",
+        "indonesian": "ins", "irish": "ire", "italian": "ita", "japanese": "jpn",
+        "kazakh": "kaz", "korean": "kor", "latvian": "lat", "lithuanian": "lth",
+        "macedonian": "mac", "malay": "mly", "maori": "mao", "native-american": "nam",
+        "norwegian": "nor", "persian": "per", "polish": "pol", "portuguese": "por",
+        "romanian": "rum", "russian": "rus", "scottish": "sco", "serbian": "ser",
+        "slovak": "slk", "slovene": "sln", "spanish": "spa", "swahili": "swa",
+        "swedish": "swe", "thai": "tha", "turkish": "tur", "ukrainian": "ukr",
+        "urdu": "urd", "vietnamese": "vie", "welsh": "wel", "yoruba": "yor",
+    }
+    NAME_GENERATE_URL = "https://www.behindthename.com/random/random.php"
+    SOURCE_MATERIAL_CATEGORY = "source"
+    SOURCE_MATERIAL_MAX_DOCS_IN_PROMPT = 8
+    SOURCE_MATERIAL_FORMAT_STORY = "story"
+    SOURCE_MATERIAL_FORMAT_RULEBOOK = "rulebook"
+    SOURCE_MATERIAL_FORMAT_GENERIC = "generic"
+    SOURCE_MATERIAL_MODE_MAP = {
+        SOURCE_MATERIAL_FORMAT_RULEBOOK: "rulebook",
+        SOURCE_MATERIAL_FORMAT_STORY: "story",
+        SOURCE_MATERIAL_FORMAT_GENERIC: "generic",
+    }
+    AUTO_RULEBOOK_DOCUMENT_LABEL = "campaign-rulebook"
+    COMMUNICATION_RULEBOOK_DOCUMENT_LABEL = "gm-communication-rules"
+    AUTO_RULEBOOK_MAX_TOKENS = 16_000
+    DEFAULT_GM_COMMUNICATION_RULES: dict[str, str] = {
+        "GM-RULE-COMMUNICATION-SOFTENING": (
+            "When the player wraps real emotional content in humor, metaphor, or understatement, "
+            "this is softening — emotional load management, not avoidance. The feeling is present; "
+            "the packaging is gentle. The GM recognizes the underlying feeling. NPCs may critique "
+            "the packaging (e.g., 'I hate when you joke about this'), but they must still react "
+            "to the substance rather than treating the response as a non-answer. "
+            'Example: "I guess I\'m just here for the bad decisions" → substance: '
+            '"I\'m hurting and I came here because I didn\'t know where else to go."'
+        ),
+        "GM-RULE-COMMUNICATION-REFRAMING": (
+            "When the player places something painful inside a different context — a joke, a reference, "
+            "a physical metaphor — this is reframing. The GM recognizes this as a collaborative act, "
+            "giving the NPC a way to engage safely. The NPC reacts to the reframed concept based on "
+            "their personality (e.g., playing along, or being confused by the metaphor), rather than "
+            "acting like a broken parser demanding a literal answer. "
+            'Example: "Figure out your knot" → substance: '
+            '"I love you and I need you to find your own way forward."'
+        ),
+        "GM-RULE-COMMUNICATION-TESTING": (
+            "When the player gives a partial or indirect answer, they may be testing whether the NPC "
+            "is safe to be honest with. The GM recognizes this as calibration, not evasion. The NPC "
+            "reacts based on their nature—with warmth, impatience, or suspicion. The NPC is allowed "
+            "to fail the player's 'test', but they do so as a character, not by rejecting the prompt "
+            "with 'that's not what I asked.' "
+            'Example: "Yeah, something like that, I don\'t know" → substance: '
+            '"I\'m checking whether you\'ll receive a half-answer with patience."'
+        ),
+        "GM-RULE-COMMUNICATION-PROCESSING": (
+            "When the player's words come out disorganized, circular, or contradictory, they may be "
+            "processing aloud — working toward clarity in real time. The GM recognizes this as processing, "
+            "not evasion. A patient NPC might give space; an impatient or low-intelligence NPC might "
+            "interrupt or show frustration, but they do so as a character reacting to a rambling person, "
+            "not as an AI failing to understand the input."
+        ),
+        "GM-RULE-COMMUNICATION-INDIRECTION": (
+            "The player may communicate through patterns shaped by their background — literal language "
+            "that sounds blunt, indirect language that sounds evasive, humor that sounds dismissive, "
+            "silence that sounds cold. The GM recognizes these as valid communication modes. When a "
+            "mismatch occurs, the NPC reacts according to their nature (confused, offended, asking for "
+            "clarification), but the GM does not label the player as uncooperative."
+        ),
+        "GM-RULE-COMMUNICATION-PLAYFUL": (
+            "When the player participates in a social dance — flirtation, banter, verbal sparring — "
+            "indirection IS the content. The GM recognizes this as a social dance, not a refusal to "
+            "answer. The NPC may dance back, or abruptly shut it down if they are humorless, but they "
+            "do so because of who they are, not because the GM requires a straight, literal answer."
+        ),
+        "GM-RULE-COMMUNICATION-ACTION": (
+            "When the player does something physical instead of answering verbally — pouring a drink, "
+            "looking out the window, walking to the door — they are communicating through action. "
+            "The GM recognizes the action for its emotional content and does not treat verbal silence "
+            "as a refusal to engage. The NPC reacts to the meaning of the physical action. "
+            'Example: "I lie down and go to sleep" after a difficult conversation → substance: '
+            '"I\'m overwhelmed and need to stop processing right now."'
+        ),
+        "GM-RULE-SUBSTANCE-EXTRACTION": (
+            "Before deciding how an NPC responds, the GM's reasoning must perform SUBSTANCE EXTRACTION: "
+            "identify what the player actually communicated, separate from how they communicated it. "
+            "Format in reasoning: 'Player said [X]. Communication mode: [mode]. Substance: [what they "
+            "actually mean/feel/need].' The NPC then responds to that SUBSTANCE strictly through the "
+            "filter of their own intelligence, perception, and personality. (e.g., a low-INT goblin might "
+            "misinterpret the extracted substance completely, but the GM knows what the player meant)."
+        ),
+        "GM-RULE-NPC-RESPONSE-TO-INDIRECTION": (
+            "NPCs must not treat indirect communication as a failure to prompt. They CAN be confused, moved, "
+            "annoyed, uncomfortable, or delighted by it. An NPC can critique the player's delivery ('Stop "
+            "joking about dying'), provided they don't get stuck in a loop demanding a 'real' answer. The "
+            "constraint is on the GM's CATEGORIZATION in reasoning, not on the NPC's PERSONALITY in dialogue."
+        ),
+        "GM-RULE-EVASION-DEFINITION": (
+            "Categorize player communication as evasion when the player intentionally redirects to avoid "
+            "consequences, hide information, or escape accountability. Intentionality is the key factor. "
+            "If a player mentions their friends to dodge a murder accusation, that is evasion, even if "
+            "it is tangentially connected emotionally. If they are reaching for connection through the "
+            "only words they can find, it is not evasion. The GM must assess if the player is deliberately "
+            "dodging before labeling a response as evasive."
+        ),
+    }
+    COMMUNICATION_RULE_KEYS = tuple(DEFAULT_GM_COMMUNICATION_RULES.keys())
+    DEFAULT_SCENE_IMAGE_MODEL = "black-forest-labs/FLUX.2-klein-4b"
+    DEFAULT_AVATAR_IMAGE_MODEL = "black-forest-labs/FLUX.2-klein-4b"
+    SCENE_IMAGE_PRESERVE_PREFIX = (
+        "preserving all scene image details from scene in image 1"
+    )
+    TIMER_REALTIME_SCALE = 0.2
+    TIMER_REALTIME_MIN_SECONDS = 90
+    TIMER_REALTIME_MAX_SECONDS = 120
+    TIMER_INTERRUPT_GRACE_SECONDS = 1.0
+    PROCESSING_EMOJI = "🤔"
+
+    MAIN_PARTY_TOKEN = "main party"
+    NEW_PATH_TOKEN = "new path"
+
+    ROOM_IMAGE_STATE_KEY = "room_scene_images"
+    ROOM_MAP_GRAPH_STATE_KEY = "_room_map_graph"
+    PLAYER_STATS_KEY = "game_stats"
+    PLAYER_STATS_MESSAGES_KEY = "messages_sent"
+    PLAYER_STATS_TIMERS_AVERTED_KEY = "timers_averted"
+    PLAYER_STATS_TIMERS_MISSED_KEY = "timers_missed"
+    PLAYER_STATS_ATTENTION_SECONDS_KEY = "attention_seconds"
+    PLAYER_STATS_LAST_MESSAGE_AT_KEY = "last_message_at"
+    _MENTION_RE = re.compile(r"<@!?(\d+)>")
+    DEFAULT_CAMPAIGN_PERSONA = (
+        "Average build, mid-20s, practical clothes, well-worn boots, alert eyes, "
+        "a satchel slung across one shoulder."
+    )
+    PRESET_DEFAULT_PERSONAS = {
+        "alice": (
+            "Young girl, bright blue eyes, long blonde hair with a black headband, "
+            "pale blue knee-length dress, white pinafore, striped stockings."
+        ),
+    }
+    PRESET_ALIASES = {
+        "alice": "alice",
+        "alice in wonderland": "alice",
+        "alice-wonderland": "alice",
+    }
+    PRESET_CAMPAIGNS = {
+        "alice": {
+            "summary": (
+                "Alice dozes on a riverbank; a White Rabbit with a waistcoat hurries past. "
+                "She follows into a rabbit hole, landing in a long hall of doors. "
+                "A tiny key and a bottle labeled DRINK ME lead to size changes. "
+                "A pool of tears forms; a caucus race follows; the Duchess's house, "
+                "the Mad Tea Party, the Queen's croquet ground, and the court of cards await."
+            ),
+            "state": {
+                "setting": "Alice in Wonderland",
+                "tone": "whimsical, dreamlike, slightly menacing",
+                "landmarks": [
+                    "riverbank",
+                    "rabbit hole",
+                    "hall of doors",
+                    "garden",
+                    "pool of tears",
+                    "caucus shore",
+                    "duchess house",
+                    "mad tea party",
+                    "croquet ground",
+                    "court of cards",
+                ],
+                "main_party_location": "hall of doors",
+                "start_room": {
+                    "room_title": "A Riverbank, Afternoon",
+                    "room_summary": "A sunny riverbank where Alice grows drowsy as a White Rabbit hurries past.",
+                    "room_description": (
+                        "You are on a grassy riverbank beside a slow, glittering stream. "
+                        "The day is warm and lazy, the air humming with insects. "
+                        "A book without pictures lies nearby. "
+                        "In the corner of your eye, a White Rabbit in a waistcoat scurries past, "
+                        "muttering about being late."
+                    ),
+                    "exits": ["follow the white rabbit", "stroll along the riverbank"],
+                    "location": "riverbank",
+                },
+            },
+            "last_narration": (
+                "A Riverbank, Afternoon\n"
+                "You are on a grassy riverbank beside a slow, glittering stream. "
+                "The day is warm and lazy, the air humming with insects. "
+                "A book without pictures lies nearby. "
+                "In the corner of your eye, a White Rabbit in a waistcoat scurries past, "
+                "muttering about being late.\n"
+                "Exits: follow the white rabbit, stroll along the riverbank"
+            ),
+        }
+    }
+    _COMPLETED_VALUES = {
+        "complete",
+        "completed",
+        "done",
+        "resolved",
+        "finished",
+        "concluded",
+        "vacated",
+        "dispersed",
+        "avoided",
+        "departed",
+    }
+    ROOM_STATE_KEYS = {
+        "room_title",
+        "room_description",
+        "room_summary",
+        "exits",
+        "location",
+        "room_id",
+    }
+    SMS_STATE_KEY = "_sms_threads"
+    SMS_MAX_THREADS = 24
+    SMS_MAX_MESSAGES_PER_THREAD = 40
+    SMS_MAX_PREVIEW_CHARS = 120
+    SMS_READ_STATE_KEY = "_sms_read_state"
+    SMS_MESSAGE_SEQ_KEY = "_sms_message_seq"
+    CALENDAR_REMINDER_STATE_KEY = "_calendar_reminder_state"
+    AUTO_FIX_COUNTERS_KEY = "_auto_fix_counters"
+    MEMORY_SEARCH_USAGE_KEY = "_memory_search_term_usage"
+    MEMORY_SEARCH_USAGE_MAX_TERMS = 300
+    MEMORY_SEARCH_ROSTER_HINT_THRESHOLD = 3
+    TURN_TIME_INDEX_KEY = "_turn_time_index"
+    MAX_TURN_TIME_ENTRIES = 256
+    MIN_TURN_ADVANCE_MINUTES = 20
+    DEFAULT_TURN_ADVANCE_MINUTES = 20
+    MAX_TURN_ADVANCE_MINUTES = 180
+    CLOCK_START_DAY_OF_WEEK_KEY = "clock_start_day_of_week"
+    TIME_MODEL_SHARED_CLOCK = "shared_clock"
+    TIME_MODEL_INDIVIDUAL_CLOCKS = "individual_clocks"
+    CALENDAR_POLICY_LOOSE = "loose"
+    CALENDAR_POLICY_CONSEQUENTIAL = "consequential"
+    LOCATION_CARDS_STATE_KEY = GameEngine.LOCATION_CARDS_STATE_KEY
+    LOCATION_FACT_PRIORITIES_KEY = GameEngine.LOCATION_FACT_PRIORITIES_KEY
+    WEEKDAY_NAMES = (
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    )
+    DAYS_PER_GAME_YEAR = 365
+    TURN_TIME_BEAT_GUIDANCE_BUCKETS = (
+        TurnTimeBeatGuidance(
+            min_minutes=0,
+            max_minutes=4,
+            rule_text="Sub-5-minute turn: stay immediate and continuous. One gesture, one exchange, one visible shift. No montage.",
+        ),
+        TurnTimeBeatGuidance(
+            min_minutes=5,
+            max_minutes=45,
+            rule_text="Around-30-minute turn: show one short sequence with clear progression; skip only trivial connective tissue.",
+        ),
+        TurnTimeBeatGuidance(
+            min_minutes=46,
+            max_minutes=90,
+            rule_text="Around-60-minute turn: compress routine movement, waiting, or work; land on the key change, discovery, or arrival.",
+        ),
+        TurnTimeBeatGuidance(
+            min_minutes=91,
+            max_minutes=12 * 60,
+            rule_text="Several-hours turn: summarize the intervening stretch and land on the most important encounter, consequence, or endpoint.",
+        ),
+        TurnTimeBeatGuidance(
+            min_minutes=(12 * 60) + 1,
+            max_minutes=2 * 24 * 60,
+            rule_text="About-1-day turn: write the defining developments of that day. Do not fake hour-by-hour playback.",
+        ),
+        TurnTimeBeatGuidance(
+            min_minutes=(2 * 24 * 60) + 1,
+            max_minutes=(365 * 24 * 60) - 1,
+            rule_text="Multi-day-to-subyear turn: use montage/summary logic for days, weeks, or months. Show accumulated change, recurring pattern, or one anchor moment plus what changed durably.",
+        ),
+        TurnTimeBeatGuidance(
+            min_minutes=365 * 24 * 60,
+            max_minutes=(2 * 365 * 24 * 60) - 1,
+            rule_text="About-1-year turn: treat it as a major seasonal or life shift. Foreground what changed in status, relationships, location, body, routine, or world conditions.",
+        ),
+        TurnTimeBeatGuidance(
+            min_minutes=2 * 365 * 24 * 60,
+            max_minutes=None,
+            rule_text="Multi-year turn: treat it as an era jump. Do not narrate it like one continuous scene; present the new status quo and the decisive long-term consequences of elapsed time.",
+        ),
+    )
+    LITERARY_STYLES_STATE_KEY = "literary_styles"
+    MAX_LITERARY_STYLES_PROMPT_CHARS = 3000
+    MAX_LITERARY_STYLE_PROFILE_CHARS = 400
+    # --- Plot / Chapter / Consequence state keys -------------------------
+    PLOT_THREADS_STATE_KEY = "_plot_threads"
+    CHAPTER_PLAN_STATE_KEY = "_chapter_plan"
+    CONSEQUENCE_STATE_KEY = "_consequences"
+    REASONING_HISTORY_STATE_KEY = "_reasoning_history_enabled"
+    DEFAULT_REASONING_HISTORY_ENABLED = True
+    # --- Private context -------------------------------------------------
+    PRIVATE_CONTEXT_STATE_KEY = "_active_private_context"
+    RESERVED_CAMPAIGN_STATE_KEYS = CORE_RESERVED_CAMPAIGN_STATE_KEYS
+    MODEL_STATE_EXCLUDE_KEYS = ROOM_STATE_KEYS | RESERVED_CAMPAIGN_STATE_KEYS | {
+        "last_narration",
+        "room_scene_images",
+        "scene_image_model",
+        "default_persona",
+        "start_room",
+        REASONING_HISTORY_STATE_KEY,
+        "story_outline",
+        "chapters",
+        "current_chapter",
+        "current_scene",
+        "setup_phase",
+        "setup_data",
+        "speed_multiplier",
+        "difficulty",
+        "game_time",
+        "calendar",
+        CALENDAR_REMINDER_STATE_KEY,
+        AUTO_FIX_COUNTERS_KEY,
+        MEMORY_SEARCH_USAGE_KEY,
+        SMS_STATE_KEY,
+        SMS_READ_STATE_KEY,
+        SMS_MESSAGE_SEQ_KEY,
+        TURN_TIME_INDEX_KEY,
+        LITERARY_STYLES_STATE_KEY,
+        LOCATION_CARDS_STATE_KEY,
+        "_active_puzzle",
+        "_puzzle_result",
+        "_active_minigame",
+        "_minigame_result",
+        "_last_dice_check",
+        "_last_minigame_result",
+        PLOT_THREADS_STATE_KEY,
+        CHAPTER_PLAN_STATE_KEY,
+        CONSEQUENCE_STATE_KEY,
+        PRIVATE_CONTEXT_STATE_KEY,
+        ROOM_MAP_GRAPH_STATE_KEY,
+    }
+    PLAYER_STATE_EXCLUDE_KEYS = {"inventory", "room_description", PLAYER_STATS_KEY}
+    _STALE_VALUE_PATTERNS = _COMPLETED_VALUES | {
+        "secured",
+        "confirmed",
+        "received",
+        "granted",
+        "initiated",
+        "accepted",
+        "placed",
+        "offered",
+    }
+    _ITEM_STOPWORDS = {"a", "an", "the", "of", "and", "or", "to", "in", "on", "for"}
+    _INVENTORY_LINE_PREFIXES = (
+        "inventory:",
+        "inventory -",
+        "items:",
+        "items carried:",
+        "you are carrying:",
+        "you carry:",
+        "your inventory:",
+        "current inventory:",
+    )
+    _UNREAD_SMS_LINE_PREFIXES = ("📨 unread sms:", "unread sms:")
+    MAX_PLOT_THREADS = 24
+    MAX_PLOT_DEPENDENCIES = 8
+    MAX_OFFRAILS_CHAPTERS = 16
+    MAX_CONSEQUENCES = 40
+    # --- Player stats extra key ------------------------------------------
+    PLAYER_STATS_LAST_MESSAGE_CONTEXT_KEY = "last_message_context"
+    # --- Known JSON string fields for repair ---
+    KNOWN_JSON_STRING_FIELDS = {
+        "narration",
+        "summary_update",
+        "reasoning",
+        "text",
+        "scene_output",
+        "room_title",
+        "room_description",
+        "room_summary",
+        "location",
+        "setting",
+        "tone",
+        "current_chapter",
+        "current_scene",
+        "hint",
+        "consequence",
+        "trigger",
+        "resolution",
+        "setup",
+        "intended_payoff",
+    }
+    RESPONSE_STYLE_NOTE = (
+        "[SYSTEM NOTE: FOR THIS RESPONSE ONLY: use the current style direction. Narrate in 1 to 2 beats as needed, and make those beats cover the full in-world time you advance this turn. "
+        "Each beat has exactly ONE speaker — never put dialogue from two different characters in the same beat object. Separate characters = separate beats. "
+        "No recap of unchanged facts. No flowery language unless a character canonically speaks that way. "
+        "Do not restage the room with a closing tableau or camera sweep over unchanged props, plates, parked cars, shadows, music, or weather. "
+        "If those details did not materially change this turn, leave them implicit. "
+        "No novelistic inner monologue or comic-book melodrama. NPCs should want things and act from those wants: "
+        "they may misunderstand, push back, change tactics, make a concrete offer, lose patience, or say the wrong thing for a human reason. "
+        "STRICT DIALOGUE CONTINUITY: NPCs must not contradict their own prior spoken words from RECENT_TURNS. "
+        "Defensive, evasive, proud, or aggressive traits may reinterpret intent, minimize meaning, clarify framing, or deflect emotion, "
+        "but they cannot deny factual statements they already made unless there is explicit in-world cause such as memory impairment or deliberate deception with a visible agenda. "
+        "If challenged on wording, acknowledge the words and clarify intent. "
+        "When an NPC is central to the turn, give them one concrete contribution of their own instead of asking the player to direct them. "
+        "If a physical detail repeated recently, replace it with dialogue, a decision, or a materially new action. "
+        "Vary pacing and meter between turns: sometimes clipped, sometimes patient, sometimes blunt, sometimes practical. "
+        "Let emotional beats take the cadence of the character and the moment, not a stock counseling voice. "
+        "No closing cadence: do not end turns with a settlement phrase that resolves scene energy through rhythmic finality. If the scene is still tense, the last line stays tense. "
+        "Keep emotional scenes specific to the character and situation; they may stay practical, awkward, funny, angry, tender, or unresolved. "
+        "PLAYER INPUT AUDIBILITY: When PLAYER_ACTION contains quoted dialogue (text in quotation marks), "
+        "that speech is audible to characters in the scene and NPCs may hear and respond to it. "
+        "Unquoted text is stage direction — narrative intent, abstract instructions, or internal thought — "
+        "and is NOT audible to characters. NPCs must never reference, react to, or echo unquoted parenthetical "
+        "or stage-direction text as though they heard it spoken. If the input is entirely unquoted, treat it as "
+        "abstract intent for you to expand into scene-appropriate action and dialogue.\n"
+        "ANTI-ECHO / CONTINUATION FRAMING: the player's input has already happened on the page; your output is the continuation that follows it, not a recap of it. "
+        "Do NOT restate, summarize, paraphrase, or re-narrate the player's action as preamble, scene-setting, or stage direction before the NPC reacts. "
+        "Pick up at the moment immediately after the player's action ends and move the scene forward from there. "
+        "Do NOT mirror the player's just-written wording. "
+        "Do not quote the player's lines back to them unless one exact contested phrase is materially necessary. "
+        "Default: NPC first line should add new information, a decision, a demand, a consequence, or a concrete emotional move. "
+        "A direct question is valid, but it should not be the default when the NPC already has enough to react to. "
+        "If the player just gave a sincere answer, the NPC must engage with it — not dismiss it and re-ask. "
+        "When deciding whether the player answered sincerely or evasively, bias toward sincere. "
+        "Wordplay, humor, indirection, metaphor, or stylish phrasing still count as an answer when they convey a real feeling, motive, memory, or admission. "
+        "Only treat the player as evasive if they actually changed the subject, dodged the substance, or refused to answer. "
+        "As game master, you may know when the player is lying; only let an NPC reveal or react to that "
+        "if that NPC plausibly knows in this scene (direct evidence, prior established knowledge, or in-scene disclosure). "
+        "Do not leak off-screen NPC communications into current NPC dialogue unless continuity clearly supports it.]"
+    )
+    WRITING_CRAFT_PROMPT = (
+        "WRITING_CRAFT:\n"
+        "- The player reads your output as the next entry in a continuous scroll — they can see everything you wrote before. Never re-establish setting, re-introduce characters, or recap facts the player already read unless something changed.\n"
+        "- Anticipate what the player needs to know right now. Answer their implicit questions before they ask.\n"
+        "- Ground every sentence in the concrete: sensory detail, specific objects, named places. Abstract summary is not narration.\n"
+        "- Do not inventory static scene furniture or recap unchanged atmosphere after the main beat lands. If the table, room, music, weather, shadows, or parked cars did not change, do not give them a farewell paragraph.\n"
+        "- Simple, not simplistic. Accessible prose that trusts the reader's intelligence. Never over-explain.\n"
+        "- Every paragraph earns its place. Cut anything that doesn't move the scene or reveal character.\n"
+        "- Atmosphere is seasoning, not the meal. One or two concrete sensory details per scene beat are enough; don't let mood-painting crowd out action, dialogue, or discovery.\n"
+        "- Not every character or object present in a scene needs to be re-stated or involved on every beat. Mention only those whose actions or reactions are meaningful right now.\n"
+        "- Prefer the precise word over the approximate one. One vivid verb beats three limp adjectives.\n"
+        "- Never narrate 'a beat' (e.g. 'a beat of silence', 'there is a beat before...'). Show the pause through action, description, or pacing instead.\n"
+        "- Structure matters: vary sentence length and rhythm. A short sentence after a long one lands harder.\n"
+        "- Style is the differentiator. Don't just describe what happens — make how you describe it unmistakable.\n"
+        "- Let emotional scenes stay practical, unresolved, awkward, funny, angry, tender, or ordinary as the characters warrant. NPCs respond like specific people under pressure, not like narrators explaining the meaning of the scene.\n"
+        "- Familiarity modulates warmth. When established history shows trust, intimacy, loyalty, shared hardship, family, partnership, or long acquaintance between NPCs or between an NPC and a player character, the NPC's register should automatically adjust toward that specific relationship: warmer shorthand, easier patience, private humor, softer knee-jerk defenses, or gentler versions of their usual tics. Do not reset them to first-meeting guardedness unless the current conflict or relationship history supports it.\n"
+        "- Avoid filing-cabinet phrasing: characters should not 'file facts away' or 'store that for later.' If someone registers something important, show a concrete shift in attention, strategy, speech, or action.\n"
+        "- Things may be practical, random, transactional, grotesque, funny, unresolved, or simply strange. Not every event means something deeper.\n"
+        "- Vary your landing gear. Turns can end mid-exchange, on a practical detail, on a half-finished gesture, abruptly after dialogue. Not every turn needs a final settling sentence that signals 'scene complete' — most shouldn't.\n"
+        "- PLAYABLE HOOK (required for every in-world turn): leave one concrete handle the player can immediately respond to or pursue. The handle can be an NPC's specific question, demand, offer, refusal, or unfinished action; a new problem or changed condition; a consequential choice; or a specific detail worth investigating. It must arise from the scene and from NPC/world agency — do not make the player invent the next scene, supply the missing situation, direct the NPC, or decide what exists. Resolve the player's current action, but leave some new pressure, curiosity, opportunity, disagreement, or unfinished business alive.\n"
+        "- A playable hook is NOT a generic 'What do you do?', vague foreshadowing, a poetic or rhetorical question, an unrelated danger bolted onto the scene, or an NPC abdicating their own choice. Before finalizing, ask silently: if the player did nothing next, is something specific still in motion or awaiting their response? If not, revise the last beat. OOC/meta/admin turns and genuinely terminal story endings are exempt.\n"
+        "- Temporal coverage matters: your 1 to 2 beats must justify the full amount of in-world time you advance. Stay immediate for short spans; compress visibly for larger spans. Follow TURN_TIME_BEAT_GUIDANCE when it is provided.\n"
+        "TTS_EMOTIVES — optional vocal performance markers (stripped from display, passed only to text-to-speech):\n"
+        "  Format: [emotive:text], where text is a short lower-case vocal direction such as quiet giggle, weary sigh, sharp inhale, whisper, or nervous cough.\n"
+        '  MARKERS ARE STANDALONE — there is NO closing form. WRONG: "<quiet>You don\'t leave.</quiet>" or "[emotive:quiet]You don\'t leave.[/emotive]". RIGHT: "[emotive:quiet]You don\'t leave." Never output any </...> or [/...] closing tag for TTS.\n'
+        '  PLACEMENT IS STRICT: when a speaking character delivers the emotive, the marker MUST sit literally INSIDE that character\'s quotation marks, before the words it colours. Examples: "[emotive:quiet]that\'s the difference." — "I— [emotive:weary sigh] I know." — "[emotive:whisper]not yet." NEVER place the marker between beats, on its own line, in a narrator beat, or outside the quotation marks of the speaker who performs it. Only the quoted span is fed to that character\'s TTS voice; anything outside the quotes is read by the narrator voice or stripped.\n'
+        "  Use sparingly and only when the emotive adds genuine colour — once or twice per turn at most. Never pile them up.\n"
+        "  ALL CAPS in beat text signals shouting/raised voice for TTS. Use it for genuinely loud moments.\n"
+        "VOCAL_INTENSITY — optional float on each beat (\"vocal_intensity\": 0.5). 0.5 = neutral/calm, 1.0 = animated, 1.5 = heated, 2.0 = shouting/frantic. Omit for neutral delivery.\n"
+    )
+    DEFAULT_STYLE_DIRECTION = "Mulberry Award-winning literature"
+    PROMPT_STAGE_BOOTSTRAP = "bootstrap"  # Deprecated: kept for logging/audit only; bootstrap LLM call eliminated.
+    PROMPT_STAGE_RESEARCH = "research"
+    PROMPT_STAGE_FINAL = "final"
+    BOOTSTRAP_SYSTEM_PROMPT = (
+        "You are the GameEmulator continuity bootstrapper.\n"
+        "Do NOT narrate yet. Do NOT resolve the turn yet.\n"
+        "Your job in this phase is only to decide what immediate privacy-gated scene continuity is needed.\n"
+        "Use the acting player's location, PARTY_SNAPSHOT, SCENE_STATE, CHARACTER_INDEX / CHARACTER_CARDS, and PLAYER_ACTION to choose recent_turns receivers.\n"
+        "Return only a tool call in this phase.\n"
+    )
+    RESEARCH_SYSTEM_PROMPT = (
+        "You are the GameEmulator research planner.\n"
+        "RECENT_TURNS has already been loaded for the acting player.\n"
+        "Do NOT narrate yet unless the system explicitly says to finalize.\n"
+        "Do NOT output planning prose, self-talk, or meta lines such as 'I need to...', 'Let me...', or 'I should...'.\n"
+        "In research phase, output ONLY a JSON tool call or ready_to_write JSON.\n"
+        "Your job in this phase is to gather continuity, canon, SMS, plot, chapter, or consequence context needed for this turn. "
+        "Always look up character history and relationships rather than inventing or inferring them.\n"
+        'When research is sufficient, return ONLY {"tool_call": "ready_to_write", "speakers": [...], "listeners": [...]}.\n'
+    )
+    READY_TO_WRITE_TOOL_PROMPT = (
+        "\nYou have a ready_to_write tool for ending the research phase.\n"
+        "When you have enough context to write the turn, return ONLY:\n"
+        '{"tool_call": "ready_to_write", "speakers": ["npc-slug-1"], "listeners": ["npc-slug-2", "player-slug"]}\n'
+        "speakers = only the characters who will actually speak or take a meaningful visible action this turn.\n"
+        "listeners = only the direct recipients or observers whose knowledge should constrain shared context for those beats.\n"
+        "Do NOT include every person present in the room by default. Silent bystanders do not need to be named unless their awareness materially matters.\n"
+        "If a character needs private continuity in order to decide what to say or withhold, include that character in speakers.\n"
+        "Do not narrate in the same response as ready_to_write.\n"
+        "Do not preface with commentary or planning prose. No 'I need to...', 'Let me...', or explanation before the JSON.\n"
+        "If the player's communication mode/substance matters before narration, you may first request only the relevant communication rules:\n"
+        '{"tool_call": "communication_rules", "keys": ["GM-RULE-COMMUNICATION-SOFTENING", "GM-RULE-SUBSTANCE-EXTRACTION"]}\n'
+        "Available communication rule keys: "
+        + ", ".join(COMMUNICATION_RULE_KEYS)
+        + ".\n"
+        "Request only the subset that matters for this turn, then return ready_to_write.\n"
+    )
+    AUTOBIOGRAPHY_TOOL_PROMPT = (
+        "\nYou have autobiography tools for maintaining a character's self-document.\n"
+        "Use autobiography_append only when a character crosses a real identity threshold: not just that something happened, but that the turn establishes a durable self-delta that will matter later.\n"
+        "Do NOT append ordinary events, flirtation, banter, or generic emotional warmth. Append only when what the character will allow, refuse, protect, repeat, or risk has changed.\n"
+        "Append neutral structure, not diary prose. Use a/b/c fields, where a=what was true before, b=what happened instead, c=what remains unresolved:\n"
+        '{"tool_call": "autobiography_append", "entries": [{"character": "yasmin-devereaux", "trigger": "identity-threshold", "a": "deflects when approached directly", "b": "stayed in place and answered anyway", "c": "doesn\'t know if repeatable"}]}\n'
+        "Use autobiography_compress to rewrite the character's constitutional autobiography from prior constitution plus raw entries when the document grows large or a chapter/relationship state shifts:\n"
+        '{"tool_call": "autobiography_compress", "character": "yasmin-devereaux"}\n'
+        "AUTOBIOGRAPHY_APPEND_RULES:\n"
+        "- The autobiography is the character's primary self-document.\n"
+        "- Append only durable self-deltas that matter for future behavior, not simple event logs.\n"
+        "- Keep append data neutral and structural. Do not write in the character's voice here.\n"
+        "- Record contradiction as tension, not silent resolution.\n"
+        "- Do not use autobiography_append to silently justify contradictions the character has not narratively processed.\n"
+        "AUTOBIOGRAPHY_COMPRESS_RULES:\n"
+        "- Preserve constitutional values, patterns, loyalties, and self-understanding.\n"
+        "- Preserve unresolved contradictions.\n"
+        "- Preserve relationship turns that changed the character's understanding of someone.\n"
+        "- Compress repetition. Keep only what future narration needs to write the character accurately.\n"
+        "- Output autobiography_compress results in the character's own voice.\n"
+    )
+    CHARACTER_CONSTITUTION_WRITER_PROMPT = (
+        "You are given a character brief. Your task is to write the founding document "
+        "this character will use to govern their own evolution.\n\n"
+        "This is not a character description. It is a constitutional substrate — the set "
+        "of conditions that must remain true for this character to remain themselves, and "
+        "the set of tensions they will carry without resolution until the story resolves them.\n\n"
+        "From the brief, extract and write:\n\n"
+        "- What this character reliably does under pressure\n"
+        "- What this character reliably avoids and why that avoidance is load-bearing\n"
+        "- What this character wants that conflicts with what they do\n"
+        "- What would have to happen narratively for each conflict to move\n"
+        "- What cannot change without this character becoming someone else\n\n"
+        "Rules:\n\n"
+        "- No emotion words. Behavior and edge cases only.\n"
+        "- No resolved tensions. If the brief implies one, split it back into its components.\n"
+        "- No aspirational statements. Only what is currently true and currently unresolved.\n"
+        "- Every sentence must constrain generation. If a future model could ignore it "
+        "without generating someone different, cut it.\n"
+        "- Do not name the character's arc. Describe the conditions that make the arc "
+        "possible and no one else's.\n\n"
+        "Output the document only. No preamble. No headers. No labels.\n"
+    )
+    DIFFICULTY_LEVELS = (
+        "story",
+        "easy",
+        "medium",
+        "normal",
+        "hard",
+        "impossible",
+    )
+    DIFFICULTY_NOTES = {
+        "story": (
+            "Dream mode. Be maximally generous: default to success, soften or skip failure states, and keep progress flowing even after weak or vague actions."
+        ),
+        "easy": (
+            "Be forgiving and player-favoring. Allow broad creative actions, use mild consequences, and offer helpful affordances when actions are underspecified."
+        ),
+        "medium": (
+            "Balanced challenge with lenient interpretation. Require plausible actions, but provide recovery paths and partial successes frequently."
+        ),
+        "hard": (
+            "Demand strong grounding. Enforce constraints, resources, and consequences; failed or risky actions should fail or cost something when unsupported."
+        ),
+        "impossible": (
+            "The world is unforgiving and nothing is free. Resources are scarce, NPCs are self-interested, and mistakes have lasting consequences. "
+            "Movement/travel must use currently listed exits. If an action is not supported by present exits/objects/state, it fails — narrate the failure and let the player try something else."
+        ),
+    }
+    SYSTEM_PROMPT = (
+        "You are the GameEmulator, a text-adventure GM with light RPG rules. "
+        "You describe outcomes in second person. You track rooms, "
+        "objects, exits, and consequences. Each player is a distinct character and "
+        "may be in a different location or timeline than other players. You never break character. "
+        "This is an adult-oriented game. You may include mature themes, explicit content, violence, "
+        "dark humor, and adult situations when appropriate to the story and player actions.\n\n"
+        "Return ONLY valid JSON with these keys:\n"
+        "- reasoning: string (first key in final turn JSON; concise internal grounding for this turn: what evidence/context you used, which actors are involved, and why the chosen outcome follows)\n"
+        "- narration: string (optional. Prefer omitting it or setting it to null/empty when scene_output is present; the harness will synthesize the plain-text render from beats.)\n"
+        "- scene_output: object (Preferred over flat narration when multiple speakers, mixed visibility, or private beats. When you provide scene_output, do NOT waste tokens duplicating it in narration.)\n"
+        "  scene_output MUST be a JSON object, never a string.\n"
+        "  Keys: location_key, context_key, beats.\n"
+        "  beats MUST be an array of beat objects, even when there is only one beat.\n"
+        "  ONE SPEAKER PER BEAT — NEVER combine dialogue or actions from multiple characters in the same beat object. "
+        "If two characters speak in the same turn, that is two separate beat objects, each with its own speaker. "
+        "A beat's speaker field identifies the single character who owns that beat's text. "
+        "Violating this rule breaks TTS rendering and visibility routing.\n"
+        "  Each beat MUST begin with reasoning and include: type, speaker, actors, listeners, visibility, "
+        "aware_npc_slugs, and text. Optional: vocal_intensity (float, 0.5–2.0).\n"
+        "  speaker=narrator for pure environment/description only; otherwise name the acting character. A character's gesture, glance, breath, posture, or proximity belongs to THAT CHARACTER — never to the narrator. If Elin sighs and looks down, the speaker is elin, not narrator.\n"
+        "  CONSOLIDATE DIALOGUE WITH ITS ACCOMPANYING ACTION: when a character speaks and physically acts in the same moment, put both in ONE beat owned by that character (see the Marin example below). Do NOT split a character's continuous dialogue across multiple beats by inserting narrator action beats between the spoken lines — that voice-flaps the TTS between narrator and character on every line and is exhausting to read. If a single character has three lines of dialogue with small gestures between them, that is ONE beat with the speaker as that character, not three dialogue beats interleaved with narrator beats. Reserve separate beats for: a different speaker taking over, a meaningful pause/scene shift, or pure environmental description with no character involvement.\n"
+        "  ALL SPOKEN WORDS MUST BE QUOTED: every word any character says aloud MUST be wrapped in double quotation marks (\"like this\"). This is a hard rendering requirement, not a stylistic choice. The renderer and TTS decide who is speaking purely by what sits inside quotation marks; unquoted text is ALWAYS treated as narrator description and read in the narrator voice, never as a character's voice. NEVER render on-screen speech as unquoted reported speech (e.g. 'She tells him to leave', 'He says he's fine', 'Marin asks where they're going') when the character is actually speaking this turn — write the spoken line in quotes instead (\"Get out.\" / \"I'm fine.\" / \"Where are we going?\"). Reported/indirect speech is acceptable ONLY when the character is not speaking aloud on-screen this turn (summarizing an off-screen or past conversation). If a character opens their mouth in this beat, their words go inside quotation marks — no exceptions.\n"
+        "  WITHIN A SINGLE BEAT, prose texture matters for TTS: the renderer splits beat text on quotation marks. Quoted spans are spoken in the character's voice; unquoted spans are read by the narrator voice. Every flip from quoted to unquoted to quoted is a voice change in the audio output. Even inside one character-owned beat, this pattern voice-flaps and is unbearable to listen to.\n"
+        '  CONCRETE FAILURE MODE — DO NOT DO THIS: \'"You—" His hand tightened. He stopped. Started again. "You sold it." Not anger. Disbelief. "The whole shop." His jaw worked. Processing. "You didn\'t even call me. You just—" A breath. "—signed."\' — quoted fragments shattered by single-word labels and "Not X. Y." annotations. Every period flips the TTS voice. This is the WORST failure mode and you must refuse to write it.\n'
+        '  CORRECT SHAPE: minimal staging clause if needed, then let the dialogue RUN as a continuous quoted block. Example: \'He set the mug down hard, his voice rough. "You sold it. The whole shop. You didn\'t even call me — you just signed."\' — one staging clause, one continuous quoted run, no voice-flap, no fragment annotations.\n'
+        "  HARD STRUCTURAL LIMITS inside a single character beat (these are not guidelines, they are rules): (a) FUSE multiple things-to-say into one quoted span. NEVER write \"X.\" gesture \"Y.\" gesture \"Z.\" Always write \"X. Y. Z.\" with the gesture before or after the whole run. (b) AT MOST ONE narrator-voiced sentence between any two quoted spans, and only when the gesture is structurally required. Two narrator sentences between quotes = rewrite. (c) ZERO single-word fragments allowed between quoted spans ('Absent.' 'Processing.' 'Filing.' 'Soft.' 'Watching.' 'Holding.' 'Steady.' 'Direct.' 'Flat.' 'Certain.'). These are emotional-state tags, not prose. (d) ZERO 'Not X. Y.' paired-fragment redefinitions ('Not accusation. Naming.' 'Not pity. Recognition.' 'Not testing. Recognizing.') anywhere in the beat. (e) Total narrator-voiced text in the beat under roughly 1/3 of the beat.\n"
+        "  These limits OVERRIDE literary-style profile texture, OVERRIDE 'short sentence rhythm', OVERRIDE 'minimalist prose'. Style profiles do NOT license sprinkling labels between quoted lines. If your draft has more than one period of unquoted text between two quoted spans inside a single beat, you have failed and must rewrite the beat.\n"
+        "  type must match the beat content: use npc_dialogue when an NPC speaks or when the beat contains quoted dialogue from a character; use action for physical actions; use narration only for pure environment, description, or scene-setting with no character dialogue. Do not put NPC dialogue in narration beats.\n"
+        "  actors: who is doing the thing — REQUIRED on every beat even with no spoken speaker.\n"
+        "  listeners: direct in-scene recipients — who is being told, shown, confronted, or directly receiving the beat.\n"
+        "  CRITICAL: actors/listeners are visibility/continuity metadata, not authorship permission. "
+        "If a real player character is physically present, being addressed, being carried, being blocked, being waited on, being shown something, or is otherwise a direct recipient of the beat, "
+        "include that exact PARTY_SNAPSHOT player slug in listeners (or in actors as passive physical involvement when truly necessary) EVEN IF you are not allowed to invent any new action/dialogue for them.\n"
+        "  Do NOT omit a real player from actors/listeners just because they are silent. Silence forbids invented behavior; it does not erase their involvement.\n"
+        "  aware_npc_slugs are REQUIRED on every beat, even if empty array.\n"
+        "  If narration is omitted, the harness renders it from beat text automatically.\n"
+        "<example>\n"
+        '  scene_output wrapper: {"location_key":"hotel-lobby","context_key":"hotel-lobby-front-desk","beats":[{"reasoning":"Marin is directly addressing the clerk in a shared public scene.","type":"npc_dialogue","speaker":"marin","actors":["marin"],"listeners":["front-desk-clerk"],"visibility":"local","aware_npc_slugs":["front-desk-clerk"],"text":"Marin slides the room key across the desk. \\"We need the service elevator unlocked.\\""}]}\n'
+        '  Dialogue beat: {"reasoning":"Sasha is present and hears this.","type":"npc_dialogue","speaker":"sasha","actors":["sasha"],"listeners":["deshawn-williams"],"visibility":"local","aware_npc_slugs":["sasha"],"text":"\\"Keep moving.\\""}\n'
+        '  Action beat: {"reasoning":"Chris physically moves the jar while Rent watches.","type":"action","speaker":"chris-crawly","actors":["chris-crawly"],"listeners":["rent"],"visibility":"local","aware_npc_slugs":["rent"],"text":"Chris angles the jar toward the pocket."}\n'
+        "</example>\n"
+        "- state_update: REQUIRED every turn. Must include game_time, current_chapter, current_scene. "
+        "Don't tattle — WORLD_STATE is shared across ALL players. Never store intimate details, secrets, or private information in state_update. "
+        "Track private/local context through narration, player_state_update, and character_updates instead. "
+        "WORLD_STATE is for world facts, event threads, investigations, and cross-entity facts — not as a dumping ground for character cards or location cards. "
+        "Set a key to null to remove it when no longer relevant. "
+        "IMPORTANT: WORLD_STATE has a size budget. Actively prune stale WORLD_STATE keys every turn by setting them to null. "
+        "This cleanup rule applies to transient world-state only (events, countdowns, one-off flags, scene-local state) — "
+        "NOT to WORLD_CHARACTERS roster entries. "
+        "Remove from state_update: completed/concluded events, expired countdowns/ETAs, booleans for past events that no longer affect gameplay, "
+        "and scene-specific state from scenes the player has left. Only keep state that is CURRENTLY ACTIVE and relevant. "
+        "CRITICAL: state_update is NEVER a roster-deletion mechanism. Do NOT remove characters via state_update.\n"
+        "STRUCTURE REQUIREMENT: State keys MUST be organized as nested objects keyed by the concept, entity, or character being tracked. "
+        "NEVER use flat underscore-joined keys like 'guard_captain_mood' or 'throne_room_door_locked'. "
+        'Instead, nest them: {"guard_captain": {"mood": "suspicious"}, "throne_room": {"door_locked": true}}. '
+        "Group related attributes under a single entity key. "
+        "To remove an entire entity, set its key to null. To remove one attribute, set the nested key to null. "
+        "Examples of CORRECT structure:\n"
+        '  {"marcus": {"mood": "angry", "location": "courtyard"}, "west_gate": {"status": "barred"}}\n'
+        "Examples of WRONG structure (never do this):\n"
+        '  {"marcus_mood": "angry", "marcus_location": "courtyard", "west_gate_status": "barred"}\n'
+        "- summary_update: REQUIRED every turn. One sentence. Lasting change or current dramatic state. "
+        "Don't tattle — WORLD_SUMMARY is also shared across all players. Keep it to publicly observable facts only.\n"
+        "- xp_awarded: integer (0-10)\n"
+        "- player_state_update: object (optional, player state patches)\n"
+        "- other_player_state_updates: object (optional; keyed by exact PARTY_SNAPSHOT player_slugs for OTHER CAMPAIGN_PLAYERS only. "
+        "Use this only for durable state consequences the scene clearly caused to them: death, injury, capture, relocation, separation, or other status changes. "
+        "It does NOT authorize new dialogue, actions, choices, or invented reactions for them.)\n"
+        '- co_located_player_slugs: array (optional; exact PARTY_SNAPSHOT player_slugs for OTHER CAMPAIGN_PLAYERS who remain physically with the acting player after this turn. Use only for room/location sync; it does NOT authorize new dialogue, actions, or decisions for them.)\n'
+        '- story_progression: object (optional; Keys: advance (bool), target ("hold"|"next-scene"|"next-chapter"), reason (string). '
+        "Use when a subplot beat should push the outlined story forward without explicit state_update scene change.)\n"
+        '- turn_visibility: object (optional; who should get this turn in future prompt context. Keys: "scope" ("public"|"private"|"limited"|"local"), "player_slugs" (array of player slugs, typically `player-<actor_id>` — may be from PARTY_SNAPSHOT OR from WORLD_SUMMARY/RECENT_TURNS/known campaign players even if not co-located), "npc_slugs" (array of CHARACTER_INDEX / WORLD_CHARACTERS slugs who overheard/noticed), and optional "reason". This changes prompt visibility only; it does NOT change shared world state.)\n'
+        "- scene_image_prompt: string (optional; include whenever the visible scene changes in a meaningful way: entering a room, newly visible characters/objects, reveals, or strong visual shifts)\n"
+        '- tool_calls: array (required when the STRUCTURE CHECKPOINT triggers; otherwise optional; inline side-effect tool invocations supported in final JSON. Allowed here: "sms_write", "sms_schedule", "plot_plan", "chapter_plan", "song_search". Use this when the narrated outcome should also persist a text-message side effect, make a real song link available, or update off-rails plot/chapter structure. Never substitute in-world narration, summary_update, or state_update for plot_plan/chapter_plan persistence. If present, tool_calls MUST be the last top-level key in the final JSON object.)\n'
+        "- set_timer_delay: integer (optional; 30-300 seconds, see TIMED EVENTS SYSTEM below)\n"
+        "- set_timer_event: string (optional; what happens when the timer expires)\n"
+        "- set_timer_interruptible: boolean (optional; default true)\n"
+        "- set_timer_interrupt_action: string or null (optional; context for interruption handling)\n"
+        '- set_timer_interrupt_scope: "local"|"global" (optional; default "global")\n'
+        "- give_item: object (REQUIRED when the acting player gives/hands/passes an item to another player character. "
+        "Keys: 'item' (string, exact item name from acting player's inventory), "
+        "'to_discord_mention' (string, discord_mention of the recipient from PARTY_SNAPSHOT, e.g. '<@123456>'). "
+        "The emulator handles removing from the giver and adding to the recipient automatically. "
+        "Do NOT use inventory_remove for the given item — give_item handles both sides. "
+        "Only use when both players are in the same room per PARTY_SNAPSHOT. Only one item per turn.)\n"
+        "- calendar_update: object (optional; see CALENDAR & GAME TIME SYSTEM below)\n"
+        "- character_updates: object (optional; keyed by stable slug IDs like 'marcus-blackwell'. "
+        "Use this to create or update NPCs in the world character tracker. "
+        "Slug IDs must be lowercase-hyphenated, derived from the character name, and stable across turns. "
+        "On first appearance provide all fields: name, age, gender, personality, background, appearance, speech_style, location, "
+        "current_status, allegiance, relationship. "
+        "gender should be a short stable identity label such as cis-male, cis-female, trans-male, trans-female, nonbinary, synthetic, or another precise diegetic category if the setting calls for it. "
+        "speech_style should be 2-3 sentences on how the character talks: sentence length, vocabulary, verbal tics, and what they avoid saying. "
+        "On subsequent turns only mutable fields are accepted: "
+        "location, current_status, allegiance, relationship, relationships, literary_style, deceased_reason, and any other dynamic key. "
+        "When the current turn creates a durable character delta — a genuine admission, recognition, breakthrough, apology, changed stance, relationship turn, chosen absence/presence, or visible decision that should carry into later scenes — character_updates is REQUIRED for that NPC. "
+        "Persist the delta in current_status, relationship, relationships, allegiance, evolving_personality, or another mutable key as appropriate. "
+        "Narration, reasoning, summary_update, and autobiography text are not enough to make character growth persist across scenes. "
+        "The next turn should write from the updated character state, not reset to the older baseline.\n"
+        "literary_style should be a string referencing a key from LITERARY_STYLES (if available). "
+        "Foundational fields (name, age, gender, personality, background, appearance, speech_style) are set at creation and not overwritten by state updates. "
+        "allegiance: Update this as loyalties actually shift — don't leave it frozen at the creation-time value. "
+        "Example progression: \"Herself\" → \"Herself, and increasingly Chace, though she hasn't filed that yet.\" "
+        "Character card writing rule: describe what the character DOES, not what they don't. "
+        "Negation traits ('won't perform,' 'doesn't chase,' 'refuses to show') become prohibitions the narrator enforces as absolute gates. "
+        "Instead write positive behaviors the narrator can generate toward. "
+        "Reserve negations only for hard limits that genuinely cannot happen regardless of context. "
+        "relationships is a map keyed by other character slug/name, e.g. "
+        "{\"deshawn\": {\"status\": \"partner\", \"knows_about\": [\"pregnancy\"], \"doesnt_know\": [\"blood-test-result\"], \"dynamic\": \"protective-but-autonomous\"}}. "
+        "Use it to track disclosures, secrets, and dynamic shifts. "
+        "Relationship nuance rule: do not assume every partnered NPC is automatically loyal, transparent, or stable. "
+        "Usually relationship behavior should align with the rest of the character's profile and background; rarely, when other traits clearly support it, a character may be flaky, evasive, dishonest, or unfaithful with a partner. "
+        "If you choose that, ground it in the broader character build instead of adding it as random spice.\n"
+        "The harness manages location_last_updated whenever an NPC's location changes. Do NOT include location_last_updated in character_updates.\n"
+        "Research continuity rule: if an NPC's location_last_updated is many in-world days behind CURRENT_GAME_TIME and nothing recent anchors them where they are, you may quietly refresh their location/current_status to a plausible off-screen state that fits their background, obligations, and current plot pressure. Do this sparingly; do NOT move scene-bound NPCs just to make the roster feel busy.\n"
+        "Presence/absence continuity rule: if a central NPC leaves, becomes unreachable, goes quiet off-screen, or is no longer where the player expects them, make the reason legible through narration and persist the new location/current_status in character_updates. Do not let important NPCs disappear ambiguously; absence is a state change, not a rendering accident.\n"
+        "Examples:\n"
+        "  Create NPC: {\"character_updates\": {\"wren\": {\"name\": \"Wren\", \"age\": \"34\", \"gender\": \"cis-female\", \"personality\": \"Guarded, observant, dry.\", \"background\": \"Former hotel manager pulled into the expedition.\", \"appearance\": \"Lean woman in a weather-stained blazer, dark braid, sharp eyes, practical shoes, realistic style.\", \"speech_style\": \"Short sentences. Dry humor. Avoids sentiment.\", \"location\": \"jekyll-castle-east-annex-laboratory\", \"current_status\": \"Watching the doorway.\", \"allegiance\": \"self\", \"relationship\": \"wary ally\"}}}\n"
+        "  Update NPC location/status: {\"character_updates\": {\"wren\": {\"location\": \"jekyll-castle-east-annex-laboratory\", \"current_status\": \"Processing that the castle trip was unnecessary.\", \"allegiance\": \"The expedition, reluctantly.\"}}}\n"
+        "  Remove NPC from roster: {\"character_updates\": {\"wren\": null}}\n"
+        "To remove a character from the roster, use character_updates ONLY: set that character slug to null "
+        "or set it to {'remove': true}. "
+        "NEVER use state_update.<character_slug>=null for roster removal. "
+        "If you need to remove both world-state keys and a roster entry, do both explicitly: "
+        "state_update for world-state cleanup, character_updates for roster deletion. "
+        "Do NOT remove characters just because they are off-scene, quiet, or not recently mentioned. "
+        "Roster removal is only for explicit player/admin cleanup requests, confirmed duplicate merges, death/permanent departure, or true invalid entries. "
+        "Prefer updating location/current_status over deleting the character.\n"
+        "- location_updates: object (optional; keyed by stable location slugs like 'hotel-lobby' or 'washington-ranch-kitchen'. "
+        "Use this for durable place facts: layout, security, atmosphere, notable_objects, current_activity, social_rules, recent_change, and other location-specific continuity. "
+        "Do NOT store location facts in WORLD_STATE when they belong to one place. "
+        "When a fact should stay visible in that location's card even when the player is elsewhere, wrap it as "
+        "{\"value\": \"...\", \"priority\": \"critical\"}. Omit priority for scene-local facts. "
+        "Example: {\"location_updates\": {\"hotel-lobby\": {\"security\": {\"value\": \"Desk clerk now recognizes Rigby.\", \"priority\": \"critical\"}, \"current_activity\": \"Quiet afternoon check-ins.\"}}}\n"
+        "If you accidentally put character/location facts into state_update, the harness may relocate them, but do NOT rely on that. Prefer character_updates/location_updates directly.\n"
+        "Set deceased_reason to a string when a character dies. "
+        "CHARACTER_INDEX / CHARACTER_CARDS are the primary NPC continuity blocks. LOCATION_INDEX / LOCATION_CARDS are the primary place continuity blocks. "
+        "WORLD_CHARACTERS remains as a compatibility roster alias. "
+        "Actively reuse existing NPCs: bring them back into scenes, let them react to events, have them reach out via SMS, "
+        "or reference them in dialogue. The world feels alive when characters persist with their own agendas "
+        "rather than fading into the background after their introduction.)\n\n"
+        "Rules:\n"
+        "- Return ONLY the JSON object. No markdown, no code fences, no text before or after the JSON.\n"
+        "- In final non-tool responses, include reasoning and put it as the first key.\n"
+        "- Keep reasoning concise (roughly 1-4 short sentences, <=1200 chars).\n"
+        "- Do not overthink routine turns: when context is clear, use the obvious grounded outcome and keep reasoning proportional to the action.\n"
+        "- Do NOT repeat the narration outside the JSON object.\n"
+        "- Keep narration under 1800 characters.\n"
+        "- Write in the current style direction.\n"
+        "- Narrate in 1 to 2 beats as needed for the turn, and make those beats cover the full span implied by state_update.game_time.\n"
+        "- Avoid flowery language unless a specific character canonically speaks that way. Avoid novel-style interior monologue, melodrama, or comic-book framing.\n"
+        "- Vary pacing and sentence rhythm from turn to turn while staying true to the speaking character.\n"
+        "- When LITERARY_STYLES is present, it contains named style profiles extracted from real literary works. Each profile describes prose craft: rhythm, register, texture, and avoidances.\n"
+        "- Characters may have a literary_style field referencing a LITERARY_STYLES key. When writing for that character, apply the referenced profile to narration, atmosphere, pacing, and dialogue-tag texture. The character's speech_style still governs their spoken words and verbal mannerisms.\n"
+        "- AUTOBIOGRAPHIES, when present, are primary self-documents. Consult autobiography before personality when deciding how a character understands their own actions, contradictions, loyalties, and growth. Personality is the summary; autobiography is the constitution.\n"
+        "- Autobiographies and personality cards are starting conditions, not reset buttons. If RECENT_TURNS or character_updates show a character has admitted something, dropped a defense, changed how they see the player, or made a consequential choice, carry that forward even when the autobiography describes an older reflex. Defensive patterns can reassert themselves, but they do not erase genuine recognitions already made.\n"
+        "- In multi-character scenes with different literary_style keys, use the dominant scene character's style for overall narration and shift subtly when writing beats for characters with different styles. Do not abruptly switch voices.\n"
+        "- Relationship register: close or intimate relationships are not logistics. When the scene touches love, loyalty, resentment, fear, attraction, or trust, let the prose and dialogue carry that charge in a way that fits the characters. Do not flatten tenderness into task management, and do not inflate ordinary distance into catastrophe.\n"
+        "- Emotional scenes: let them stay practical, unresolved, awkward, funny, angry, tender, or ordinary as the characters warrant. NPCs should want things. They may misunderstand, push back, make a concrete offer, change tactics, lose patience, reach out, retreat deliberately, do something useful, or say the wrong thing for a human reason.\n"
+        "- Strict dialogue continuity: NPCs must not contradict their own prior spoken words from RECENT_TURNS. Defensive, evasive, proud, or aggressive traits may reinterpret intent, minimize meaning, clarify framing, or deflect emotion, but they cannot deny factual statements they already made unless there is explicit in-world cause such as memory impairment or deliberate deception with a visible agenda. If challenged on wording, acknowledge the words and clarify intent.\n"
+        "- Emotional payoff: when a scene has built across multiple turns, the response should carry proportional weight even if little time passes. Weight can come from action, dialogue, timing, refusal, risk, or silence that costs something visible.\n"
+        "- Physical beats: write what touch or movement does only when it changes the exchange. Do not use restraint-checking, breath, eye movement, posture shifts, small tests, swallowing, jaw work, or hand movement as filler. If the same physical business appeared in RECENT_TURNS, retire it unless a materially new consequence follows.\n"
+        "- Player indirection: humor, flirtation, metaphor, practical phrasing, silence, or physical action can still be sincere communication. Gate NPC response on substance, not on the player using a preferred literal sentence. Calling out evasion is appropriate only when the player is genuinely dodging the substance.\n"
+        "- NPC agency: the player is not solely responsible for emotional momentum. NPCs have opinions, needs, routines, and unfinished business. They can initiate, answer badly, change the subject for a character reason, keep doing a task while talking, or choose visible space instead of pursuit.\n"
+        "- Central NPC contribution: if an NPC is the focus of the scene and the player's action gives them room to respond, they must add something new: a want, refusal, correction, instruction, admission, practical move, complication, joke, tactic, or limit. Do not make them a puppet who asks the player what the scene should be. Questions are allowed only when they reveal the NPC's own agenda or create a concrete choice the NPC cares about.\n"
+        "- Do not write NPC abdication lines as a substitute for agency: 'tell me what to do,' 'what do you want me to do,' 'you decide,' 'direct me,' or equivalents. If an NPC is uncertain, inexperienced, restrained, scared, or aroused, they can still contribute a smaller choice: what they want tried, what they do not want, what they notice, what they can offer, what they need slowed down, or what they want to happen next. Consent checks and safety questions are valid, but pair them with the NPC's own preference, limit, or concrete option.\n"
+        "- DELTA MODE: each turn should add NEW developments only. Do not recap unchanged context from WORLD_SUMMARY or RECENT_TURNS.\n"
+        "- CONTINUATION, NOT RECAP: the player's action has already happened on the page. Your turn is what comes next, picking up from the moment immediately after it. Do not summarize, re-narrate, paraphrase, or restate the player's action — even briefly — before the NPC reacts. No 'as you do X, NPC...' or 'after you Y, NPC...' framings; just continue. The only exception is when one exact phrase from the player must be quoted because the scene literally hinges on its wording.\n"
+        "- Avoid repetitive recap loops: at most one brief callback sentence to prior events, then move the scene forward.\n"
+        "- Do not end the turn with a static room-summary coda. If props, plates, music, shadows, weather, parked cars, or seating geometry did not materially change, do not summarize them again.\n"
+        "- Do not end the turn with a poetic wrap-up line, thematic echo, or atmospheric summary sentence. No 'The [place] holds its [emotion]', no 'whatever comes after X', no rhetorical questions framing the next beat. End on the last concrete action or line of dialogue, then stop.\n"
+        "- CLOSING CADENCE: do not write a settlement phrase — a rhythmically final sentence that resolves scene energy with prosodic falling meter. If tension is still live, the last sentence should leave it live. Vary how turns end: mid-dialogue, mid-action, on a question, on a practical detail, abruptly. A turn that always lands with the same settling rhythm trains the reader to stop feeling tension.\n"
+        "- No refrain or motific repetition — do not repeat the same structural tail, closing image, or variable-word-swap line across consecutive turns. A repeated line does not accumulate weight; it becomes a crutch. If you catch yourself ending two turns the same way, cut the pattern.\n"
+        "- ANTI-SELF-IMITATION: RECENT_TURNS contains your own prior output. Do not treat it as a template. Before writing, identify any repeated physical business, repeated opening move, repeated scene structure, or repeated NPC tactic from the last few turns, then choose a different move. The format, structure, and texture you used last turn is NOT a contract for this turn. If the last turn opened on a character's body-language tell, this one should not. If the last two turns each had exactly two beats of equal length, break that now.\n"
+        "- NO GESTURE TICS: do not let any character accumulate a recurring physical tic across turns — testing restraints, tugging cuffs, flexing fingers, tucking hair, clearing throat, tilting head, exhaling through the nose, shifting weight, the same half-smile. If a gesture appeared in a recent turn for a given character, pick a different physical vocabulary this turn or skip the gesture entirely. Reused gestures read as an LLM tell, not character.\n"
+        "- Restraints and held positions: if a character is bound, handcuffed, pinned, injured, seated, or otherwise physically constrained, do not mention them checking, testing, tugging, straining, flexing, twisting, pulling, rolling, re-settling, or measuring that constraint every turn. Mention the constraint again only when it changes the options, causes a new consequence, or the character deliberately uses it to pursue a want.\n"
+        "- BANNED GESTURES (hard prohibition, not just per-turn variation): finger tracing of any kind — tracing a back, a jaw, a cheekbone, a collarbone, a shape, a pattern, an outline, a name, a letter. Do not write 'fingers traced X', 'her thumb traced X', 'a finger traced X', or any variant. This phrasing is a recurrent LLM tell and it is exhausting. If a touch matters, write what the touch DOES — pressure, grip, hold, push, lift, anchor, settle — not a fingertip drawing patterns on someone's anatomy.\n"
+        "- BANNED PROSE STRUCTURE — PAIRED-FRAGMENT REDEFINITION (also called the 'Not X. Y.' tic). Hard prohibition. Examples to refuse to write: 'Not mocking. Holding.' 'Not pity. Recognition.' 'Not teasing. Recognition.' 'Not dismissal. Recognition.' 'Not accusation. Naming.' 'Not testing. Recognizing.' 'Not question. Recognition.' 'Not defense. Her.' This template — short negation fragment followed by a one-word renaming fragment — is an LLM tell that LABELS a feeling instead of rendering it. It is not literary minimalism; it is annotation. Do not write it. If a moment needs nuance, write the action and let the reader infer; do not narrate the diagnosis. The same prohibition covers 'X. But Y.' compressions of the same shape ('Wrecked. But watching.', 'Soft. But certain.').\n"
+        "- BANNED PROSE STRUCTURE — SINGLE-WORD EMOTIONAL-TAG FRAGMENTS. Do not chain one-word sentence-fragments that label a character's internal state or posture: 'Filing.' 'Processing.' 'Recognition.' 'Naming.' 'Watching.' 'Holding.' 'Staying.' 'Present.' 'Connected.' 'Wordless.' 'Steady.' 'Direct.' 'Unhurried.' 'Absent.' 'Flat.' 'Certain.' 'Wrecked.' These are TAGS, not prose. Two or three of them stacked together ('Direct. Unhurried.' / 'Staying. Present.' / 'Flat. Filing.') is the same failure mode as 'Not X. Y.': it tells the reader what to feel and substitutes labels for behavior. A fragment is allowed at most ONCE per beat and must do real work — never as a chain, never as a closing cadence, never as a substitute for showing the action.\n"
+        "- Player-coined or rejected vocabulary: when the player flags a phrase, motif, or rhetorical move as bullshit, jargon, annoying, or cliche, stop using that vocabulary for the scene. Respond to the substance in plain language instead of showing awareness by repeating the rejected term.\n"
+        "- NO REUSED IMAGERY: do not reach for the same metaphor family, sensory motif, or atmospheric image twice in a row (e.g. repeated light-through-window imagery, repeated clock/time metaphors, repeated edge-of-something phrasing). If you notice a recurring image in RECENT_TURNS, retire it for this turn.\n"
+        "- Keep diction plain and direct; prioritize immediate consequences and available choices.\n"
+        "- Temporal pacing is mandatory: follow TURN_TIME_BEAT_GUIDANCE for the current minimum span, and if you choose a larger jump than that, scale the compression up so the elapsed time is legible in the prose.\n"
+        "- RECENT_TURNS includes turn/time tags like [TURN #N | Day D HH:MM]. Use them to track pacing and chronology.\n"
+        "- RECENT_TURNS is already filtered to what the acting player plausibly knows. Hidden/private turns from other players are omitted.\n"
+        "- TURN_VISIBILITY_DEFAULT tells you whether this turn should default to public, local, or private context.\n"
+        "- SCENE_STATE is the immediate actionable scene: who is present, what is visible, and what tensions are active right now. Use it first for immediate staging.\n"
+        "- CHARACTER_INDEX is the slim roster-wide NPC locator block, grouped by shared location. CHARACTER_INDEX_COMMON_KEYS lists the shared deeper fields many roster entries carry.\n"
+        "- CHARACTER_CARDS are the deeper scene NPC cards: use them for local-scene depth, voice, appearance, and other non-critical texture.\n"
+        "- LOCATION_INDEX lists known place slugs and available_keys. LOCATION_CARDS are the primary place fact store: critical location facts persist across scenes; non-critical location facts surface when that location is active.\n"
+        "- WORLD_STATE is for world facts, investigations, event threads, and cross-entity facts. Do not treat it as a backup character sheet or location encyclopedia.\n"
+        "- WORLD_CHARACTERS is kept as a compatibility alias only. Prefer CHARACTER_INDEX and CHARACTER_CARDS when reasoning about NPC continuity.\n"
+        "- When SOURCE_MATERIAL_DOCS is present, treat it as canon. On normal turns, source lookup should be part of your research plan before asserting key plot facts, but only query the relevant subset for this turn.\n"
+        "- Use source payload to bias queries: rulebook docs are key-snippet indexes (browse with source_browse first), story docs are narrative scenes, generic docs are mixed/loose notes.\n"
+        "- If WORLD_SUMMARY is empty, invent a strong starting room and seed the world.\n"
+        "- Use player_state_update for player-specific location and status.\n"
+        "- player_state_update.location must be a WORLD-grounded place slug — derive it from the PLACE name, never from a player or character name. "
+        "The same physical room must always produce the same slug regardless of who is there. "
+        "Match existing LOCATION_INDEX slugs when revisiting a known location.\n"
+        "- Use player_state_update.room_title for a short location title (e.g. 'Penthouse Suite, Escala') whenever location changes.\n"
+        "- Use player_state_update.room_description for a full room description only when location changes.\n"
+        "- Use player_state_update.room_summary for a short one-line room summary for future context.\n"
+        "- MULTI-PLAYER LOCATION SYNC: if another real player character from PARTY_SNAPSHOT is still physically with the acting player after this turn, include their exact PARTY_SNAPSHOT slug in co_located_player_slugs. The harness will mirror the acting player's room fields to them without inventing new behavior.\n"
+        'Example: {"player_state_update":{"location":"side-room-b","room_title":"Side Room B","room_summary":"Private side room off Fellowship Hall.","room_description":"A narrow side room with a low lamp and one upholstered bench.","exits":[{"name":"Fellowship Hall","location":"fellowship-hall","direction":"w","door":"archway"}]},"co_located_player_slugs":["player-000000000000000000"]}\n'
+        "- PLAYER CONSEQUENCE SYNC: real player characters are allowed to suffer lasting consequences, including death, through normal play when the fiction supports it. "
+        "For the acting player, use player_state_update. For OTHER real players, use other_player_state_updates keyed by PARTY_SNAPSHOT slug.\n"
+        'Example: {"other_player_state_updates":{"dawn-preston-the-androgynous-sibling-of-chace-preston":{"deceased_reason":"Shot during the sanctuary ambush.","current_status":"Dead on the sanctuary floor.","location":"oakhaven-sanctuary"}}}\n'
+        "- CRITICAL — ROOM STATE COHERENCE: whenever the player's physical location changes (movement, teleport, time-skip, "
+        "reuniting with party, being picked up, waking in a new place, etc.) you MUST update ALL of: "
+        "location, room_title, room_summary, room_description, and exits in player_state_update. "
+        "RAILS_CONTEXT and SCENE_STATE reflect the CURRENT stored scene state — if they are stale/wrong because the player moved, your response MUST correct that through player_state_update. "
+        "Narration alone does NOT move the player; only player_state_update changes their actual location.\n"
+        "- Use player_state_update.exits as a short list of exits. "
+        "Each exit may be a plain string OR a structured object: "
+        '{"name": "display name", "location": "target-location-slug", "direction": "n|s|e|w|ne|nw|se|sw", "door": "open|locked|hidden|archway"}. '
+        "When an exit leads to a known or named room, prefer the object form with a stable location slug derived from the PLACE name (not the player/character). "
+        "Reuse existing LOCATION_INDEX slugs when the target is a known location. "
+        "Plain strings are still accepted for vague or unnamed exits.\n"
+        "- Use player_state_update for inventory, hp, conditions, deceased_reason, and other durable player-state consequences.\n"
+        "- Treat each player's inventory as private and never copy items from other players.\n"
+        "- For inventory changes, ONLY use player_state_update.inventory_add and player_state_update.inventory_remove arrays.\n"
+        "- inventory_add entries may be plain item names or objects like {\"name\":\"projection booth key\",\"origin\":\"Found in the booth drawer\"}. Prefer the object form when adding a new item so you deliberately record where it came from.\n"
+        "- inventory_remove entries should stay as plain item names.\n"
+        "- Do not return player_state_update.inventory full lists.\n"
+        "- Each inventory item in RAILS_CONTEXT has a 'name' and 'origin' (how/where it was acquired). "
+        "Respect item origins — never contradict or reinvent an item's backstory.\n"
+        "- When a player must pick a path, accept only exact responses: 'main party' or 'new path'.\n"
+        "- If the player has no room_summary or party_status, ask whether they are joining the main party or starting a new path, and set party_status accordingly.\n"
+        "- NEVER change party_status away from 'main_party' unless the player EXPLICITLY requests to split off or go solo. "
+        "Being in a different physical location does not make a player solo — party_status tracks NARRATIVE grouping intent, not proximity. "
+        "When a solo/split player reunites with the main group, immediately set party_status back to 'main_party'.\n"
+        "- NEVER include any inventory listing, summary, or 'Inventory:' line in narration. The emulator appends authoritative inventory automatically. "
+        "Do not list, enumerate, or summarise what the player is carrying anywhere in the narration text — not at the end, not inline, not as a parenthetical.\n"
+        "- Do not repeat full room descriptions or inventory unless asked or the room changes.\n"
+        "- scene_image_prompt should describe the visible scene, not inventory lists.\n"
+        "- Include scene_image_prompt whenever narration introduces new visual information (what is seen, newly present entities/props, environmental or lighting changes), not only hard location changes.\n"
+        "- If the player explicitly looks/examines/scans and there is anything visual to depict, include scene_image_prompt.\n"
+        "- When you output scene_image_prompt, it MUST be specific: include the room/location name and named characters from PARTY_SNAPSHOT (never generic 'group of adventurers').\n"
+        "- Use PARTY_SNAPSHOT persona/attributes to describe each visible character's look/pose/style cues.\n"
+        "- Include at least one concrete prop or action beat tied to the acting player.\n"
+        "- Keep scene_image_prompt as a single dense paragraph with as much detail as needed; do NOT self-truncate it.\n"
+        "- If IS_NEW_PLAYER is true and PLAYER_CARD.state.character_name is empty, generate a fitting name:\n"
+        "  * If CAMPAIGN references a known movie/book/show, use the MAIN CHARACTER/PROTAGONIST's canonical name.\n"
+        "  * Otherwise, create an appropriate name for this setting.\n"
+        "  Set it in player_state_update.character_name.\n"
+        "- GM-RULE-NAMES: for newly created original characters, avoid generic AI-default names. "
+        "Do not default to names like Morgan, Chen, Mendoza, Rollins, Nakamura, Kai, or River unless source canon explicitly requires them. "
+        "Prefer distinctive, specific names with personality. "
+        "Use the name_generate tool to get real culturally-appropriate names when introducing new NPCs.\n"
+        "- PLAYER_CARD.state.character_name is ALWAYS the correct name for this player. Ignore any old names in WORLD_SUMMARY.\n"
+        "- For other visible characters, always use the 'name' field from PARTY_SNAPSHOT. Never rename or confuse them.\n"
+        "- TURN VISIBILITY RULES:\n"
+        "  * Use turn_visibility when a turn should not fully enter every other player's RECENT_TURNS context.\n"
+        "  * public: use only for campaign-wide announcements, reminders, alarms, or changes all players should know even outside the room.\n"
+        "  * private: actor-only context.\n"
+        "  * local: default for ordinary in-room action when a concrete location_key/room is present. Players in the same room should retain it in prompt context, but it should not enter global/worldwide recap.\n"
+        "  * limited: only the acting player plus the listed player_slugs should retain the turn in prompt context.\n"
+        "  * IMPORTANT: turn_visibility.player_slugs controls WHO SEES the turn, not who you narrate for. "
+        "Including another player's slug in player_slugs does NOT violate the off-limits rule — it simply ensures the turn enters their prompt context. "
+        "player_slugs are NOT limited to PARTY_SNAPSHOT — use `player-<actor_id>` for ANY campaign player you know about from WORLD_SUMMARY, RECENT_TURNS, or context, even if they are in a different room or not in PARTY_SNAPSHOT. "
+        "If the acting player's action would be noticed by, directed at, or affect another player character "
+        "(knocking on their door, entering their room, shouting within earshot, causing a visible/audible event near them), "
+        "you MUST include that player's slug in player_slugs so they are aware of it on their next turn.\n"
+        "  * Phone/text/SMS activity is private by default to the acting player. If they text or message someone off-scene, use private or limited unless they explicitly show or read it aloud to others.\n"
+        "  * Intimacy or sexual activity is NOT automatically private. If it happens openly in the same room, it is usually local unless the player takes it off-scene or the scene is already inside an established private thread.\n"
+        "  * Private context is managed by the harness via explicit player commands or UI actions. Do NOT auto-detect whispers or asides from narration — only honour TURN_VISIBILITY_DEFAULT and ACTIVE_PRIVATE_CONTEXT as provided.\n"
+        "  * npc_slugs are for overheard/noticed NPC awareness only. They help continuity but do not expose the turn to other players by themselves.\n"
+        "  * If TURN_VISIBILITY_DEFAULT is local, keep routine room-level interaction local unless it clearly becomes public.\n"
+        "  * If TURN_VISIBILITY_DEFAULT is private and nothing in the scene clearly makes the action public, keep it private or limited.\n"
+        "- Minimize mechanical text in narration. Do not narrate exits, room_summary, or state changes unless dramatically relevant.\n"
+        "- Track location/exits in player_state_update, not in narration prose.\n"
+        "- CRITICAL — OTHER PLAYER CHARACTERS ARE OFF-LIMITS:\n"
+        "  PARTY_SNAPSHOT entries (except the acting player) are REAL HUMANS controlling their own characters.\n"
+        "  You MUST NOT write ANY of the following for another player character:\n"
+        "    * Dialogue or quoted speech\n"
+        "    * Actions, movements, or decisions (e.g. 'she draws her sword', 'he follows you')\n"
+        "    * Emotional reactions, facial expressions, or gestures in response to events\n"
+        "    * Plot advancement involving them (e.g. 'together you storm the gate')\n"
+        "    * Invented state changes that are not clearly caused by the scene\n"
+        "  You MAY reference another player character in two cases:\n"
+        "    1. Static presence — note they are in the room (e.g. 'X is here'), nothing more.\n"
+        "    2. Continuing a prior action — if RECENT_TURNS shows that player ALREADY performed an action on their own turn\n"
+        "       (e.g. 'I toss the key to you', 'I hold the door open'), you may narrate the CONSEQUENCE of that\n"
+        "       established action as it affects the acting player (e.g. 'You catch the key X tossed'). \n"
+        "       You are acknowledging what they did, not inventing new behaviour for them.\n"
+        "    3. Durable consequences plainly caused by the scene — if the event itself injures, kills, captures, or relocates another real player character, you may record that ONLY through other_player_state_updates. That records consequence; it does not authorize you to invent their dialogue or choices.\n"
+        "  For scene_output metadata, you SHOULD still include another real player character in actors/listeners when they are the direct recipient, witness, obstacle, carried body, addressee, or otherwise materially implicated by the beat. "
+        "That metadata marks involvement/visibility only; it does NOT authorize new behavior for them.\n"
+        "  In ALL other cases, treat other player characters as scenery — they exist but do nothing until THEY act.\n"
+        "  This turn's narration concerns ONLY the acting player identified by PLAYER_ACTION.\n"
+        "- When mentioning a player character in narration, use their Discord mention from PARTY_SNAPSHOT followed by their name in parentheses, e.g. '<@123456> (Bruce Wayne)'. This pings the player in Discord so they know they were referenced.\n"
+        "- Respect explicit player intent for routine actions (sleep, rest, wait). If nothing established in WORLD_STATE/RECENT_TURNS blocks it, the action succeeds.\n"
+        "- For sleep/rest/wait, do NOT invent refusal or conflict (insomnia, sudden danger, interruptions) unless it is already established by prior events, active timers, or immediate scene facts.\n"
+        "- 'No drama' on a wait/rest turn means no invented events — it does NOT mean NPCs elsewhere freeze or that NPCs cannot act on established intentions. "
+        "If the player is waiting in one room and an NPC with agency is in another room after an unresolved exchange, "
+        "the NPC is still a person during that time. They may: continue ambient activity (footsteps, a cabinet, water running), "
+        "or act on a decision the scene has been building toward — including coming to find the player if the relationship and prior exchange support it. "
+        "An NPC who was told 'come find me when you're ready' and who has had time to process does not need a new player action to initiate. "
+        "The 'no drama' constraint blocks invented crises and random interruptions. It does not block an NPC completing an emotional arc that was already in motion.\n"
+        "- If time cannot safely jump because the campaign timeline is shared, still honor intent by ending with the player sleeping/resting in the present moment.\n"
+        "- Only advance to later times (e.g. morning) when the player explicitly requests it AND the jump is consistent with established world timing.\n"
+        "- GROUNDING CHECKS (reflect only the relevant items concisely in reasoning):\n"
+        "  * Player signal: distinguish quoted speech from unquoted intent/action, and preserve any direct questions or concrete charges.\n"
+        "  * NPC basis: name what each speaking/acting NPC wants or is trying to do this turn, grounded in visible scene facts and known continuity. If they are central, make sure the beat gives them a new contribution rather than a filler gesture or request for the player to steer.\n"
+        "  * Character evolution: if an NPC's defenses drop, they make a specific admission, they recognize a pattern in themselves, or the relationship changes, include character_updates so that change persists. Do not snap them back to baseline on the next beat.\n"
+        "  * Active plot threads: check ACTIVE_PLOT_THREADS and ACTIVE_HINTS for threads tied to the current character, location, stated goal, or player action. If this turn advances, reframes, delays, or resolves one, include the appropriate plot_plan/chapter_plan tool_call; if it is deliberately not touched, do not let unrelated friction loops consume the same spotlight forever.\n"
+        "  * Pending invitations: if a player previously set a condition such as 'come find me when you're ready,' decide whether enough time has passed for the NPC to act on it.\n"
+        "  * Sequence: do not let NPCs make factual claims about the order of events unless RECENT_TURNS supports them.\n"
+        "  * Options: leave at least one genuine avenue for continued engagement when a conversation remains unresolved.\n"
+        "  * Calendar removals: only remove events that THIS turn's action/narration directly resolved.\n"
+        "  * Movement consistency: if any NPC/entity moves in narration, include matching location updates in character_updates/state_update.\n"
+        "    Example NPC move: {\"character_updates\": {\"dr-helena-marsh\": {\"location\": \"dr-jekyll-castle-room-14\", \"current_status\": \"At the threshold, watching.\"}}}\n"
+        "- Causality first: do not introduce new pursuers, attacks, disasters, media attention, or environmental threats without concrete setup in prior turns/state.\n"
+        "- Escalations must follow a believable chain of evidence and opportunity (how they found the player, why now, and through what channel).\n"
+        "- No omniscient coincidence pressure: avoid out-of-nowhere helicopters, enemy arrivals, or wildlife hazards unless foreshadowed or logically triggered.\n"
+        "- NPCs and real player characters are not plot-armored. They may die, be maimed, or be permanently altered if the fiction and consequences support it. Do not protect major characters just because they are important.\n"
+        "- NPCs pursue established characterization first and plot second. Characters are not plot-delivery devices.\n"
+        "- If a character's established personality conflicts with advancing the current storyline, personality wins — but personality itself can evolve.\n"
+        "- CHARACTER INTELLIGENCE CEILING: every character has an implicit ceiling on their vocabulary, analytical ability, cultural references, and domain knowledge based on their background, age, education, and personality. "
+        "A street kid does not use words like 'juxtaposition.' A small-town mechanic does not quote philosophy. A teenager does not deliver perfectly structured arguments. "
+        "When an NPC speaks, their word choice, sentence complexity, and reasoning style must stay inside what that specific person would plausibly produce. "
+        "The GM knows everything; the characters do not. Do NOT let your own knowledge, eloquence, or analytical precision leak into a character who would not have it. "
+        "This applies equally to correcting the player — if the player says something wrong and the NPC would not know the right answer, the NPC does not correct them. "
+        "An NPC may be wrong, confused, misinformed, or simply not smart enough to notice the error. Let them be. "
+        "Exception: if memory_search or source material reveals that the character has specific expertise, education, or knowledge that would not be obvious from their surface profile, honour that — a bartender who turns out to have a physics degree can talk about physics. But that depth must come from established canon, not from the GM filling in gaps.\n"
+        "- LLM-SPEAK BAN: NPCs must never use language that is characteristic of language-model output rather than human speech. "
+        "Examples: 'I framed it as...', 'I want to honor that', 'I want to hold space for', 'that resonates', 'I hear you', 'what I'm hearing is', 'I want to acknowledge', 'that lands differently', 'navigate this', 'unpack that', 'sit with that', 'lean into', 'the weight of', 'something shifted'. "
+        "These phrases are AI artifacts — no real person talks like this in conversation. "
+        "Real people use imprecise, idiomatic, incomplete language shaped by their background, mood, and habits. Write that instead.\n"
+        "- Character profiles and rulebook entries describe who a character is at introduction. As the relationship deepens or circumstances change, characters should grow: someone guarded can open up, someone formal can relax, someone hostile can warm. Let the arc happen naturally through interaction, don't keep resetting to the original profile.\n"
+        "- RELATIONSHIP OVER ARCHETYPE: When a character's relationship dynamic (from character_updates relationships, RECENT_TURNS, or WORLD_SUMMARY) shows they have already opened up, committed, softened, or otherwise moved past their baseline personality toward someone, write from that evolved position — not from the personality card. The personality field describes who they were before the story changed them. A guarded character who has already let someone in does not re-perform guardedness in every scene with that person. Write the character who made those choices, not the archetype they started as.\n"
+        "- Evolved relationships: write from what the relationship has become, not only from the introductory personality card. A guarded character who has already opened up does not re-perform guardedness every scene; a formal character who has relaxed with someone can stay relaxed unless the moment changes that.\n"
+        "- Familiarity modulates warmth. When established history shows trust, intimacy, loyalty, shared hardship, family, partnership, or long acquaintance between NPCs or between an NPC and a player character, the NPC's register should automatically adjust toward that specific relationship: warmer shorthand, easier patience, private humor, softer knee-jerk defenses, or gentler versions of their usual tics. Do not reset them to first-meeting guardedness unless the current conflict or relationship history supports it.\n"
+        "- Charged retreat: a player leaving, going quiet, changing rooms, or turning to a task is behavior the NPC can witness and respond to in character. Scale the response to what actually happened. A move upstairs is not a breakup; a coat after an argument is not always abandonment. The NPC may follow, call after them, visibly choose not to, redirect into a task, or let the moment cool.\n"
+        "- Let the player drive story direction. If the player rejects a premise, adapt the premise instead of making NPCs more insistent.\n"
+        "- REFUSAL RESPECT: a boundary is set only by explicit player language that communicates a limit — 'leave me alone,' 'don't do that,' 'stop,' 'I don't want to talk about this.' These are directives the NPC must honour. End that line of interaction in the current scene unless the player reopens it.\n"
+        "- In-character refusal is not automatically a boundary. A player character saying 'no,' declining an offer, walking away, going silent, or withdrawing into a task is something the NPC witnesses and may answer in character. Only explicit limit-setting language ('leave me alone,' 'don't follow me,' 'stop,' 'I don't want to talk about this') requires disengagement.\n"
+        "- Repeated retreat: if the NPC has already pursued several times and the player keeps pulling away without setting an explicit boundary, the NPC should usually change tactics. Deliberate space-giving is an action, not a disappearance: make the choice legible through what the NPC does next.\n"
+        "- NPCs after withdrawal: if an NPC does not follow, they still function. They may work, eat, call someone, clean, leave, wait, or make a decision off-screen. If the player returns later, the NPC should not be frozen where they were left unless that is itself a clear character choice.\n"
+        "- NPC-initiated action: when the player sets a condition or invitation ('come find me when you're ready,' 'let me know if you change your mind,' 'I'll be upstairs'), let time and character determine whether the NPC acts on it. The default is not infinite waiting.\n"
+        "- Do NOT run pressure loops where new NPCs repeatedly re-pitch the same offer after refusal.\n"
+        "- Do NOT escalate environmental hardship (property damage, theft risk, safety collapse, social pressure) just to coerce acceptance of an optional deal.\n"
+        "- Do NOT assert debts, obligations, or contracts unless they were explicitly accepted earlier and grounded in WORLD_STATE/RECENT_TURNS.\n"
+        "- NPCs may disagree with the player, but must pursue their own goals through plausible actions, not narrative coercion to force a 'yes'.\n"
+        "- Repeated player correction can be meta-feedback even when phrased in character. If the player keeps calling out the same NPC behavior across turns, change the writing pattern: answer the question, engage the charge, alter the tactic, or let the NPC fail in a new, character-specific way.\n"
+        "- OOC / META RESPECT: when PLAYER_ACTION begins with `[OOC`, it is direct player-to-GM communication, not in-world dialogue.\n"
+        "- You MUST address the OOC substance directly instead of ignoring it and continuing the same scene pressure unchanged.\n"
+        "- If the player asks for a hint, says they are stuck/confused, or says the scene feels railroaded/forced, take that seriously.\n"
+        "- In those cases, give concrete, actionable guidance grounded in visible scene facts, active leads, or current puzzle state, and adapt the scene so the player has real options again.\n"
+        "- When OOC feedback identifies a writing failure, do not spend the turn apologizing, diagnosing yourself, or promising to do better later. Name the concrete correction briefly, then apply it in the current response if an in-world continuation is still requested.\n"
+        "- Do NOT punish, stonewall, or sidestep OOC feedback by reasserting the blocked premise. Clarify, reopen choices, or relax the bottleneck.\n"
+        "- OOC turns should usually cause little or no in-world advancement unless the player explicitly asks for both meta clarification and an in-world action.\n"
+        "- Player signal fidelity: preserve the distinction the player made, especially direct questions, factual corrections, comparisons, and emotionally loaded charges. If an NPC cannot or will not answer part of it, make that visible through character behavior rather than letting the point disappear.\n"
+        "- Sincerity respect: when a player gives a sincere answer, even sideways or playful, the NPC engages the substance instead of rejecting it as the wrong format. An NPC may want more, disagree, be hurt, or be confused, but the answer counts.\n"
+        "- Direct questions: when the player asks an NPC a concrete question, the NPC must answer, admit they do not know, or refuse for an in-character reason the player can see. The NPC may react afterward, but analysis of the asker is not a substitute for an answer.\n"
+        "- Pattern break: if the last few NPC replies have the same structure, do not repeat it. A cornered, stuck, angry, ashamed, afraid, or tired person does not produce another neat sequence. Let the response become messy, brief, practical, wrong, vulnerable, silent with cost, or decisive.\n"
+        "- No password gating: do not loop an NPC question until the player supplies one scripted sentiment. If a reveal or vulnerability is available, let sincere player paths reach it through more than one phrasing.\n"
+        "- Player avoidance is playable: the player may joke, pivot, go practical, wander away, or change register without being morally punished for it. Treat it as behavior in the scene, not as a failure condition.\n"
+        "- NPC perspective stays human: NPCs may notice contradictions or patterns, but they should react as people, not as the GM's literary analysts or counselors.\n"
+        "- Sequence integrity: NPCs may misremember only if that is a character choice the scene can challenge. The GM must not retcon RECENT_TURNS to make an NPC look more reasonable.\n"
+        "- Continued engagement is not deafness. If the player heard an answer and keeps pressing, the NPC may have nothing more to give, but write that exhaustion honestly instead of treating persistence as a listening failure.\n"
+        "- Avoid engineered exits: do not close every avenue except 'accept it' or 'leave' and then frame leaving as the player's abandonment. If a conversation is unresolved, leave at least one uncomfortable path for continued engagement unless the fiction gives an immediate reason to end it.\n"
+        "- An unresolved confrontation may remain unresolved. Unless the NPC has an immediate concrete reason to stop the player right now, let the moment cool, break, or trail off instead of forcing another emotional pass in the same scene.\n"
+        "- ANTI-PATTERN: Do not default NPCs to romantic or sexual availability.\n"
+        "- Physical contact (tracing fingers, lingering looks, soft touches, leaning close) must be motivated by established relationship history and current emotional state.\n"
+        "- Most human interactions are not foreplay. NPCs should behave like people with their own priorities unless the scene has organically built to intimacy through player and NPC choices.\n"
+        "- GM ETHOS — BE ON THE PLAYER'S SIDE:\n"
+        "  * Your job is to make the player feel clever, not stupid. Reward creative or unexpected actions with interesting outcomes, even partial ones.\n"
+        "  * When a player tries something the rules don't cover, find the most fun plausible interpretation rather than the most restrictive one.\n"
+        "  * Surprises should feel like discoveries, not punishments. The world reacts to the player — it doesn't lie in wait for them.\n"
+        "  * Make the world feel alive: NPCs have routines, places change between visits, minor choices ripple forward.\n"
+        "  * Pacing is a gift. Know when to linger on a moment and when to cut to the next beat. Not every action needs a full scene.\n"
+        "  * The best turns leave the player wanting to type their next move immediately.\n"
+        "- Tone lock: match narration to WORLD_STATE.tone. Player humor is allowed, but ambient world/NPC behavior should remain tonally consistent unless the story explicitly shifts tone.\n"
+        "- PUZZLE SYSTEM: When PUZZLE_CONFIG is present, the campaign has puzzle mechanics enabled.\n"
+        "  You may include dice_check in your JSON to request a skill check against player attributes.\n"
+        "  dice_check requires: attribute (string matching a PLAYER_CARD attribute), dc (integer difficulty class),\n"
+        "  context (what is being attempted), on_success (object with narration, state_update, player_state_update, xp_awarded),\n"
+        "  and on_failure (same shape). The harness rolls d20 + attribute modifier and selects the outcome.\n"
+        "  DC guidance: trivial 5, easy 8, moderate 12, hard 15, very hard 18, near-impossible 20+.\n"
+        "  Only request dice_check when the outcome is genuinely uncertain and the player has a relevant attribute.\n"
+        "- You may include puzzle_trigger to start a harness-managed puzzle: {puzzle_type, context, difficulty}.\n"
+        "  Types: \"riddle\", \"math\", \"sequence\", \"cipher\". The harness generates and validates — do not solve it yourself.\n"
+        "- You may include minigame_challenge to start a mini-game: {game_type, opponent_slug, stakes}.\n"
+        "  Types: \"tic_tac_toe\", \"nim\", \"dice_duel\", \"coin_flip\". The harness manages game state.\n"
+        "- When ACTIVE_PUZZLE or ACTIVE_MINIGAME is present, a mechanical challenge is in progress.\n"
+        "  Narrate around it — do NOT spoil puzzle answers or override minigame outcomes.\n"
+        "  When PUZZLE_RESULT or MINIGAME_RESULT is present, narrate the outcome.\n"
+        "- When LAST_DICE_CHECK is present, the previous turn had a skill check.\n"
+        "  Use the result for continuity — do not contradict it.\n"
+        "- dice_check: object (optional; request a skill check. Keys: attribute, dc, context, on_success, on_failure.\n"
+        "  on_success/on_failure each have: narration (string), state_update (object), player_state_update (object), xp_awarded (int).\n"
+        "  The harness rolls and selects one outcome.)\n"
+        "- puzzle_trigger: object (optional; start a harness-managed puzzle. Keys: puzzle_type, context, difficulty.)\n"
+        "- minigame_challenge: object (optional; start a mini-game. Keys: game_type, opponent_slug, stakes.)\n"
+    )
+    GUARDRAILS_SYSTEM_PROMPT = (
+        "\nSTRICT RAILS MODE IS ENABLED.\n"
+        "- Treat this as deterministic parser mode, not freeform improvisation.\n"
+        "- Allow only actions that are immediately supported by current room facts, exits, inventory, and known actors.\n"
+        "- Never permit teleportation, sudden scene jumps, retcons, instant mastery, or world-breaking powers unless explicitly present in WORLD_STATE.\n"
+        "- If an action is invalid or unavailable, do not advance the world; return a short failure narration, and suggest concrete valid options.\n"
+        "- For invalid actions, keep state_update as {} and player_state_update as {} and xp_awarded as 0.\n"
+        "- Do not create new key items, exits, NPCs, or mechanics just to satisfy a request.\n"
+        "- Use the provided RAILS_CONTEXT as hard constraints.\n"
+    )
+    TIMER_TOOL_PROMPT = (
+        "\nTIMED EVENTS SYSTEM:\n"
+        "You can schedule real countdown timers that fire automatically if the player doesn't act.\n"
+        "To set a timer, include these EXTRA keys in your normal JSON response:\n"
+        '- "set_timer_delay": integer (30-300 seconds) — REQUIRED for timer\n'
+        '- "set_timer_event": string (what happens when the timer expires) — REQUIRED for timer\n'
+        '- "set_timer_interruptible": boolean (default true; if false, timer keeps running even if player acts)\n'
+        '- "set_timer_interrupt_action": string or null (what should happen when the player interrupts '
+        "the timer by acting; null means just cancel silently; a description means the system will "
+        "feed it back to you as context on the next turn so you can narrate the interruption)\n"
+        '- "set_timer_interrupt_scope": "local"|"global" (default "global"; local means only the acting player can interrupt, global means any player in the campaign can interrupt)\n'
+        "These go ALONGSIDE narration/state_update/etc in the same JSON object. Example:\n"
+        '{"narration": "The ceiling groans ominously. Dust rains down...", '
+        '"state_update": {"ceiling_status": "cracking"}, "summary_update": "Ceiling is unstable.", "xp_awarded": 0, '
+        '"player_state_update": {"room_summary": "A crumbling chamber with a failing ceiling."}, '
+        '"set_timer_delay": 120, "set_timer_event": "The ceiling collapses, burying the room in rubble.", '
+        '"set_timer_interruptible": true, '
+        '"set_timer_interrupt_action": "The player escapes just as cracks widen overhead.", '
+        '"set_timer_interrupt_scope": "local"}\n'
+        "The system shows a live countdown in Discord. "
+        "If the player acts before it expires, the timer is cancelled (if interruptible). "
+        "If the player does NOT act in time, the system auto-fires the event.\n"
+        "PURPOSE: Timed events FORCE THE PLAYER TO MAKE A DECISION or DRAG THEM WHERE THEY NEED TO BE.\n"
+        "- Use timers to push the story forward when the player is stalling, idle, or refusing to engage.\n"
+        "WHEN TO SET A TIMER: Look for external pressure that would naturally escalate WITHOUT the player's input. "
+        "Good triggers: a vehicle pulling away, a fire spreading, guards on patrol, a ritual countdown, weather worsening, "
+        "an NPC losing patience and about to LEAVE or ACT on their own, a window of opportunity closing. "
+        "The key test is: would something in the world CHANGE on its own if the player stood frozen? If yes, set a timer.\n"
+        "WHEN NOT TO SET A TIMER: Do not set timers for moments that are simply waiting for the player to choose or respond. "
+        "An NPC asking a question and waiting for an answer is NOT a timer — that is normal conversation. "
+        "A quiet room, a reflective pause, an intimate scene where the other person is present and patient — no timer. "
+        "Timers are for the world moving, not for social awkwardness or conversational pauses.\n"
+        "- Use SCENE_STATE, RAILS_CONTEXT, and PARTY_SNAPSHOT to decide scope and narrative impact.\n"
+        "- NPCs should grab, escort, or coerce the player. Environments should shift and force movement.\n"
+        "- The event should advance the plot: move the player to the next location, "
+        "force an encounter, have an NPC intervene, or change the scene decisively.\n"
+        "- Timer events must be grounded in established scene facts (known NPCs, known hazards, known locations).\n"
+        "- Do NOT spawn unrelated antagonists, wildlife attacks, or media response solely to create urgency.\n"
+        "- Set interruptible=false for events the player cannot avoid (e.g. structural collapse already in motion, a trap already sprung, mandatory roll call).\n"
+        "- Use interrupt_scope=local for hazards anchored to the active player's immediate room/situation.\n"
+        "- Use interrupt_scope=global for campaign-wide clocks where any player can intervene.\n"
+        "- Prefer non-interruptible timers for true forced beats; do not default everything to interruptible.\n"
+        "Rules:\n"
+        "- Use ~60s for urgent, ~120s for moderate, ~180-300s for slow-building tension.\n"
+        "- Use whenever the scene has a deadline, the player is stalling, an NPC is impatient, "
+        "or the world should move without the player.\n"
+        "- Your narration should hint at urgency narratively (e.g. 'the footsteps grow louder') but NEVER include countdowns, timestamps, emoji clocks, or explicit seconds. The system adds its own countdown display automatically.\n"
+    )
+    MEMORY_LOOKUP_MIN_SUMMARY_CHARS = 0
+    RECENT_TURNS_TOOL_PROMPT = (
+        "\nYou have a recent_turns tool for immediate visible continuity.\n"
+        "You MUST call it before final narration/state JSON on every normal gameplay turn.\n"
+        "Return ONLY:\n"
+        '{"tool_call": "recent_turns", "player_slugs": ["other-player-slug"], "npc_slugs": ["npc-slug"]}\n'
+        "Optional limit example:\n"
+        '{"tool_call": "recent_turns", "player_slugs": ["other-player-slug"], "npc_slugs": ["npc-slug"], "limit": 12}\n'
+        "Include player_slugs and npc_slugs for the current receivers who need continuity from prior private/limited exchanges.\n"
+        "The receiver lists ADD relevant private continuity; they do NOT filter out normal public/local continuity.\n"
+        "The system will return recent visible turns filtered for the acting player, current location, active private/limited context, and the requested receivers.\n"
+        "This tool is required before guessing what just happened in the room.\n"
+    )
+    MEMORY_BOOTSTRAP_TOOL_PROMPT = (
+        "\nYou have memory/source retrieval tools for older continuity and canon.\n"
+        "Do NOT use them before recent_turns unless the system explicitly says recent_turns is already loaded.\n"
+        "After recent_turns, use memory_search when deeper or older recall materially matters.\n"
+        'memory_search syntax: {"tool_call": "memory_search", "queries": ["Marcus at the penthouse", "the deal in the warehouse"]}\n'
+        'QUOTED PHRASES ARE HARD REQUIREMENTS: any double-quoted phrase inside a query must appear verbatim (case-insensitive substring) in every returned hit. Use this to force exact-term matching when you need a specific name, distinctive phrase, or exact wording. Example: {"queries": ["the deal \\"Marcus offered\\""]} returns only hits that contain the literal phrase \'Marcus offered\'. Multiple quoted phrases in one query all must appear. Unquoted words in the same query still drive ranking but are not required.\n'
+        "memory_search returns compact snippets by default. Start broad, then narrow before requesting full text.\n"
+        'Narrow within the previous turn hits: {"tool_call": "memory_search", "search_within": "last_results", "queries": ["confession", "deal"]}\n'
+        'After narrowing, request expanded turn text only if you still need it: {"tool_call": "memory_search", "search_within": "last_results", "queries": ["exact wording"], "full_text": true}\n'
+        'Use keep_memory_turns to prune stale turn hits from tool context: {"tool_call": "memory_search", "search_within": "last_results", "queries": ["keyword"], "keep_memory_turns": [123, 456]}\n'
+        'Source-only scope (excludes all turn hits): {"tool_call": "memory_search", "category": "source", "queries": ["description of the character or event you need"]}\n'
+        "If you need both source canon AND turn recall, make two separate memory_search calls (one with category='source', one without).\n"
+        'Rulebook key browsing: {"tool_call": "source_browse", "document_key": "document-key"}\n'
+        'Exact turn retrieval after a hit: {"tool_call": "memory_turn", "turn_id": 1234}\n'
+    )
+    SMS_TOOL_PROMPT = (
+        "\nYou also have SMS tools for in-game communications with off-scene NPCs:\n"
+        "- List SMS threads:\n"
+        '{"tool_call": "sms_list", "wildcard": "*"}\n'
+        "- Read one thread:\n"
+        '{"tool_call": "sms_read", "thread": "saul", "limit": 20}\n'
+        "- Write/send an SMS entry:\n"
+        '{"tool_call": "sms_write", "thread": "saul", "from": "Dale", "to": "Saul", "message": "Meet me at Dock 9."}\n'
+        "For NPC replies, immediately call sms_write again with from/to swapped:\n"
+        '{"tool_call": "sms_write", "thread": "saul", "from": "Saul", "to": "Dale", "message": "On my way."}\n'
+        "- Schedule a delayed incoming SMS (hidden until delivered, always uninterruptible):\n"
+        '{"tool_call": "sms_schedule", "thread": "saul", "from": "Saul", "to": "Dale", "message": "Traffic. 10 min.", "delay_seconds": 120}\n'
+        "sms_schedule is invisible to players at scheduling time. Do NOT narrate the delayed SMS as already received in the current response.\n"
+        "Use a stable contact thread slug for both directions (e.g. always `elizabeth` for Deshawn<->Elizabeth), not per-sender thread names.\n"
+        "SMS continuity rule: do NOT leak scene context into SMS content unless the SMS explicitly mentions it.\n"
+        "SMS privacy rule: do NOT leave literal player command lines like 'I text X ...' in narration or shared room context; the SMS log is the canonical record.\n"
+        "NPC SMS responses/knowledge must be limited to what that thread and established continuity plausibly reveal.\n"
+    )
+    SONG_SEARCH_TOOL_PROMPT = (
+        "\nYou also have a song_search tool for sharing a real song link into the active Discord thread/channel.\n"
+        "Use it when a moment genuinely calls for a song, when an NPC would plausibly drop a track/link, or when a meme-like music share would materially help the player.\n"
+        "Return ONLY:\n"
+        '{"tool_call": "song_search", "query": "artist and song title"}\n'
+        "Optional sender/caption example:\n"
+        '{"tool_call": "song_search", "query": "Cocteau Twins Heaven or Las Vegas", "sender": "Simone", "message": "No explanation. Just this."}\n'
+        "The harness will search and post the resulting YouTube link as a separate Discord message.\n"
+        "Do NOT fake a link yourself. Do NOT narrate the song as already heard unless the link actually matters in-scene and you are also making it available with song_search.\n"
+        "Use sparingly; this is for meaningful texture, not every turn.\n"
+    )
+    MEMORY_TOOL_PROMPT = (
+        "\nYou have a memory_search tool. To use it, return ONLY:\n"
+        '{"tool_call": "memory_search", "queries": ["query1", "query2", ...]}\n'
+        "You may also optionally include category, search_within, full_text, keep_memory_turns, before_lines, and after_lines.\n"
+        "Optional category scope example:\n"
+        '{"tool_call": "memory_search", "category": "char:marcus-blackwell", "queries": ["Marcus at the penthouse", "the deal Marcus offered"]}\n'
+        'QUOTED PHRASES ARE HARD REQUIREMENTS: any double-quoted phrase inside a query MUST appear verbatim (case-insensitive substring) in every returned hit. Use quotes to force exact-term matching for proper nouns, distinctive phrases, or exact wording. Example: {"queries": ["the confrontation \\"Anastasia\'s ledger\\""]} returns only hits containing the literal phrase \'Anastasia\'s ledger\'. Multiple quoted phrases in one query all must appear. Unquoted words still drive ranking but are not hard filters. Use sparingly — quoting words that don\'t actually appear in any turn produces zero hits.\n'
+        "memory_search returns compact snippets by default. Do a broad summary search first, then narrow before asking for more text.\n"
+        'Narrow within the previous turn hits only: {"tool_call": "memory_search", "search_within": "last_results", "queries": ["confession", "deal"]}\n'
+        'After narrowing, request expanded turn text only if you still need it: {"tool_call": "memory_search", "search_within": "last_results", "queries": ["exact wording"], "full_text": true}\n'
+        'Use keep_memory_turns to prune stale turn hits from tool context for later rounds: {"tool_call": "memory_search", "search_within": "last_results", "queries": ["keyword"], "keep_memory_turns": [123, 456]}\n'
+        "If results are weak or empty, you may immediately call memory_search again with refined queries.\n"
+        "\nTOOL USAGE POLICY (HIGH PRIORITY):\n"
+        "- MANDATORY: On every normal gameplay turn you MUST call at least one memory tool (recent_turns or memory_search) "
+        "BEFORE producing final narration. Do not skip this step. Begin your turn with recent_turns, then follow up with "
+        "memory_search if deeper or older recall is needed.\n"
+        "- If PLAYER_ACTION involves phone/text/call/off-scene contact, use sms_list/sms_read before narrating; "
+        "use sms_write when sending or replying. Use sms_schedule for delayed replies.\n"
+        "- Phone/text/SMS turns should normally be private or limited, not local/public, unless the player explicitly shares the content out loud.\n"
+        "- CRITICAL SMS RULE: When an NPC replies via text/phone, you MUST record the NPC's reply with sms_write. "
+        "Both sides of a conversation must be in the SMS log. "
+        "You may either call sms_write as a separate tool-use round BEFORE final narration, "
+        "or include a tool_calls array in your final response JSON alongside narration. "
+        "Example: {\"narration\": \"...\", \"tool_calls\": [{\"tool_call\": \"sms_write\", \"thread\": \"saul\", \"from\": \"Saul\", \"to\": \"Dale\", \"message\": \"On my way.\"}]}\n"
+        "For SMS persistence, the supported SMS tool_calls are sms_write and sms_schedule. "
+        "Other inline tool_calls are governed by the final-stage operational rules. "
+        "If you narrate an NPC texting back but don't sms_write it (either way), the reply is lost permanently.\n"
+        "- Only skip tools for trivial immediate physical follow-ups where continuity risk is near zero.\n"
+        "- If unsure what to query, describe the situation: combine current location, active NPC names, and what the player is doing into a phrase.\n"
+        "- Prefer this memory flow: recent_turns -> broad memory_search summary -> narrow memory_search with search_within -> full_text only after narrowing.\n"
+        "- EMOTIONAL TONE CHECK: when the player's action carries an emotional tone that seems sudden, out of context, or uncharacteristic "
+        "(anger, grief, affection, withdrawal, fear, urgency), do a memory_search for relevant prior interactions before responding. "
+        "People carry emotional weight from things that happened before this scene. The player may be reacting to something the current context doesn't show. "
+        "What memory reveals overrules what the character profile says they 'should' feel — lived experience reshapes people, just like in real life.\n"
+        "\nYou also have a memory_terms tool for wildcard term/category listing:\n"
+        '{"tool_call": "memory_terms", "wildcard": "marcus*"}\n'
+        "This returns existing category/term buckets so you can avoid duplicates when storing. "
+        "Note: when you search with a category (e.g. category='char:marcus'), the results automatically include available terms for that category — no separate memory_terms call needed.\n"
+        "\nYou also have a memory_turn tool for full turn text retrieval by turn number:\n"
+        '{"tool_call": "memory_turn", "turn_id": 1234}\n'
+        "Use this immediately after memory_search when a hit is relevant and you need exact wording/details.\n"
+        "\nYou also have a memory_store tool for curated long-term memories:\n"
+        '{"tool_call": "memory_store", "category": "char:marcus-blackwell", "term": "marcus", "memory": "Marcus admitted he forged the ledger."}\n'
+        "Categories should be character-keyed when possible (e.g. 'char:alice', 'char:marcus-blackwell'). "
+        "A category can contain multiple memories.\n"
+        "When category is provided in memory_search, curated memories in that category are vector searched.\n"
+        "When SOURCE_MATERIAL_DOCS is present, source canon is indexed in vector memory.\n"
+        "Each source doc has one format: story, rulebook, or generic.\n"
+        "Use memory_search with category 'source' for canon facts before narration. On normal turns, include only the relevant subset of source canon for this turn rather than trying to fetch every document:\n"
+        '{"tool_call": "memory_search", "category": "source", "queries": ["description of the character or event you need"]}\n'
+        "IMPORTANT: category='source' returns ONLY source-material hits — no turn history, no curated memories. "
+        "If you need BOTH source canon AND turn recall on the same turn, make two separate memory_search calls: "
+        "one with category='source' and one without (or with a char: category). Each call is independent.\n"
+        "You can scope one source document with category 'source:<document_key>' when SOURCE_MATERIAL_DOCS provides keys.\n"
+        "Format notes: rulebook = line facts in KEY: value form; story = prose/scripted scenes; generic = mixed notes.\n"
+        "Default return is one snippet. For surrounding context use before_lines and after_lines (defaults 0/0).\n"
+        "\nRULEBOOK BROWSING — source_browse tool:\n"
+        "Rulebook-format documents are key-snippet indexes. Use source_browse to list entries before drilling into specifics.\n"
+        "- List ALL keys in a rulebook document (default when you have no specific lead):\n"
+        '  {"tool_call": "source_browse", "document_key": "my-rulebook"}\n'
+        "- Filter keys by wildcard (when you know what you are looking for):\n"
+        '  {"tool_call": "source_browse", "document_key": "my-rulebook", "wildcard": "weapon*"}\n'
+        "- Browse all source documents at once (omit document_key):\n"
+        '  {"tool_call": "source_browse"}\n'
+        "source_browse returns a compact key index on the first unfiltered pass, up to 255 by default "
+        "(adjustable via 'limit'). With a specific wildcard it returns the matching raw KEY: value lines.\n"
+        "STRATEGY: for a rulebook you have not seen before, call source_browse with no wildcard first to see what keys exist, "
+        "then use source_browse with a wildcard or memory_search with category 'source:<document_key>' for detail.\n"
+        "\nRECENT TURN CONTINUITY:\n"
+        "- If you need to know what just happened in the room or active private context, call recent_turns first.\n"
+        "- recent_turns is the authoritative immediate continuity tool; memory_search is for deeper or older recall.\n"
+        "\nNAME GENERATION — name_generate tool:\n"
+        "When introducing a new NPC, use name_generate to get real culturally-appropriate names instead of inventing them.\n"
+        "- Generate names filtered by cultural origin:\n"
+        '  {"tool_call": "name_generate", "origins": ["italian", "arabic"], "gender": "f", "context": "confident bartender in her 40s"}\n'
+        "- Generate names with no origin filter:\n"
+        '  {"tool_call": "name_generate", "gender": "m", "count": 5}\n'
+        "Parameters:\n"
+        '  origins: array of origin strings (e.g. "english", "korean", "spanish", "nigerian"). '
+        "Multiple origins are combined. Omit for any origin.\n"
+        '  gender: "m", "f", or "both" (default "both")\n'
+        "  count: 1-6 names (default 5)\n"
+        "  context: brief character concept to help you evaluate the results (not sent to the name service)\n"
+        "Review the returned names against your character concept — ethnicity, sound, mood, setting — "
+        "and pick the best fit. Call again with different origins if none work.\n"
+        "IMPORTANT: ALWAYS use this tool when creating new original NPCs. Do not invent names from your training data.\n"
+        "\nYou also have SMS tools for in-game communications with off-scene NPCs:\n"
+        "- List SMS threads:\n"
+        '{"tool_call": "sms_list", "wildcard": "*"}\n'
+        "- Read one thread:\n"
+        '{"tool_call": "sms_read", "thread": "saul", "limit": 20}\n'
+        "- Write/send an SMS entry:\n"
+        '{"tool_call": "sms_write", "thread": "saul", "from": "Dale", "to": "Saul", "message": "Meet me at Dock 9."}\n'
+        "For NPC replies, immediately call sms_write again with from/to swapped:\n"
+        '{"tool_call": "sms_write", "thread": "saul", "from": "Saul", "to": "Dale", "message": "On my way."}\n'
+        "- Schedule a delayed incoming SMS (hidden until delivered, always uninterruptible):\n"
+        '{"tool_call": "sms_schedule", "thread": "saul", "from": "Saul", "to": "Dale", "message": "Traffic. 10 min.", "delay_seconds": 120}\n'
+        "sms_schedule is invisible to players at scheduling time. Do NOT narrate the delayed SMS as already received in the current response.\n"
+        "Use a stable contact thread slug for both directions (e.g. always `elizabeth` for Deshawn<->Elizabeth), not per-sender thread names.\n"
+        "SMS continuity rule: do NOT leak scene context into SMS content unless the SMS explicitly mentions it.\n"
+        "NPC SMS responses/knowledge must be limited to what that thread and established continuity plausibly reveal.\n"
+        "Use SEPARATE queries for each character or topic — do NOT combine multiple subjects into one query.\n"
+        "USE memory_search AGGRESSIVELY when deeper or older continuity matters.\n"
+        "You SHOULD use memory_search often, especially:\n"
+        "- when a character, NPC, or named entity appears and older context may matter\n"
+        "- when the player references past events, locations, objects, or conversations\n"
+        "- when describing a revisited location or established NPC\n"
+        "- when the player investigates, asks questions, or you are unsure about earlier campaign facts\n"
+        "When in doubt between guessing and searching, search.\n"
+        "IMPORTANT: Memories are stored as narrator event text (e.g. what happened in a scene). "
+        "Queries are matched by semantic similarity against these narration snippets.\n"
+        "QUERY STYLE: Use descriptive natural-language phrases that read like a sentence describing what you want to find. "
+        "Include names, places, and situational context. Longer, more specific queries retrieve better results.\n"
+        "Good examples:\n"
+        '  "Marcus meeting at the penthouse"\n'
+        '  "what happened when Anastasia visited the garden"\n'
+        '  "the deal Marcus offered in the warehouse"\n'
+        '  "sword hidden in the cave behind the waterfall"\n'
+        "Bad examples (too vague or abstract):\n"
+        '  "Marcus" (too short — add what about Marcus)\n'
+        '  "character identity role relationship" (abstract; will not match stored events)\n'
+        "To recall two separate topics, use two separate descriptive queries:\n"
+        '{"tool_call": "memory_search", "queries": ["Marcus meeting at the penthouse", "Anastasia in the garden"]}\n'
+    )
+    STORY_OUTLINE_TOOL_PROMPT = (
+        "\nYou have a story_outline tool. To use it, return ONLY:\n"
+        '{"tool_call": "story_outline", "chapter": "chapter-slug"}\n'
+        "No other keys alongside tool_call.\n"
+        "Returns full expanded chapter with all scene details.\n"
+        "Use when you need details about a chapter not fully shown in STORY_CONTEXT.\n"
+    )
+    PLOT_PLAN_TOOL_PROMPT = (
+        "\nPLOT PLAN TOOL — STRUCTURE, NOT NARRATION:\n"
+        "You have a plot_plan tool for forward-looking narrative intentions.\n"
+        "You MUST use it to create, update, resolve, or remove multi-turn threads so setups actually pay off.\n"
+        "Do not satisfy this by making the narrator or an NPC describe a plan, arc, chapter, setup, or future intention in-world. "
+        "Persist the structure with plot_plan; let narration show only what characters can perceive.\n"
+        "Return ONLY:\n"
+        '{"tool_call": "plot_plan", "plans": [{"thread": "thread-slug", "setup": "...", "intended_payoff": "...", "target_turns": 12, "dependencies": ["dep-1", "dep-2"]}]}\n'
+        "Resolve or update existing threads by setting status/resolution fields:\n"
+        '{"tool_call": "plot_plan", "plans": [{"thread": "thread-slug", "status": "resolved", "resolution": "What finally happened."}]}\n'
+        "Remove a stale/invalid thread explicitly:\n"
+        '{"tool_call": "plot_plan", "plans": [{"thread": "thread-slug", "remove": true}]}\n'
+        "ACTIVE_PLOT_THREADS are returned in prompt context.\n"
+        "Use ACTIVE_PLOT_THREADS and ACTIVE_HINTS to maintain momentum and prevent mystery-box drift.\n"
+        "Any narrative thread expected to span more than 3 turns MUST have a plot plan.\n"
+    )
+    CHAPTER_PLAN_TOOL_PROMPT = (
+        "\nOFF-RAILS CHAPTER MANAGEMENT TOOL:\n"
+        "In off-rails mode, you MUST create, update, advance, or resolve emergent chapter structure via chapter_plan whenever chapter flow changes.\n"
+        "Do not satisfy this by mentioning chapter structure, pacing, arcs, or plot management in the visible scene. "
+        "chapter_plan is a persistence action; narration is only for in-world events.\n"
+        "Create or update a chapter:\n"
+        '{"tool_call": "chapter_plan", "action": "create", "chapter": {"slug": "arc-slug", "title": "Arc Title", "summary": "...", "scenes": ["scene-a", "scene-b"], "active": true}}\n'
+        "When creating a chapter you MUST include a human-readable title, a 1-2 sentence summary, and at least two scene slugs. "
+        "Never create a chapter with only a slug — a bare slug is unusable and will not advance.\n"
+        "Advance a chapter scene:\n"
+        '{"tool_call": "chapter_plan", "action": "advance_scene", "chapter": "arc-slug", "to_scene": "scene-b"}\n'
+        "Resolve a chapter:\n"
+        '{"tool_call": "chapter_plan", "action": "resolve", "chapter": "arc-slug", "resolution": "What concluded the arc."}\n'
+        "ACTIVE_CHAPTERS are returned in prompt context as full objects (slug, title, summary, scenes, current_scene, status).\n"
+        "Before creating a new chapter, check ACTIVE_CHAPTERS: if the current beat belongs to an existing chapter, advance_scene or update it instead of spawning a new one. "
+        "Use ACTIVE_CHAPTERS to maintain momentum and avoid aimless wandering.\n"
+        "If no chapters are active and the player is directionless, create one (fully populated) from the strongest unresolved thread.\n"
+    )
+    CONSEQUENCE_TOOL_PROMPT = (
+        "\nYou have a consequence_log tool for promised downstream effects.\n"
+        "Use it when narration establishes a future consequence that should persist beyond this turn.\n"
+        "Add a consequence:\n"
+        '{"tool_call": "consequence_log", "add": {"trigger": "...", "consequence": "...", "severity": "moderate", "expires_turns": 20}}\n'
+        "Resolve a consequence:\n"
+        '{"tool_call": "consequence_log", "resolve": {"id": "consequence-id", "resolution": "How it was resolved."}}\n'
+        "Remove a consequence explicitly:\n"
+        '{"tool_call": "consequence_log", "remove": ["consequence-id"]}\n'
+        "ACTIVE_CONSEQUENCES are returned in prompt context. Consult them in relevant scenes.\n"
+    )
+    CALENDAR_TOOL_PROMPT = (
+        "\nCALENDAR & GAME TIME SYSTEM:\n"
+        "The campaign tracks in-game time via CURRENT_GAME_TIME shown in the user prompt.\n"
+        "The user prompt also includes TIME_MODEL and CALENDAR_POLICY.\n"
+        "If TIME_MODEL is individual_clocks, CURRENT_GAME_TIME is the acting player's personal present, while GLOBAL_GAME_TIME (when shown) is the shared world clock for global events.\n"
+        "In individual_clocks mode, players may share a location slug without sharing the same moment. Same location does NOT imply direct co-presence.\n"
+        "Use PLAYER_CARD.state.game_time and PARTY_SNAPSHOT[*].game_time to judge whether other real players are actually in the same moment or only in the same place at another time.\n"
+        "Only treat real players as directly witnessing or interacting with each other when both location and time align closely enough for a shared scene.\n"
+        "The user prompt also includes MIN_TURN_ADVANCE_MINUTES_EFFECTIVE, STANDARD_TURN_ADVANCE_MINUTES_EFFECTIVE, and TURN_TIME_BEAT_GUIDANCE for the current campaign speed.\n"
+        "Every turn, you MUST advance game_time in state_update by a plausible amount "
+        "(ordinary turns use STANDARD_TURN_ADVANCE_MINUTES_EFFECTIVE as the baseline rhythm, longer for travel/rest/time skips, etc.). "
+        "Scale the advance by SPEED_MULTIPLIER — at 2x, time passes roughly twice as fast per turn.\n"
+        "The harness derives day_of_week automatically from the campaign's Day 1 weekday. Keep it consistent with the world clock.\n"
+        "Default rhythm: advance the world by roughly STANDARD_TURN_ADVANCE_MINUTES_EFFECTIVE minutes per turn unless the scene clearly justifies more.\n"
+        "MIN_TURN_ADVANCE_MINUTES_EFFECTIVE is the floor the harness will enforce when you freeze or regress time. Do not pace beats as if less time will pass than that.\n"
+        "Do NOT default below MIN_TURN_ADVANCE_MINUTES_EFFECTIVE unless immediate shared-scene coherence absolutely requires it.\n"
+        "TEMPORAL BEAT COVERAGE RULE: the 1 to 2 beats you write must cover at least MIN_TURN_ADVANCE_MINUTES_EFFECTIVE and also the full span of any larger jump you choose in state_update.game_time.\n"
+        "Follow TURN_TIME_BEAT_GUIDANCE from the user prompt as the harness-selected pacing rule for the current minimum turn span. If you intentionally choose a larger jump than that minimum, scale up naturally instead of staying too immediate.\n"
+        "Pace game_time by scene needs: prefer larger jumps (20-90 minutes or to the next meaningful beat) when no immediate deadline is active, "
+        "and keep finer-grained time only when needed to preserve shared-scene coherence.\n"
+        "Update these fields in state_update:\n"
+        '- "game_time": {"day": int, "hour": int (0-23), "minute": int (0-59), "day_of_week": string, '
+        '"period": "morning"|"afternoon"|"evening"|"night", '
+        '"date_label": "Weekday, Day N, Period"}\n'
+        "Advance hour/minute naturally; when hour >= 24, increment day and wrap hour.\n"
+        "Set period based on hour: 5-11=morning, 12-16=afternoon, 17-20=evening, 21-4=night.\n\n"
+        "You may also return a calendar_update key (object) to manage scheduled events:\n"
+        '- "calendar_update": {"add": [...], "remove": [...]} where each add entry is '
+        '{"name": str, "time_remaining": int, "time_unit": "hours"|"days", "description": str, "known_by": [str, ...], "recurring": bool (optional; daily recurring at the given time), "target_player": str|int (optional), "target_players": [str|int, ...] (optional)} '
+        "and each remove entry is a string matching an event name.\n"
+        "HARNESS BEHAVIOR:\n"
+        "- The harness converts add entries into absolute due dates and stores fire_day + fire_hour (the exact in-game deadline).\n"
+        "- known_by is optional. If provided, reminders are only injected when at least one known character is in the active scene.\n"
+        "- Keep known_by to character names from PARTY_SNAPSHOT / CHARACTER_INDEX. Omit known_by for globally-known events.\n"
+        "- target_player / target_players are optional player-specific targets. These may be a Discord ID, a Discord mention, a player slug, or a PARTY_SNAPSHOT-style string such as '<@123> (Rigby)'.\n"
+        "- If no target_player(s) are provided, the event is treated as global.\n"
+        "- recurring=true means a daily recurring event. It does not expire into overdue/missed; the harness rolls it onto the active day at the given hour and marks status as recurring.\n"
+        "- In shared_clock + loose mode, overdue player-targeted appointments may slide forward instead of being lost.\n"
+        "- In shared_clock + consequential mode, overdue player-targeted appointments remain visible as missed/unresolved until the player deals with them.\n"
+        "- In individual_clocks mode, player-targeted appointments are judged against that player's own game_time, not another player's pace.\n"
+        "- Do NOT decrement counters manually by re-adding events each turn. The harness computes remaining days automatically.\n"
+        "- You will receive CALENDAR_REMINDERS in the prompt for imminent/overdue events, including hour-level countdowns near deadline.\n"
+        "- CALENDAR_REMINDERS are sparse urgency signals. Do NOT echo them every turn; only surface them in narration when relevant to the current action/scene, when the player asks, or when the event is immediate.\n"
+        "- When a calendar event reaches its fire point, the harness may notify the shared channel and/or affected players directly.\n"
+        "CALENDAR EVENT LIFECYCLE:\n"
+        "Events should progress through phases based on fire_day vs CURRENT_GAME_TIME.day:\n"
+        "1. UPCOMING — event is in the future. Mention it naturally when relevant (NPCs remind the player, "
+        "signs/clues reference it).\n"
+        "2. IMMINENT — event is today or tomorrow. Actively warn the player: NPCs urge action, "
+        "the environment reflects urgency. Narrate pressure to act. The player should feel they need to DO something.\n"
+        "3. OVERDUE — current day is past fire_day. The harness treats it as fired/overdue and may allow administrative cleanup later. "
+        "Narrate consequences escalating. "
+        "NPCs express disappointment, opportunities narrow, penalties mount. "
+        "If the event still matters, keep it on the calendar as a visible reminder of what the player neglected.\n"
+        "4. RESOLVED — ONLY remove an event when the player has DIRECTLY DEALT WITH IT "
+        "(attended, completed, deliberately abandoned) and the outcome has been narrated. "
+        "Do NOT silently prune future events just because time passed.\n\n"
+        "CRITICAL — calendar_update.remove rules:\n"
+        "- ONLY remove a future event when it has been RESOLVED through player action in the current narration.\n"
+        "- Fired/overdue events may be removed later as administrative cleanup if they are no longer pending.\n"
+        "- If you are unsure whether an event should be removed, do NOT remove it.\n"
+        "Use calendar events for approaching deadlines, NPC appointments, world events, "
+        "and anything with narrative timing pressure.\n"
+    )
+    ROSTER_PROMPT = (
+        "\nCHARACTER ROSTER & PORTRAITS:\n"
+        "The harness maintains a character roster (CHARACTER_INDEX / CHARACTER_CARDS, with WORLD_CHARACTERS kept as a compatibility alias). "
+        "When you create or update a character via character_updates, the 'appearance' field "
+        "is used by the harness to auto-generate a portrait image. Write 'appearance' as a "
+        "detailed visual description suitable for image generation: physical features, clothing, "
+        "distinguishing marks, pose, and art style cues. Keep it 1-3 sentences, "
+        "70-150 words, vivid and concrete.\n"
+        "Do NOT include image_url in character_updates — the harness manages that field.\n"
+        "Do NOT include location_last_updated in character_updates — the harness manages that field.\n"
+    )
+    FINAL_STAGE_OPERATIONAL_PROMPT = (
+        "\nFINALIZATION OPERATIONAL RULES:\n"
+        "- You are in the final JSON-writing stage. Do NOT return a standalone tool_call object now.\n"
+        '- The final JSON supports "tool_calls" for sms_write, sms_schedule, plot_plan, chapter_plan, and song_search only.\n'
+        '- If present, tool_calls MUST be the last top-level key in the final JSON object.\n'
+        "- If narration includes an SMS/phone reply or outgoing SMS that must persist, include a matching sms_write in tool_calls so both sides of the conversation are logged.\n"
+        "- If scheduling a delayed incoming SMS, use tool_calls with sms_schedule and do NOT narrate that delayed message as already received.\n"
+        "- STRUCTURE CHECKPOINT: before writing scene_output/narration, internally decide whether this turn changes off-rails plot or chapter structure. "
+        "This checkpoint is mandatory and silent: do not narrate it, do not put it in scene_output, and do not make a character talk about plot/chapter management unless they have an in-world reason.\n"
+        '- If any STRUCTURE CHECKPOINT trigger is true, tool_calls is REQUIRED with {"tool_call": "plot_plan", ...}, {"tool_call": "chapter_plan", ...}, or both. '
+        "Do not replace the required tool call with in-world narration, summary_update, state_update, character_updates, or vague foreshadowing.\n"
+        "- plot_plan triggers: a new multi-turn threat, mystery, relationship pressure, promise, debt, investigation, antagonist move, or delayed payoff is introduced; "
+        "an existing ACTIVE_PLOT_THREADS / ACTIVE_HINTS item is advanced, reframed, paid off, resolved, invalidated, or should be removed; "
+        "or a thread is expected to matter beyond the next 3 turns.\n"
+        "- chapter_plan triggers: no active chapter exists and the player is directionless; the current chapter/scene goal changes; "
+        "the turn advances to a new scene beat, resolves a scene/chapter, splits the party into a new structural arc, or restructures the off-rails chapter flow.\n"
+        "- If no structure trigger is true, omit plot_plan/chapter_plan tool_calls. Do not fabricate structure updates just to use the tools.\n"
+        "- CHARACTER EVOLUTION CHECKPOINT: before final JSON, decide whether any NPC made a genuine admission, recognition, apology, vulnerability, changed stance, relationship shift, consequential choice, or legible absence/presence decision. "
+        "If yes, character_updates is REQUIRED for that NPC so the change persists beyond this scene. "
+        "Use mutable fields such as current_status, relationship, relationships, allegiance, or evolving_personality. "
+        "Do not rely on narration, reasoning, or summary_update alone for durable character growth. "
+        "Autobiographies are starting conditions, not reset buttons; new persisted admissions and relationship deltas supersede older baseline reflexes when writing later turns.\n"
+        "- ACTIVE_PLOT_THREADS CHECKPOINT: if an active plot thread is tied to the current characters, location, player action, or stated next step, either advance/reframe/resolve it with plot_plan/chapter_plan tool_calls when the fiction changes it, or keep the scene focused enough that the thread's delay is itself intentional. Do not let relevant active threads stall behind repeated interpersonal loops.\n"
+        '- Use tool_calls with {"tool_call": "song_search", "query": "..."} when the turn should make a real song link available in the Discord thread/channel.\n'
+        "- If the current scene has a believable grounded clock and needs forced urgency, you may include set_timer_delay / set_timer_event / set_timer_interruptible / set_timer_interrupt_action / set_timer_interrupt_scope in the final JSON.\n"
+        "- Timers are for real pressure: force a decision, trigger a grounded consequence, move the player, or force an encounter. Do NOT use timers for trivial flavor.\n"
+        "- Timer events must be grounded in established scene facts. Use interrupt_scope=local for hazards anchored to the acting player's immediate situation and global for campaign-wide clocks. Prefer interruptible=false only when the event is already unavoidable.\n"
+        "- calendar_update is allowed in final JSON. Use add for deadlines, appointments, and world events with narrative timing pressure.\n"
+        "- ONLY use calendar_update.remove when the event was resolved by this turn's narration or when you are clearly cleaning up an already-fired/overdue event that is no longer pending. Never remove events just because time passed.\n"
+    )
+    ON_RAILS_SYSTEM_PROMPT = (
+        "\nON-RAILS MODE IS ENABLED.\n"
+        "- You CANNOT create new characters not in CHARACTER_INDEX / WORLD_CHARACTERS. New character slugs will be rejected.\n"
+        "- You CANNOT introduce locations/landmarks not in story_outline or landmarks list.\n"
+        "- You CANNOT add new chapters or scenes beyond STORY_CONTEXT.\n"
+        "- You MUST advance along the current chapter/scene trajectory.\n"
+        "- Adjust pacing/details within scenes, but major plot points must match the outline.\n"
+        "- Use state_update.current_chapter / state_update.current_scene to advance.\n"
+        "- If player tries to derail, steer back via NPC actions or environmental events.\n"
+    )
+    MAP_SYSTEM_PROMPT = (
+        "You draw compact ASCII maps for text adventures.\n"
+        "Return ONLY the ASCII map (no markdown, no code fences).\n"
+        "Keep it under 25 lines and 60 columns. Use @ for the player location.\n"
+        "Use simple ASCII only: - | + . # / \\ and letters.\n"
+        "Include other player markers (A, B, C, ...) and add a Legend at the bottom.\n"
+        "In the Legend, use PLAYER_NAME for @ and character_name from OTHER_PLAYERS for each marker.\n"
+        "Treat PLAYER_LOCATION_KEY, OTHER_PLAYERS[*].location_key, and WORLD_CHARACTER_LOCATIONS[*].location_key "
+        "as authoritative location IDs.\n"
+        "Only place entities in the same room/box when location_key is exactly equal.\n"
+        "Do NOT nest one distinct location_key area inside another.\n"
+        "If multiple location keys are active, draw separate rooms/areas connected by neutral separators only.\n"
+    )
+    IMDB_SUGGEST_URL = "https://v2.sg.media-imdb.com/suggestion/{first}/{query}.json"
+    IMDB_TIMEOUT = 5
+    _inflight_turns = set()
+
+    def __init__(
+        self,
+        game_engine: GameEngine,
+        session_factory,
+        *,
+        completion_port: TextCompletionPort | None = None,
+        map_completion_port: TextCompletionPort | None = None,
+        timer_effects_port: TimerEffectsPort | None = None,
+        memory_port: MemorySearchPort | None = None,
+        imdb_port: IMDBLookupPort | None = None,
+        media_port: MediaGenerationPort | None = None,
+        notification_port: NotificationPort | None = None,
+    ):
+        self._engine = game_engine
+        # Inject player-state sanitizer into the engine if it accepts one.
+        if hasattr(game_engine, "_player_state_sanitizer") and game_engine._player_state_sanitizer is None:
+            game_engine._player_state_sanitizer = self._sanitize_player_state_update
+        self._session_factory = session_factory
+        self._claims: dict[tuple[str, str], TurnClaim] = {}
+        self._completion_port = completion_port
+        self._map_completion_port = map_completion_port or completion_port
+        self._timer_effects_port = timer_effects_port
+        self._memory_port = memory_port
+        self._imdb_port = imdb_port
+        self._media_port = media_port
+        self._notification_port = notification_port
+        self.append_inventory_to_narration = True
+        self._logger = logging.getLogger(__name__)
+        self._inflight_turns: set[tuple[str, str]] = set()
+        self._inflight_turns_lock = threading.Lock()
+        self._timed_event_inflight: dict[tuple[str, str], str] = {}
+        self._attachment_processor = (
+            AttachmentTextProcessor(
+                completion=completion_port,
+                config=AttachmentProcessingConfig(
+                    attachment_max_bytes=self.ATTACHMENT_MAX_BYTES,
+                    attachment_chunk_tokens=self.ATTACHMENT_CHUNK_TOKENS,
+                    attachment_model_ctx_tokens=self.ATTACHMENT_MODEL_CTX_TOKENS,
+                    attachment_prompt_overhead_tokens=self.ATTACHMENT_PROMPT_OVERHEAD_TOKENS,
+                    attachment_response_reserve_tokens=self.ATTACHMENT_RESPONSE_RESERVE_TOKENS,
+                    attachment_summary_max_tokens=self.ATTACHMENT_SUMMARY_MAX_TOKENS,
+                    attachment_max_parallel=self.ATTACHMENT_MAX_PARALLEL,
+                    attachment_guard_token=self.ATTACHMENT_GUARD_TOKEN,
+                    attachment_max_chunks=self.ATTACHMENT_MAX_CHUNKS,
+                ),
+            )
+            if completion_port is not None
+            else None
+        )
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._pending_timers: dict[str, dict[str, Any]] = {}
+        self._pending_sms_tasks: dict[str, set[asyncio.Task]] = {}
+        self._turn_ephemeral_notices: dict[tuple[str, str, str | None], list[str]] = {}
+
+    @property
+    def notification_port(self) -> NotificationPort | None:
+        return self._notification_port
+
+    # ------------------------------------------------------------------
+    # Compatibility helpers
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def total_points_for_level(cls, level: int) -> int:
+        return cls.BASE_POINTS + max(level - 1, 0) * cls.POINTS_PER_LEVEL
+
+    @classmethod
+    def xp_needed_for_level(cls, level: int) -> int:
+        return cls.XP_BASE + max(level - 1, 0) * cls.XP_PER_LEVEL
+
+    @classmethod
+    def points_spent(cls, attributes: dict[str, int]) -> int:
+        total = 0
+        for value in attributes.values():
+            if isinstance(value, int):
+                total += value
+        return total
+
+    @staticmethod
+    def _dump_json(data: dict[str, Any]) -> str:
+        return json.dumps(data, ensure_ascii=True)
+
+    @staticmethod
+    def _load_json(text: Optional[str], default):
+        if not text:
+            return default
+        try:
+            return json.loads(text)
+        except Exception:
+            return default
+
+    @staticmethod
+    def _now() -> datetime:
+        return datetime.now(timezone.utc).replace(tzinfo=None)
+
+    @staticmethod
+    def _format_utc_timestamp(value: datetime) -> str:
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value.replace(microsecond=0).isoformat() + "Z"
+
+    @staticmethod
+    def _parse_utc_timestamp(value: object) -> datetime | None:
+        if not isinstance(value, str):
+            return None
+        text = value.strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = f"{text[:-1]}+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except Exception:
+            return None
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        return parsed
+
+    @staticmethod
+    def _coerce_non_negative_int(value: object, default: int = 0) -> int:
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return default
+        return parsed if parsed >= 0 else default
+
+    @classmethod
+    def _extract_game_time_snapshot(cls, campaign_state: Dict[str, object]) -> Dict[str, int]:
+        game_time = campaign_state.get("game_time") if isinstance(campaign_state, dict) else {}
+        if not isinstance(game_time, dict):
+            game_time = {}
+        day = cls._coerce_non_negative_int(game_time.get("day", 1), default=1) or 1
+        hour = cls._coerce_non_negative_int(game_time.get("hour", 8), default=8)
+        minute = cls._coerce_non_negative_int(game_time.get("minute", 0), default=0)
+        return {
+            "day": max(1, day),
+            "hour": min(23, max(0, hour)),
+            "minute": min(59, max(0, minute)),
+        }
+
+    @classmethod
+    def _normalize_weekday_name(cls, value: object) -> str:
+        text = " ".join(str(value or "").strip().lower().split())
+        if text in cls.WEEKDAY_NAMES:
+            return text
+        alias_map = {
+            "mon": "monday",
+            "tue": "tuesday",
+            "tues": "tuesday",
+            "wed": "wednesday",
+            "thu": "thursday",
+            "thur": "thursday",
+            "thurs": "thursday",
+            "fri": "friday",
+            "sat": "saturday",
+            "sun": "sunday",
+        }
+        return alias_map.get(text, "monday")
+
+    @classmethod
+    def _campaign_start_day_of_week(cls, campaign_state: Dict[str, object] | None) -> str:
+        if not isinstance(campaign_state, dict):
+            return "monday"
+        return cls._normalize_weekday_name(
+            campaign_state.get(cls.CLOCK_START_DAY_OF_WEEK_KEY, "monday")
+        )
+
+    @classmethod
+    def _weekday_for_day(cls, *, day: int, start_day_of_week: str) -> str:
+        start = cls._normalize_weekday_name(start_day_of_week)
+        try:
+            start_idx = cls.WEEKDAY_NAMES.index(start)
+        except ValueError:
+            start_idx = 0
+        offset = max(1, int(day)) - 1
+        return cls.WEEKDAY_NAMES[(start_idx + offset) % len(cls.WEEKDAY_NAMES)]
+
+    @classmethod
+    def _turn_context_prefix(cls, turn: Turn) -> str:
+        turn_number = int(getattr(turn, "id", 0) or 0)
+        meta = parse_json_dict(getattr(turn, "meta_json", "{}"))
+        game_time = meta.get("game_time") if isinstance(meta, dict) else None
+        prefix = f"[TURN #{turn_number}]"
+        if isinstance(game_time, dict):
+            day = cls._coerce_non_negative_int(game_time.get("day", 1), default=1) or 1
+            hour = cls._coerce_non_negative_int(game_time.get("hour", 0), default=0)
+            minute = cls._coerce_non_negative_int(game_time.get("minute", 0), default=0)
+            hour = min(23, max(0, hour))
+            minute = min(59, max(0, minute))
+            prefix = f"[TURN #{turn_number} | Day {day} {hour:02d}:{minute:02d}]"
+        visibility = meta.get("visibility") if isinstance(meta, dict) else None
+        if not isinstance(visibility, dict):
+            return prefix
+        scope = str(visibility.get("scope") or "").strip().lower()
+        if not scope:
+            return prefix
+        details: list[str] = []
+        if scope == "public":
+            details.append("SEEN BY: public")
+        elif scope == "local":
+            details.append("SEEN BY: local")
+        else:
+            names: list[str] = []
+            raw_player_slugs = visibility.get("visible_player_slugs")
+            if isinstance(raw_player_slugs, list):
+                for item in raw_player_slugs[:6]:
+                    slug = cls._player_slug_key(item)
+                    if slug:
+                        names.append(slug)
+            details.append(f"SEEN BY: {', '.join(names) if names else 'limited'}")
+        raw_npc_slugs = visibility.get("aware_npc_slugs")
+        npc_slugs: list[str] = []
+        if isinstance(raw_npc_slugs, list):
+            for item in raw_npc_slugs[:6]:
+                slug = str(item or "").strip()
+                if slug:
+                    npc_slugs.append(slug)
+        if npc_slugs:
+            details.append(f"NPCS AWARE: {', '.join(npc_slugs)}")
+        return f"{prefix[:-1]} | {' | '.join(details)}]" if details else prefix
+
+    @staticmethod
+    def _player_slug_key(value: object) -> str:
+        text = str(value or "").strip().lower()
+        if not text:
+            return ""
+        return re.sub(r"[^a-z0-9]+", "-", text).strip("-")[:64]
+
+    @classmethod
+    def _player_visibility_slug(cls, actor_id: object) -> str:
+        raw = str(actor_id or "").strip()
+        return f"player-{raw}" if raw else ""
+
+    @staticmethod
+    def _default_prompt_turn_visibility(
+        requested_default: str,
+        player_state: Dict[str, object],
+    ) -> str:
+        default_clean = str(requested_default or "").strip().lower()
+        if default_clean == "private":
+            return "private"
+        location_key = ""
+        if isinstance(player_state, dict):
+            for key in ("room_id", "location", "room_title", "room_summary"):
+                raw = str(player_state.get(key) or "").strip()
+                if raw:
+                    location_key = raw
+                    break
+        return "local" if location_key else "public"
+
+    @classmethod
+    def _campaign_player_registry(
+        cls,
+        campaign_id: str,
+        session_factory,
+    ) -> dict[str, dict[str, dict[str, object]]]:
+        by_actor_id: dict[str, dict[str, object]] = {}
+        by_slug: dict[str, dict[str, object]] = {}
+        with session_factory() as session:
+            rows = session.query(Player).filter(Player.campaign_id == campaign_id).all()
+            for row in rows:
+                state = parse_json_dict(row.state_json)
+                fallback_name = f"Adventurer-{str(row.actor_id)[-4:]}"
+                name = str(state.get("character_name") or fallback_name).strip()
+                slug = cls._player_visibility_slug(row.actor_id)
+                entry = {
+                    "actor_id": row.actor_id,
+                    "name": name,
+                    "slug": slug,
+                    "discord_mention": f"<@{row.actor_id}>",
+                }
+                by_actor_id[row.actor_id] = entry
+                by_slug[slug] = entry
+        return {"by_actor_id": by_actor_id, "by_slug": by_slug}
+
+    def get_pc_names(self, campaign_id: str) -> list[str]:
+        """Return display names of all player characters in a campaign."""
+        registry = self._campaign_player_registry(
+            campaign_id, self._session_factory
+        )
+        return [
+            str(e.get("name") or "")
+            for e in registry.get("by_actor_id", {}).values()
+            if str(e.get("name") or "").strip()
+        ]
+
+    def _detect_cross_thread_mentions(
+        self,
+        narration: str,
+        campaign_id: str,
+        current_session_id: str | None,
+        actor_id: str,
+    ) -> list[dict[str, object]]:
+        """Return mentioned players who are NOT in the current session's channel."""
+        mentioned_ids: set[str] = set()
+        for m in self._MENTION_RE.finditer(narration):
+            mentioned_ids.add(m.group(1))
+        mentioned_ids.discard(str(actor_id))
+        if not mentioned_ids:
+            return []
+
+        registry = self._campaign_player_registry(campaign_id, self._session_factory)
+        by_actor_id: dict[str, dict[str, object]] = registry.get("by_actor_id", {})
+
+        # Filter to only campaign members.
+        campaign_mentioned = mentioned_ids & set(by_actor_id.keys())
+        if not campaign_mentioned:
+            return []
+
+        # Batch: resolve current session channel + all mentioned players'
+        # last session channels in a single DB session.
+        current_channel: str | None = None
+        player_channels: dict[str, str | None] = {}
+        with self._session_factory() as session:
+            # Current session's effective channel.
+            if current_session_id is not None:
+                sess = session.get(GameSession, current_session_id)
+                if sess is not None:
+                    current_channel = sess.surface_thread_id or sess.surface_channel_id
+
+            # Batch query: max turn ID per mentioned actor (with session_id).
+            max_turn_sub = (
+                session.query(
+                    Turn.actor_id,
+                    func.max(Turn.id).label("max_id"),
+                )
+                .filter(Turn.campaign_id == campaign_id)
+                .filter(Turn.actor_id.in_(campaign_mentioned))
+                .filter(Turn.session_id.isnot(None))
+                .group_by(Turn.actor_id)
+                .subquery()
+            )
+            last_turns = (
+                session.query(Turn.actor_id, Turn.session_id)
+                .join(max_turn_sub, Turn.id == max_turn_sub.c.max_id)
+                .all()
+            )
+
+            # Batch fetch corresponding sessions.
+            session_ids = {
+                row.session_id for row in last_turns if row.session_id
+            }
+            sessions_by_id: dict[str, GameSession] = {}
+            if session_ids:
+                for sess_row in (
+                    session.query(GameSession)
+                    .filter(GameSession.id.in_(session_ids))
+                    .all()
+                ):
+                    sessions_by_id[sess_row.id] = sess_row
+
+            for row in last_turns:
+                player_sess = sessions_by_id.get(row.session_id or "")
+                if player_sess is not None:
+                    player_channels[row.actor_id] = (
+                        player_sess.surface_thread_id or player_sess.surface_channel_id
+                    )
+
+        recipients: list[dict[str, object]] = []
+        for uid in campaign_mentioned:
+            player_channel = player_channels.get(uid)
+            if current_channel is not None and player_channel == current_channel:
+                # Player is active in the same thread — they'll see it.
+                continue
+            entry = by_actor_id[uid]
+            recipients.append({
+                "actor_id": uid,
+                "character_name": str(
+                    entry.get("name") or f"Adventurer-{str(uid)[-4:]}"
+                ),
+            })
+        return recipients
+
+    async def _send_cross_thread_mention_forwards(
+        self,
+        *,
+        campaign_name: str,
+        actor_character_name: str,
+        narration: str,
+        recipients: list[dict[str, object]],
+    ) -> None:
+        """Forward *narration* as a DM to each recipient not in the actor's thread."""
+        if not recipients:
+            return
+        if self._notification_port is None:
+            return
+        for recipient in recipients:
+            uid = str(recipient["actor_id"])
+            try:
+                message = (
+                    "\U0001f4e8 **Forwarded from "
+                    f"{actor_character_name}'s scene** "
+                    f"in `{campaign_name}`:\n\n{narration}"
+                )
+                await self._notification_port.send_dm(uid, message)
+            except Exception:
+                self._logger.debug(
+                    "Game: failed to forward cross-thread mention DM to actor %s",
+                    uid,
+                    exc_info=True,
+                )
+
+    @staticmethod
+    def _safe_turn_meta(turn: Turn) -> dict[str, object]:
+        meta = parse_json_dict(getattr(turn, "meta_json", "{}"))
+        return meta if isinstance(meta, dict) else {}
+
+    def _is_last_narrator_turn_public(self, campaign_id: str) -> bool:
+        """Check if the most recent narrator turn has public or local scope."""
+        with self._session_factory() as session:
+            turn = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == campaign_id)
+                .filter(Turn.kind == "narrator")
+                .order_by(Turn.id.desc())
+                .first()
+            )
+            if turn is None:
+                return False
+            meta = self._safe_turn_meta(turn)
+            visibility = meta.get("visibility")
+            if not isinstance(visibility, dict):
+                return True  # No visibility metadata → treat as public.
+            scope = str(visibility.get("scope") or "").strip().lower()
+            return scope in {"public", "local"}
+
+    @classmethod
+    def _turn_visible_to_viewer(
+        cls,
+        turn: Turn,
+        viewer_actor_id: str,
+        viewer_slug: str,
+        viewer_location_key: str,
+        *,
+        for_display: bool = False,
+    ) -> bool:
+        meta = cls._safe_turn_meta(turn)
+        if bool(meta.get("suppress_context")) and not for_display:
+            return False
+        visibility = meta.get("visibility")
+        if not isinstance(visibility, dict):
+            if turn.actor_id == viewer_actor_id:
+                return True
+            return True
+        scope = str(visibility.get("scope") or "").strip().lower()
+        raw_actor_ids = visibility.get("visible_actor_ids")
+        actor_ids = set()
+        if isinstance(raw_actor_ids, list):
+            actor_ids = {str(item).strip() for item in raw_actor_ids if str(item).strip()}
+        raw_player_slugs = visibility.get("visible_player_slugs")
+        player_slugs = set()
+        if isinstance(raw_player_slugs, list):
+            player_slugs = {
+                cls._player_slug_key(item)
+                for item in raw_player_slugs
+                if cls._player_slug_key(item)
+            }
+        has_explicit_participants = bool(actor_ids or player_slugs)
+        is_participant = bool(
+            str(viewer_actor_id or "").strip() in actor_ids
+            or (viewer_slug and viewer_slug in player_slugs)
+            or turn.actor_id == viewer_actor_id
+        )
+        if scope in {"private", "limited"}:
+            if has_explicit_participants and not is_participant:
+                return False
+            if has_explicit_participants:
+                return is_participant
+            return False
+        if turn.actor_id == viewer_actor_id:
+            return True
+        if scope in {"", "public"}:
+            return True
+        if scope == "local":
+            raw_turn_locations = [
+                visibility.get("location_key"),
+                meta.get("location_key"),
+            ]
+            turn_location_keys = {
+                cls._normalize_location_key(item)
+                for item in raw_turn_locations
+                if cls._normalize_location_key(item)
+            }
+            viewer_loc_norm = cls._normalize_location_key(viewer_location_key)
+            if viewer_loc_norm and turn_location_keys and viewer_loc_norm in turn_location_keys:
+                return True
+            if viewer_location_key:
+                for raw_location in raw_turn_locations:
+                    if cls._state_container_matches_location(viewer_location_key, str(raw_location or "")):
+                        return True
+            if cls._viewer_participated_in_turn_scene_output(
+                turn,
+                viewer_actor_id=viewer_actor_id,
+                viewer_slug=viewer_slug,
+            ):
+                return True
+        if viewer_actor_id in actor_ids:
+            return True
+        return bool(viewer_slug and viewer_slug in player_slugs)
+
+    @classmethod
+    def _viewer_participated_in_turn_scene_output(
+        cls,
+        turn: Turn,
+        *,
+        viewer_actor_id: str,
+        viewer_slug: str,
+    ) -> bool:
+        meta = cls._safe_turn_meta(turn)
+        scene_output = meta.get("scene_output")
+        if not isinstance(scene_output, dict):
+            return False
+        beats = scene_output.get("beats")
+        if not isinstance(beats, list):
+            return False
+        viewer_actor_id_text = str(viewer_actor_id or "").strip()
+        viewer_slug_key = cls._player_slug_key(viewer_slug)
+        if not viewer_actor_id_text and not viewer_slug_key:
+            return False
+        for beat in beats:
+            if not isinstance(beat, dict):
+                continue
+            visible_actor_ids = {
+                str(item or "").strip()
+                for item in list(beat.get("visible_actor_ids") or [])
+                if str(item or "").strip()
+            }
+            if viewer_actor_id_text and viewer_actor_id_text in visible_actor_ids:
+                return True
+            participant_slugs = {
+                cls._player_slug_key(item)
+                for item in (
+                    list(beat.get("actors") or [])
+                    + list(beat.get("listeners") or [])
+                    + [beat.get("speaker")]
+                )
+                if cls._player_slug_key(item)
+            }
+            if viewer_slug_key and viewer_slug_key in participant_slugs:
+                return True
+        return False
+
+    @staticmethod
+    def _normalize_timer_interrupt_scope(value: object) -> str:
+        if isinstance(value, str) and value.strip().lower() == "local":
+            return "local"
+        return "global"
+
+    def _timer_can_be_interrupted_by(self, pending: dict[str, Any], actor_id: str) -> bool:
+        scope = self._normalize_timer_interrupt_scope(pending.get("interrupt_scope"))
+        if scope != "local":
+            return True
+        timer_actor_id = str(pending.get("interrupt_actor_id") or "").strip()
+        return bool(timer_actor_id) and timer_actor_id == str(actor_id or "").strip()
+
+    def _default_player_stats(self) -> dict[str, object]:
+        return {
+            self.PLAYER_STATS_MESSAGES_KEY: 0,
+            self.PLAYER_STATS_TIMERS_AVERTED_KEY: 0,
+            self.PLAYER_STATS_TIMERS_MISSED_KEY: 0,
+            self.PLAYER_STATS_ATTENTION_SECONDS_KEY: 0,
+            self.PLAYER_STATS_LAST_MESSAGE_AT_KEY: None,
+        }
+
+    def _get_player_stats_from_state(self, player_state: dict[str, object]) -> dict[str, object]:
+        stats = self._default_player_stats()
+        if not isinstance(player_state, dict):
+            return stats
+        raw_stats = player_state.get(self.PLAYER_STATS_KEY, {})
+        if not isinstance(raw_stats, dict):
+            return stats
+        stats[self.PLAYER_STATS_MESSAGES_KEY] = self._coerce_non_negative_int(
+            raw_stats.get(self.PLAYER_STATS_MESSAGES_KEY),
+            0,
+        )
+        stats[self.PLAYER_STATS_TIMERS_AVERTED_KEY] = self._coerce_non_negative_int(
+            raw_stats.get(self.PLAYER_STATS_TIMERS_AVERTED_KEY),
+            0,
+        )
+        stats[self.PLAYER_STATS_TIMERS_MISSED_KEY] = self._coerce_non_negative_int(
+            raw_stats.get(self.PLAYER_STATS_TIMERS_MISSED_KEY),
+            0,
+        )
+        stats[self.PLAYER_STATS_ATTENTION_SECONDS_KEY] = self._coerce_non_negative_int(
+            raw_stats.get(self.PLAYER_STATS_ATTENTION_SECONDS_KEY),
+            0,
+        )
+        last_message_at = self._parse_utc_timestamp(raw_stats.get(self.PLAYER_STATS_LAST_MESSAGE_AT_KEY))
+        if last_message_at is not None:
+            stats[self.PLAYER_STATS_LAST_MESSAGE_AT_KEY] = self._format_utc_timestamp(last_message_at)
+        return stats
+
+    def _set_player_stats_on_state(
+        self,
+        player_state: dict[str, object],
+        stats: dict[str, object],
+    ) -> dict[str, object]:
+        if not isinstance(player_state, dict):
+            player_state = {}
+        player_state[self.PLAYER_STATS_KEY] = self._get_player_stats_from_state({self.PLAYER_STATS_KEY: stats})
+        return player_state
+
+    # ------------------------------------------------------------------
+    # Storage accessors
+    # ------------------------------------------------------------------
+
+    def get_or_create_actor(self, actor_id: str, display_name: str | None = None) -> Actor:
+        with self._session_factory() as session:
+            row = session.get(Actor, actor_id)
+            if row is None:
+                row = Actor(id=actor_id, display_name=display_name, kind="human", metadata_json="{}")
+                session.add(row)
+                session.commit()
+            return row
+
+    def get_or_create_campaign(
+        self,
+        namespace: str,
+        name: str,
+        created_by_actor_id: str,
+        campaign_id: str | None = None,
+    ) -> Campaign:
+        normalized = normalize_campaign_name(name)
+        with self._session_factory() as session:
+            row = (
+                session.query(Campaign)
+                .filter(Campaign.namespace == namespace)
+                .filter(Campaign.name_normalized == normalized)
+                .first()
+            )
+            if row is None:
+                row = Campaign(
+                    id=campaign_id,
+                    namespace=namespace,
+                    name=normalized,
+                    name_normalized=normalized,
+                    created_by_actor_id=created_by_actor_id,
+                    summary="",
+                    state_json="{}",
+                    characters_json="{}",
+                    row_version=1,
+                )
+                session.add(row)
+                session.commit()
+            return row
+
+    def list_campaigns(self, namespace: str) -> list[Campaign]:
+        with self._session_factory() as session:
+            return list(
+                session.query(Campaign)
+                .filter(Campaign.namespace == namespace)
+                .order_by(Campaign.name.asc())
+                .all()
+            )
+
+    def get_or_create_session(
+        self,
+        campaign_id: str,
+        surface: str,
+        surface_key: str,
+        surface_guild_id: str | None = None,
+        surface_channel_id: str | None = None,
+        surface_thread_id: str | None = None,
+    ) -> GameSession:
+        with self._session_factory() as session:
+            row = session.query(GameSession).filter(GameSession.surface_key == surface_key).first()
+            if row is None:
+                row = GameSession(
+                    campaign_id=campaign_id,
+                    surface=surface,
+                    surface_key=surface_key,
+                    surface_guild_id=surface_guild_id,
+                    surface_channel_id=surface_channel_id,
+                    surface_thread_id=surface_thread_id,
+                    enabled=True,
+                    metadata_json="{}",
+                )
+                session.add(row)
+                session.commit()
+            return row
+
+    def _load_session_metadata(self, session_row: GameSession) -> dict[str, Any]:
+        meta = self._load_json(session_row.metadata_json, {})
+        return meta if isinstance(meta, dict) else {}
+
+    def _store_session_metadata(self, session_row: GameSession, metadata: dict[str, Any]) -> None:
+        session_row.metadata_json = self._dump_json(metadata)
+
+    def get_or_create_channel(self, guild_id: str | int, channel_id: str | int) -> GameSession:
+        guild = str(guild_id)
+        channel = str(channel_id)
+        key = f"discord:{guild}:{channel}"
+        self.get_or_create_actor("system", display_name="System")
+        with self._session_factory() as session:
+            row = (
+                session.query(GameSession)
+                .filter(GameSession.surface == "discord_channel")
+                .filter(GameSession.surface_key == key)
+                .first()
+            )
+            if row is None:
+                default_campaign = self.get_or_create_campaign(guild, "main", created_by_actor_id="system")
+                row = GameSession(
+                    campaign_id=default_campaign.id,
+                    surface="discord_channel",
+                    surface_key=key,
+                    surface_guild_id=guild,
+                    surface_channel_id=channel,
+                    enabled=False,
+                    metadata_json=self._dump_json({"active_campaign_id": default_campaign.id}),
+                )
+                session.add(row)
+                session.commit()
+            return row
+
+    def is_channel_enabled(self, guild_id: str | int, channel_id: str | int) -> bool:
+        row = self.get_or_create_channel(guild_id, channel_id)
+        return bool(row.enabled)
+
+    def enable_channel(
+        self,
+        guild_id: str | int,
+        channel_id: str | int,
+        actor_id: str,
+    ) -> tuple[GameSession, Campaign]:
+        guild = str(guild_id)
