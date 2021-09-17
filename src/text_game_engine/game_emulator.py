@@ -2258,3 +2258,548 @@ class GameEmulator:
         actor_id: str,
     ) -> tuple[GameSession, Campaign]:
         guild = str(guild_id)
+        row = self.get_or_create_channel(guild, channel_id)
+        with self._session_factory() as session:
+            channel_row = session.get(GameSession, row.id)
+            meta = self._load_session_metadata(channel_row)
+            active_campaign_id = meta.get("active_campaign_id")
+            campaign = session.get(Campaign, active_campaign_id) if active_campaign_id else None
+            if campaign is None:
+                campaign = self.get_or_create_campaign(guild, "main", actor_id)
+                active_campaign_id = campaign.id
+            meta["active_campaign_id"] = active_campaign_id
+            channel_row.campaign_id = active_campaign_id
+            channel_row.enabled = True
+            self._store_session_metadata(channel_row, meta)
+            channel_row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+            campaign = session.get(Campaign, active_campaign_id)
+            return channel_row, campaign
+
+    def can_switch_campaign(
+        self,
+        campaign_id: str,
+        actor_id: str,
+        window_seconds: int = 3600,
+    ) -> tuple[bool, int]:
+        cutoff = self._now() - timedelta(seconds=window_seconds)
+        with self._session_factory() as session:
+            active_count = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign_id)
+                .filter(Player.actor_id != actor_id)
+                .filter(Player.last_active_at != None)  # noqa: E711
+                .filter(Player.last_active_at >= cutoff)
+                .count()
+            )
+            return active_count == 0, active_count
+
+    def set_active_campaign(
+        self,
+        channel: GameSession,
+        guild_id: str | int,
+        name: str,
+        actor_id: str,
+        enforce_activity_window: bool = True,
+    ) -> tuple[Campaign | None, bool, str | None]:
+        normalized = self._normalize_campaign_name(name)
+        with self._session_factory() as session:
+            channel_row = session.get(GameSession, channel.id)
+            meta = self._load_session_metadata(channel_row)
+            current_campaign_id = meta.get("active_campaign_id")
+            if enforce_activity_window and current_campaign_id:
+                can_switch, active_count = self.can_switch_campaign(str(current_campaign_id), actor_id)
+                if not can_switch:
+                    return None, False, f"{active_count} other player(s) active in last hour"
+            campaign = self.get_or_create_campaign(str(guild_id), normalized, actor_id)
+            meta["active_campaign_id"] = campaign.id
+            channel_row.campaign_id = campaign.id
+            self._store_session_metadata(channel_row, meta)
+            channel_row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+            return campaign, True, None
+
+    def _is_context_like(self, value: Any) -> bool:
+        return (
+            value is not None
+            and hasattr(value, "guild")
+            and hasattr(value, "channel")
+            and hasattr(value, "author")
+        )
+
+    def _resolve_campaign_for_context(
+        self,
+        ctx,
+        *,
+        command_prefix: str = "!",
+    ) -> tuple[str | None, str | None]:
+        guild = getattr(ctx, "guild", None)
+        channel_obj = getattr(ctx, "channel", None)
+        author = getattr(ctx, "author", None)
+        if guild is None or channel_obj is None or author is None:
+            return None, "Game is only available in servers."
+        guild_id = str(getattr(guild, "id", "") or "")
+        channel_id = str(getattr(channel_obj, "id", "") or "")
+        actor_id = str(getattr(author, "id", "") or "")
+        if not guild_id or not channel_id or not actor_id:
+            return None, "Game is only available in servers."
+
+        channel = self.get_or_create_channel(guild_id, channel_id)
+        if not channel.enabled:
+            return (
+                None,
+                f"Adventure mode is disabled in this channel. Run `{command_prefix}game` to enable it.",
+            )
+
+        metadata = self._load_session_metadata(channel)
+        active_campaign_id = metadata.get("active_campaign_id")
+        channel_campaign_id = getattr(channel, "campaign_id", None)
+        if channel_campaign_id:
+            with self._session_factory() as session:
+                campaign = session.get(Campaign, str(channel_campaign_id))
+            if campaign is not None:
+                if str(active_campaign_id or "") != str(channel_campaign_id):
+                    with self._session_factory() as session:
+                        channel_row = session.get(GameSession, channel.id)
+                        if channel_row is not None:
+                            metadata = self._load_session_metadata(channel_row)
+                            metadata["active_campaign_id"] = str(channel_campaign_id)
+                            channel_row.campaign_id = str(channel_campaign_id)
+                            self._store_session_metadata(channel_row, metadata)
+                            channel_row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                            session.commit()
+                return str(channel_campaign_id), None
+
+        if active_campaign_id:
+            with self._session_factory() as session:
+                campaign = session.get(Campaign, str(active_campaign_id))
+            if campaign is not None:
+                return str(active_campaign_id), None
+
+        _, campaign = self.enable_channel(guild_id, channel_id, actor_id)
+        return campaign.id, None
+
+    def get_or_create_player(self, campaign_id: str, actor_id: str) -> Player:
+        self.get_or_create_actor(actor_id)
+        with self._session_factory() as session:
+            row = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign_id)
+                .filter(Player.actor_id == actor_id)
+                .first()
+            )
+            if row is None:
+                row = Player(campaign_id=campaign_id, actor_id=actor_id, state_json="{}", attributes_json="{}")
+                session.add(row)
+                session.commit()
+            return row
+
+    def get_player_state(self, player: Player) -> dict[str, Any]:
+        with self._session_factory() as session:
+            row = session.get(Player, player.id)
+            if row is not None:
+                return parse_json_dict(row.state_json)
+        return parse_json_dict(player.state_json)
+
+    def get_player_attributes(self, player: Player) -> dict[str, int]:
+        with self._session_factory() as session:
+            row = session.get(Player, player.id)
+            if row is not None:
+                data = parse_json_dict(row.attributes_json)
+            else:
+                data = parse_json_dict(player.attributes_json)
+        out: dict[str, int] = {}
+        for key, value in data.items():
+            if isinstance(value, int):
+                out[str(key)] = value
+        return out
+
+    def get_campaign_state(self, campaign: Campaign) -> dict[str, Any]:
+        with self._session_factory() as session:
+            row = session.get(Campaign, campaign.id)
+            if row is not None:
+                return parse_json_dict(row.state_json)
+        return parse_json_dict(campaign.state_json)
+
+    @classmethod
+    def _normalize_character_roster(cls, raw_characters: object) -> dict[str, Any]:
+        if not isinstance(raw_characters, dict):
+            return {}
+        normalized: dict[str, Any] = {}
+        for raw_slug, raw_entry in raw_characters.items():
+            slug = str(raw_slug or "").strip()
+            if not slug:
+                continue
+            if isinstance(raw_entry, dict):
+                normalized[slug] = raw_entry
+                continue
+            if isinstance(raw_entry, list):
+                first_dict = next(
+                    (item for item in raw_entry if isinstance(item, dict)),
+                    None,
+                )
+                if first_dict is not None:
+                    normalized[slug] = dict(first_dict)
+        return normalized
+
+    def get_campaign_characters(self, campaign: Campaign) -> dict[str, Any]:
+        with self._session_factory() as session:
+            row = session.get(Campaign, campaign.id)
+            if row is not None:
+                return self._normalize_character_roster(
+                    parse_json_dict(row.characters_json)
+                )
+        return self._normalize_character_roster(parse_json_dict(campaign.characters_json))
+
+    def get_chapter_list(self, campaign: Campaign) -> dict[str, Any]:
+        """Return a structured chapter list for frontend display.
+
+        Works for both on-rails (story_outline.chapters) and off-rails
+        (_chapter_plan) campaigns.
+        """
+        state = self.get_campaign_state(campaign)
+        on_rails = bool(state.get("on_rails", False))
+        current_chapter = state.get("current_chapter", 0)
+        current_scene = state.get("current_scene", 0)
+
+        chapters: list[dict[str, Any]] = []
+
+        if on_rails:
+            outline = state.get("story_outline")
+            if isinstance(outline, dict):
+                raw_chapters = outline.get("chapters")
+                if isinstance(raw_chapters, list):
+                    for idx, ch in enumerate(raw_chapters):
+                        if not isinstance(ch, dict):
+                            continue
+                        scenes = []
+                        raw_scenes = ch.get("scenes")
+                        if isinstance(raw_scenes, list):
+                            for si, sc in enumerate(raw_scenes):
+                                if isinstance(sc, dict):
+                                    scenes.append({
+                                        "title": sc.get("title", "Untitled"),
+                                        "summary": sc.get("summary", ""),
+                                        "is_current": idx == current_chapter and si == current_scene,
+                                    })
+                                else:
+                                    scenes.append({
+                                        "title": str(sc or "Untitled"),
+                                        "summary": "",
+                                        "is_current": idx == current_chapter and si == current_scene,
+                                    })
+                        is_current = idx == current_chapter
+                        status = "completed" if idx < current_chapter else ("active" if is_current else "upcoming")
+                        chapters.append({
+                            "title": ch.get("title", f"Chapter {idx + 1}"),
+                            "summary": ch.get("summary", ""),
+                            "scenes": scenes,
+                            "status": status,
+                            "is_current": is_current,
+                            "index": idx,
+                        })
+        else:
+            plan = self._chapter_plan_from_state(state)
+            current_slug = str(current_chapter) if not isinstance(current_chapter, int) else ""
+            if isinstance(current_chapter, str):
+                current_slug = current_chapter
+            sorted_chapters = sorted(
+                plan.values(),
+                key=lambda row: (
+                    0 if str(row.get("status")) == "active" else 1,
+                    -self._coerce_non_negative_int(row.get("updated_turn", 0), default=0),
+                    str(row.get("slug") or ""),
+                ),
+            )
+            for ch in sorted_chapters:
+                slug = ch.get("slug", "")
+                is_current = slug == current_slug
+                scene_slug = str(current_scene) if isinstance(current_scene, str) else ""
+                scenes = []
+                for sc_slug in (ch.get("scenes") or []):
+                    label = str(sc_slug or "").replace("-", " ").replace("_", " ").strip()
+                    label = " ".join(w.capitalize() for w in label.split()) if label else "Untitled"
+                    scenes.append({
+                        "title": label,
+                        "summary": "",
+                        "is_current": is_current and sc_slug == scene_slug,
+                    })
+                chapters.append({
+                    "title": ch.get("title", slug),
+                    "summary": ch.get("summary", ""),
+                    "scenes": scenes,
+                    "status": ch.get("status", "active"),
+                    "is_current": is_current,
+                    "slug": slug,
+                    "resolution": ch.get("resolution", ""),
+                })
+
+        return {
+            "on_rails": on_rails,
+            "current_chapter": current_chapter,
+            "current_scene": current_scene,
+            "chapters": chapters,
+        }
+
+    @classmethod
+    def format_chapter_outline(cls, story_outline: dict[str, Any]) -> str:
+        """Format a story_outline dict into a human-readable chapter listing."""
+        if not isinstance(story_outline, dict):
+            return ""
+        chapters = story_outline.get("chapters")
+        if not isinstance(chapters, list) or not chapters:
+            return ""
+        lines: list[str] = []
+        for idx, ch in enumerate(chapters):
+            if not isinstance(ch, dict):
+                continue
+            title = ch.get("title", f"Chapter {idx + 1}")
+            summary = str(ch.get("summary", "")).strip()
+            lines.append(f"**{idx + 1}. {title}**")
+            if summary:
+                lines.append(f"   {summary}")
+            scenes = ch.get("scenes")
+            if isinstance(scenes, list):
+                for si, sc in enumerate(scenes):
+                    if isinstance(sc, dict):
+                        sc_title = sc.get("title", f"Scene {si + 1}")
+                    else:
+                        sc_title = str(sc or f"Scene {si + 1}")
+                    lines.append(f"   - {sc_title}")
+        return "\n".join(lines)
+
+    @classmethod
+    def _normalize_setup_variant_main_character(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            normalized = dict(value)
+            name = str(
+                normalized.get("name")
+                or normalized.get("character_name")
+                or normalized.get("title")
+                or normalized.get("label")
+                or ""
+            ).strip()
+            if name:
+                normalized["name"] = name
+            return normalized
+        if isinstance(value, list) and value:
+            first = value[0]
+            normalized_first = cls._normalize_setup_variant_main_character(first)
+            return normalized_first or "The Protagonist"
+        text = str(value or "").strip()
+        return text or "The Protagonist"
+
+    @classmethod
+    def _normalize_setup_variant_npcs(cls, value: Any) -> list[Any]:
+        if isinstance(value, list):
+            return list(value)
+        if isinstance(value, dict):
+            nested = value.get("characters") or value.get("npcs") or value.get("essential_npcs")
+            if isinstance(nested, list):
+                return list(nested)
+            return [dict(value)]
+        text = str(value or "").strip()
+        return [text] if text else []
+
+    @classmethod
+    def _normalize_setup_variant_chapter_outline(cls, value: Any) -> list[dict[str, Any]]:
+        if isinstance(value, dict):
+            nested = value.get("chapters") or value.get("chapter_outline") or value.get("outline")
+            if isinstance(nested, list):
+                value = nested
+            else:
+                value = [value]
+        if not isinstance(value, list):
+            text = str(value or "").strip()
+            return [{"title": text}] if text else []
+
+        normalized: list[dict[str, Any]] = []
+        for idx, chapter in enumerate(value, start=1):
+            if isinstance(chapter, dict):
+                title = str(
+                    chapter.get("title")
+                    or chapter.get("name")
+                    or chapter.get("chapter")
+                    or chapter.get("label")
+                    or ""
+                ).strip()
+                summary = str(
+                    chapter.get("summary")
+                    or chapter.get("description")
+                    or chapter.get("premise")
+                    or ""
+                ).strip()
+                normalized_chapter = dict(chapter)
+                if title:
+                    normalized_chapter["title"] = title
+                elif not normalized_chapter.get("title"):
+                    normalized_chapter["title"] = f"Chapter {idx}"
+                if summary and not normalized_chapter.get("summary"):
+                    normalized_chapter["summary"] = summary
+                normalized.append(normalized_chapter)
+                continue
+            text = str(chapter or "").strip()
+            if text:
+                normalized.append({"title": text})
+        return normalized
+
+    @classmethod
+    def _format_setup_variant_person(cls, value: Any) -> str:
+        if isinstance(value, dict):
+            name = str(
+                value.get("name")
+                or value.get("character_name")
+                or value.get("title")
+                or value.get("label")
+                or ""
+            ).strip()
+            role = str(value.get("role") or value.get("job") or value.get("archetype") or "").strip()
+            if name and role:
+                return f"{name} ({role})"
+            if name:
+                return name
+            if role:
+                return role
+            desc = str(value.get("description") or value.get("summary") or "").strip()
+            return desc or cls._dump_json(value)
+        text = str(value or "").strip()
+        return text
+
+    def record_player_message(
+        self,
+        player: Player,
+        observed_at: datetime | None = None,
+    ) -> dict[str, object]:
+        now_dt = observed_at or self._now()
+        if now_dt.tzinfo is not None:
+            now_dt = now_dt.astimezone(timezone.utc).replace(tzinfo=None)
+
+        player_state = self.get_player_state(player)
+        stats = self._get_player_stats_from_state(player_state)
+        last_message_at = self._parse_utc_timestamp(stats.get(self.PLAYER_STATS_LAST_MESSAGE_AT_KEY))
+        if last_message_at is not None:
+            gap_seconds = (now_dt - last_message_at).total_seconds()
+            if 0 < gap_seconds < self.ATTENTION_WINDOW_SECONDS:
+                stats[self.PLAYER_STATS_ATTENTION_SECONDS_KEY] = self._coerce_non_negative_int(
+                    stats.get(self.PLAYER_STATS_ATTENTION_SECONDS_KEY),
+                    0,
+                ) + int(gap_seconds)
+
+        stats[self.PLAYER_STATS_MESSAGES_KEY] = self._coerce_non_negative_int(
+            stats.get(self.PLAYER_STATS_MESSAGES_KEY),
+            0,
+        ) + 1
+        stats[self.PLAYER_STATS_LAST_MESSAGE_AT_KEY] = self._format_utc_timestamp(now_dt)
+        player_state = self._set_player_stats_on_state(player_state, stats)
+
+        with self._session_factory() as session:
+            row = session.get(Player, player.id)
+            if row is not None:
+                row.state_json = self._dump_json(player_state)
+                row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                row.last_active_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                session.commit()
+                player.state_json = row.state_json
+                player.updated_at = row.updated_at
+                player.last_active_at = row.last_active_at
+        return stats
+
+    def increment_player_stat(
+        self,
+        player: Player,
+        stat_key: str,
+        increment: int = 1,
+    ) -> dict[str, object]:
+        if increment <= 0:
+            return self.get_player_statistics(player)
+        player_state = self.get_player_state(player)
+        stats = self._get_player_stats_from_state(player_state)
+        current = self._coerce_non_negative_int(stats.get(stat_key), 0)
+        stats[stat_key] = current + int(increment)
+        player_state = self._set_player_stats_on_state(player_state, stats)
+        with self._session_factory() as session:
+            row = session.get(Player, player.id)
+            if row is not None:
+                row.state_json = self._dump_json(player_state)
+                row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                session.commit()
+                player.state_json = row.state_json
+                player.updated_at = row.updated_at
+        return stats
+
+    def get_player_statistics(self, player: Player) -> dict[str, object]:
+        player_state = self.get_player_state(player)
+        stats = self._get_player_stats_from_state(player_state)
+        attention_seconds = self._coerce_non_negative_int(stats.get(self.PLAYER_STATS_ATTENTION_SECONDS_KEY), 0)
+        stats["attention_hours"] = round(attention_seconds / 3600.0, 2)
+        return stats
+
+    def rename_player_character(
+        self,
+        campaign_id: str,
+        actor_id: str,
+        new_name: str,
+    ) -> dict[str, object]:
+        clean_name = " ".join(str(new_name or "").strip().split())
+        if not clean_name:
+            raise ValueError("Character name is required.")
+        clean_name = clean_name[:128]
+
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                raise KeyError(f"Unknown campaign: {campaign_id}")
+
+            player = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign_id)
+                .filter(Player.actor_id == actor_id)
+                .first()
+            )
+            if player is None:
+                raise KeyError(f"Unknown player in campaign: {actor_id}")
+
+            actor = session.get(Actor, actor_id)
+            if actor is None:
+                actor = Actor(id=actor_id, display_name=clean_name, kind="human", metadata_json="{}")
+                session.add(actor)
+
+            player_state = parse_json_dict(player.state_json)
+            old_name = " ".join(
+                str(
+                    player_state.get("character_name")
+                    or getattr(actor, "display_name", None)
+                    or actor_id
+                ).strip().split()
+            )[:128]
+            player_state["character_name"] = clean_name
+            player.state_json = self._dump_json(player_state)
+            player.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            player.last_active_at = datetime.now(timezone.utc).replace(tzinfo=None)
+
+            actor.display_name = clean_name
+            actor.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+
+            migrated_roster_slug = None
+            characters = parse_json_dict(campaign.characters_json)
+            if isinstance(characters, dict) and characters:
+                lookup_name = old_name or clean_name
+                resolved_slug = self._resolve_existing_character_slug(characters, lookup_name)
+                if resolved_slug is not None:
+                    entry = characters.get(resolved_slug)
+                    if isinstance(entry, dict):
+                        updated_entry = dict(entry)
+                        updated_entry["name"] = clean_name
+                        canonical_slug = re.sub(r"[^a-z0-9]+", "-", clean_name.lower()).strip("-")
+                        if canonical_slug and canonical_slug != resolved_slug and canonical_slug not in characters:
+                            characters.pop(resolved_slug, None)
+                            characters[canonical_slug] = updated_entry
+                            migrated_roster_slug = canonical_slug
+                        else:
+                            characters[resolved_slug] = updated_entry
+                            migrated_roster_slug = resolved_slug
+                        campaign.characters_json = self._dump_json(characters)
+                        campaign.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+
+            session.commit()
+
