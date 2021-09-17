@@ -2803,3 +2803,548 @@ class GameEmulator:
 
             session.commit()
 
+        self._game_log(
+            "PLAYER CHARACTER RENAMED",
+            f"campaign={campaign_id}\nactor_id={actor_id}\nold_name={old_name}\nnew_name={clean_name}",
+        )
+        return {
+            "ok": True,
+            "actor_id": actor_id,
+            "old_name": old_name,
+            "name": clean_name,
+            "migrated_roster_slug": migrated_roster_slug,
+        }
+
+    def _normalize_campaign_name(self, name: str) -> str:
+        return normalize_campaign_name(name)
+
+    def _get_preset_campaign(self, normalized_name: str) -> dict[str, Any] | None:
+        key = self.PRESET_ALIASES.get(normalized_name)
+        if not key:
+            return None
+        return self.PRESET_CAMPAIGNS.get(key)
+
+    def get_campaign_default_persona(
+        self,
+        campaign: Campaign | None,
+        campaign_state: dict[str, object] | None = None,
+    ) -> str:
+        if campaign is None:
+            return self.DEFAULT_CAMPAIGN_PERSONA
+        normalized = self._normalize_campaign_name(campaign.name or "")
+        alias_key = self.PRESET_ALIASES.get(normalized)
+        if alias_key and alias_key in self.PRESET_DEFAULT_PERSONAS:
+            return self.PRESET_DEFAULT_PERSONAS[alias_key]
+        if isinstance(campaign_state, dict):
+            setting_text = str(campaign_state.get("setting") or "").strip().lower()
+            if "alice" in setting_text or "wonderland" in setting_text:
+                return self.PRESET_DEFAULT_PERSONAS["alice"]
+            stored = campaign_state.get("default_persona")
+            if isinstance(stored, str) and stored.strip():
+                return stored.strip()
+        return self.DEFAULT_CAMPAIGN_PERSONA
+
+    async def generate_campaign_persona(self, campaign_name: str) -> str:
+        if self._completion_port is None:
+            return self.DEFAULT_CAMPAIGN_PERSONA
+        prompt = (
+            f"The campaign is titled: '{campaign_name}'.\n"
+            "If this references a known movie, book, show, or story, describe the MAIN CHARACTER's physical appearance — "
+            "age, build, hair, clothing, distinguishing features. Not personality or writing style.\n"
+            "If it's an original setting, describe a fitting protagonist the same way.\n"
+            "Write it like a casting sheet: 'Late 20s, lean, dark curly hair, rumpled suit, ink-stained fingers, "
+            "furrowed brow' — visual details an artist could draw from, not behavior or voice.\n"
+            "Return ONLY the persona (1-2 sentences, max 140 chars). No quotes or explanation."
+        )
+        try:
+            response = await self._completion_port.complete(
+                prompt,
+                "",
+                temperature=0.7,
+                max_tokens=80,
+            )
+            if response:
+                persona = response.strip().strip('"').strip("'")
+                return self._trim_text(persona, 140)
+        except Exception:
+            return self.DEFAULT_CAMPAIGN_PERSONA
+        return self.DEFAULT_CAMPAIGN_PERSONA
+
+    # ── Name Generation ──────────────────────────────────────────────────
+
+    def _fetch_random_names(
+        self,
+        origins: List[str] | None = None,
+        gender: str = "both",
+        count: int = 5,
+    ) -> List[str]:
+        """Fetch random names from behindthename.com.
+
+        *origins* is a list of human-friendly keys (e.g. ``["italian", "arabic"]``).
+        Returns a list of first-name strings, or empty on failure.
+        """
+        params: dict = {
+            "number": str(max(1, min(6, int(count)))),
+            "gender": gender if gender in ("m", "f", "both") else "both",
+            "surname": "",
+        }
+        if origins:
+            resolved_any = False
+            for origin in origins:
+                code = self.NAME_ORIGIN_CODES.get(
+                    origin.strip().lower().replace(" ", "-")
+                )
+                if code:
+                    params[f"usage_{code}"] = "1"
+                    resolved_any = True
+            if not resolved_any:
+                params["all"] = "yes"
+        else:
+            params["all"] = "yes"
+
+        try:
+            resp = requests.get(self.NAME_GENERATE_URL, params=params, timeout=6)
+            resp.raise_for_status()
+            names = re.findall(r"\[([A-Z][^\]]+)\]\(/name/", resp.text)
+            if not names:
+                names = re.findall(
+                    r'<a\b[^>]*href="/name/[^"]+"[^>]*class="plain"[^>]*>([^<]+)</a>',
+                    resp.text,
+                )
+            if not names:
+                names = re.findall(
+                    r'<a\b[^>]*class="plain"[^>]*href="/name/[^"]+"[^>]*>([^<]+)</a>',
+                    resp.text,
+                )
+            return [n.strip() for n in names if n.strip()][:count]
+        except Exception:
+            logger.warning("name_generate: behindthename.com fetch failed")
+            return []
+
+    def _imdb_search_single(self, query: str, max_results: int = 3) -> list[dict[str, Any]]:
+        clean = re.sub(r"[^\w\s]", "", query.strip().lower())
+        if not clean:
+            return []
+        first = clean[0] if clean[0].isalpha() else "a"
+        encoded = urllib_parse.quote(clean.replace(" ", "_"))
+        url = self.IMDB_SUGGEST_URL.format(first=first, query=encoded)
+        request = urllib_request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with urllib_request.urlopen(request, timeout=self.IMDB_TIMEOUT) as response:  # noqa: S310
+                if response.status != 200:
+                    return []
+                payload = response.read().decode("utf-8", errors="replace")
+        except Exception:
+            return []
+        try:
+            data = json.loads(payload)
+        except Exception:
+            return []
+        results: list[dict[str, Any]] = []
+        for item in data.get("d", [])[:max_results]:
+            if not isinstance(item, dict):
+                continue
+            title = item.get("l")
+            if not title:
+                continue
+            results.append(
+                {
+                    "imdb_id": item.get("id", ""),
+                    "title": title,
+                    "year": item.get("y"),
+                    "type": item.get("q", ""),
+                    "stars": item.get("s", ""),
+                }
+            )
+        return results
+
+    def _imdb_search(self, query: str, max_results: int = 3) -> list[dict[str, Any]]:
+        if self._imdb_port is not None:
+            try:
+                results = list(self._imdb_port.search(query, max_results=max_results))
+                if results:
+                    return results
+            except Exception:
+                pass
+        try:
+            results = self._imdb_search_single(query, max_results=max_results)
+            if results:
+                return results
+            stripped = re.sub(
+                r"\b(s\d+e\d+|season\s*\d+|episode\s*\d+|ep\s*\d+)\b",
+                "",
+                query,
+                flags=re.IGNORECASE,
+            ).strip()
+            if stripped and stripped != query:
+                results = self._imdb_search_single(stripped, max_results=max_results)
+                if results:
+                    return results
+            words = query.strip().split()
+            for length in range(len(words) - 1, 1, -1):
+                sub = " ".join(words[:length])
+                results = self._imdb_search_single(sub, max_results=max_results)
+                if results:
+                    return results
+            return []
+        except Exception:
+            return []
+
+    def _imdb_fetch_details(self, imdb_id: str) -> dict[str, Any]:
+        fetch = getattr(self._imdb_port, "fetch_details", None) if self._imdb_port else None
+        if callable(fetch):
+            try:
+                result = fetch(imdb_id)
+                return dict(result) if isinstance(result, dict) else {}
+            except Exception:
+                pass
+        if not imdb_id or not imdb_id.startswith("tt"):
+            return {}
+        try:
+            url = f"https://www.imdb.com/title/{imdb_id}/"
+            request = urllib_request.Request(
+                url,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                    ),
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+            )
+            with urllib_request.urlopen(request, timeout=self.IMDB_TIMEOUT + 3) as response:  # noqa: S310
+                if response.status != 200:
+                    return {}
+                html = response.read().decode("utf-8", errors="replace")
+            match = re.search(
+                r'<script[^>]+type="application/ld\+json"[^>]*>(.*?)</script>',
+                html,
+                re.DOTALL,
+            )
+            if not match:
+                return {}
+            ld_data = json.loads(match.group(1))
+            if not isinstance(ld_data, dict):
+                return {}
+            details: dict[str, Any] = {}
+            description = ld_data.get("description")
+            if description:
+                details["description"] = description
+            genre = ld_data.get("genre")
+            if genre:
+                details["genre"] = genre if isinstance(genre, list) else [genre]
+            actors = ld_data.get("actor", [])
+            if isinstance(actors, list) and actors:
+                details["actors"] = [
+                    actor.get("name", "")
+                    for actor in actors[:6]
+                    if isinstance(actor, dict) and actor.get("name")
+                ]
+            return details
+        except Exception:
+            return {}
+
+    def _imdb_enrich_results(
+        self,
+        results: list[dict[str, Any]],
+        max_enrich: int = 1,
+    ) -> list[dict[str, Any]]:
+        if self._imdb_port is not None:
+            try:
+                enriched = self._imdb_port.enrich(results)
+                return list(enriched) if isinstance(enriched, list) else results
+            except Exception:
+                return results
+        for row in results[:max_enrich]:
+            if not isinstance(row, dict):
+                continue
+            imdb_id = str(row.get("imdb_id") or "")
+            if not imdb_id:
+                continue
+            details = self._imdb_fetch_details(imdb_id)
+            description = details.get("description")
+            if description:
+                row["description"] = description
+            genre = details.get("genre")
+            if genre:
+                row["genre"] = genre
+            actors = details.get("actors")
+            if actors:
+                row["stars"] = ", ".join(actors)
+        return results
+
+    def _format_imdb_results(self, results: list[dict[str, Any]]) -> str:
+        if not results:
+            return ""
+        lines: list[str] = []
+        for row in results:
+            if not isinstance(row, dict):
+                continue
+            title = str(row.get("title") or "").strip()
+            if not title:
+                continue
+            year_str = f" ({row['year']})" if row.get("year") else ""
+            type_str = f" [{row['type']}]" if row.get("type") else ""
+            stars_str = f" — {row['stars']}" if row.get("stars") else ""
+            genre_str = ""
+            if row.get("genre"):
+                genre_str = (
+                    f" [{', '.join(row['genre'])}]"
+                    if isinstance(row["genre"], list)
+                    else f" [{row['genre']}]"
+                )
+            desc_str = ""
+            if row.get("description"):
+                desc_str = f"\n  Synopsis: {row['description']}"
+            lines.append(f"- {title}{year_str}{type_str}{genre_str}{stars_str}{desc_str}")
+        return "\n".join(lines)
+
+    async def _extract_attachment_text(self, message) -> Optional[str]:
+        attachments = getattr(message, "attachments", None)
+        if not attachments:
+            inner_message = getattr(message, "message", None)
+            attachments = getattr(inner_message, "attachments", None)
+        return await extract_attachment_text(
+            attachments,
+            config=AttachmentProcessingConfig(
+                attachment_max_bytes=self.ATTACHMENT_MAX_BYTES,
+                attachment_chunk_tokens=self.ATTACHMENT_CHUNK_TOKENS,
+                attachment_model_ctx_tokens=self.ATTACHMENT_MODEL_CTX_TOKENS,
+                attachment_prompt_overhead_tokens=self.ATTACHMENT_PROMPT_OVERHEAD_TOKENS,
+                attachment_response_reserve_tokens=self.ATTACHMENT_RESPONSE_RESERVE_TOKENS,
+                attachment_summary_max_tokens=self.ATTACHMENT_SUMMARY_MAX_TOKENS,
+                attachment_max_parallel=self.ATTACHMENT_MAX_PARALLEL,
+                attachment_guard_token=self.ATTACHMENT_GUARD_TOKEN,
+                attachment_max_chunks=self.ATTACHMENT_MAX_CHUNKS,
+            ),
+            logger=self._logger,
+        )
+
+    @staticmethod
+    def _extract_attachment_label(
+        attachments: list[Any] | None,
+        fallback: str = "source-material",
+    ) -> str:
+        for att in attachments or []:
+            filename = str(getattr(att, "filename", "") or "").strip()
+            if not filename.lower().endswith(".txt"):
+                continue
+            stem = filename.rsplit("/", 1)[-1]
+            stem = stem[:-4] if stem.lower().endswith(".txt") else stem
+            stem = " ".join(stem.replace("_", " ").replace("-", " ").split())
+            if stem:
+                return stem[:120]
+        return str(fallback or "source-material").strip()[:120] or "source-material"
+
+    @classmethod
+    def _normalize_source_material_format(cls, raw_format: str) -> str:
+        normalized = str(raw_format or "").strip().lower()
+        normalized = re.sub(r"[^a-z0-9\s-]", "", normalized)
+        normalized = re.sub(r"\s+", " ", normalized).strip()
+        if normalized in {"rulebook", "rule-book", "rule_book", "factbook", "rule"}:
+            return cls.SOURCE_MATERIAL_FORMAT_RULEBOOK
+        if normalized in {
+            "story",
+            "scripted",
+            "story-scripted",
+            "story mode",
+            "script",
+            "scripted story",
+            "narrative",
+        }:
+            return cls.SOURCE_MATERIAL_FORMAT_STORY
+        if normalized in {
+            "generic",
+            "other",
+            "dumps",
+            "dump",
+            "notes",
+            "unknown",
+        }:
+            return cls.SOURCE_MATERIAL_FORMAT_GENERIC
+        if (
+            "rulebook" in normalized
+            or "open set" in normalized
+            or "open-set" in normalized
+            or "openset" in normalized
+        ):
+            return cls.SOURCE_MATERIAL_FORMAT_RULEBOOK
+        if "script" in normalized or "story" in normalized:
+            return cls.SOURCE_MATERIAL_FORMAT_STORY
+        if "generic" in normalized or "dump" in normalized:
+            return cls.SOURCE_MATERIAL_FORMAT_GENERIC
+        return cls.SOURCE_MATERIAL_FORMAT_GENERIC
+
+    @classmethod
+    def _source_material_format_heuristic(cls, sample: str) -> str:
+        sample_text = str(sample or "").strip()
+        lines = [line.strip() for line in str(sample or "").splitlines() if line.strip()]
+        if not lines:
+            return cls.SOURCE_MATERIAL_FORMAT_GENERIC
+
+        rulebook_lines = 0
+        for line in lines[:80]:
+            if ":" not in line:
+                continue
+            key, value = line.split(":", 1)
+            key = key.strip()
+            value = value.strip()
+            if not key or not value or len(key) > 140:
+                continue
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_\-\s]*", key):
+                rulebook_lines += 1
+
+        if len(lines) == 1 and rulebook_lines == 1:
+            return cls.SOURCE_MATERIAL_FORMAT_RULEBOOK
+
+        if len(lines) >= 4 and rulebook_lines >= max(2, len(lines) * 0.45):
+            return cls.SOURCE_MATERIAL_FORMAT_RULEBOOK
+
+        if "\n\n" in sample_text:
+            return cls.SOURCE_MATERIAL_FORMAT_STORY
+
+        if len(sample_text.split()) >= 140 and any(len(line) > 120 for line in lines):
+            return cls.SOURCE_MATERIAL_FORMAT_STORY
+
+        return cls.SOURCE_MATERIAL_FORMAT_GENERIC
+
+    @classmethod
+    def _source_material_storage_mode(cls, source_format: str) -> str:
+        return cls.SOURCE_MATERIAL_MODE_MAP.get(
+            cls._normalize_source_material_format(source_format),
+            cls.SOURCE_MATERIAL_MODE_MAP[cls.SOURCE_MATERIAL_FORMAT_GENERIC],
+        )
+
+    async def _classify_source_material_format(self, sample_text: str) -> str:
+        sample = str(sample_text or "").strip()
+        if not sample:
+            return self.SOURCE_MATERIAL_FORMAT_GENERIC
+        if self._completion_port is None:
+            return self._source_material_format_heuristic(sample)
+
+        system_prompt = (
+            "Classify the attached source material into exactly one of three categories.\n"
+            "Valid values: story, rulebook, generic.\n"
+            "story = scripted narrative, prose, scenes, dialogue, or outline text.\n"
+            'rulebook = open-set fact list where each fact is usually one line in "KEY: fact" form.\n'
+            "generic = everything else (notes, dumps, mixed structure).\n"
+            'Return ONLY JSON: {"source_material_format": "story|rulebook|generic"}.\n'
+            "Do not include markdown, explanation, or extra keys."
+        )
+        user_prompt = (
+            "Classify this sample from an uploaded source text.\n"
+            "Sample:\n"
+            f"{sample[:4000]}\n"
+            "Return only one JSON key `source_material_format`."
+        )
+        response = None
+        parsed = {}
+        try:
+            response = await self._completion_port.complete(
+                system_prompt,
+                user_prompt,
+                temperature=0.2,
+                max_tokens=120,
+            )
+            response = self._clean_response(response or "")
+            json_text = self._extract_json(response)
+            if json_text:
+                parsed = self._parse_json_lenient(json_text)
+        except Exception as exc:
+            self._logger.warning(
+                "Source material classification failed (LLM parse): %s",
+                exc,
+            )
+
+        if not isinstance(parsed, dict):
+            parsed = {}
+
+        if not parsed:
+            return self._source_material_format_heuristic(sample)
+
+        resolved_format = self._normalize_source_material_format(
+            str(
+                parsed.get("source_material_format")
+                or parsed.get("format")
+                or parsed.get("type")
+                or ""
+            )
+        )
+        if resolved_format:
+            return resolved_format
+        return self._source_material_format_heuristic(sample)
+
+    async def _analyze_literary_style(
+        self,
+        text: str,
+        label: str,
+    ) -> Dict[str, dict]:
+        """Extract prose-craft profiles from literary text."""
+        sample = str(text or "").strip()[:8000]
+        if not sample or self._completion_port is None:
+            return {}
+
+        system_prompt = (
+            "You are a prose-craft analyst. Given a sample of literary text, extract the craft, not the plot. "
+            "Describe sentence rhythm and length patterns, vocabulary register, what the prose avoids, phrasing habits, "
+            "emotional register, punctuation choices, and distinctive texture.\n"
+            "Do NOT summarise events or characters.\n"
+            'Return ONLY JSON: {"profiles": [{"key_suffix": null, "profile": "..."}]}.\n'
+            "key_suffix is null for a single unified profile. If the sample contains distinct registers, "
+            'you MAY split them with key_suffix values like "ARGUMENT" or "TENDER". '
+            f"Each profile must be <= {self.MAX_LITERARY_STYLE_PROFILE_CHARS} characters."
+        )
+        user_prompt = (
+            f'Analyse the prose craft of this sample labelled "{label}".\n'
+            f"Sample:\n{sample}\n"
+            "Return only the JSON object."
+        )
+        parsed: Dict[str, Any] = {}
+        cleaned = ""
+        try:
+            response = await self._completion_port.complete(
+                system_prompt,
+                user_prompt,
+                temperature=0.3,
+                max_tokens=1200,
+            )
+            cleaned = self._clean_response(response or "")
+            json_text = self._extract_json(cleaned)
+            if json_text:
+                parsed = self._parse_json_lenient(json_text)
+        except Exception as exc:
+            self._logger.warning("Literary style analysis failed (LLM parse): %s", exc)
+
+        profiles_raw = parsed.get("profiles") if isinstance(parsed, dict) else None
+        if not isinstance(profiles_raw, list):
+            profiles_raw = []
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        result: Dict[str, dict] = {}
+        for entry in profiles_raw:
+            if not isinstance(entry, dict):
+                continue
+            profile_text = str(entry.get("profile") or "").strip()
+            if not profile_text:
+                continue
+            profile_text = profile_text[: self.MAX_LITERARY_STYLE_PROFILE_CHARS]
+            suffix = str(entry.get("key_suffix") or "").strip()
+            key = f"{label}-{suffix.upper()}" if suffix else label
+            result[key] = {
+                "profile": profile_text,
+                "source_label": label,
+                "created_at": now_iso,
+            }
+
+        if not result and cleaned:
+            result[label] = {
+                "profile": cleaned[: self.MAX_LITERARY_STYLE_PROFILE_CHARS],
+                "source_label": label,
+                "created_at": now_iso,
+            }
+        return result
+
+    # -- Writing fragment extraction (literary analysis → searchable chunks) --
+
+    _WRITING_FRAGMENT_SAMPLE_SIZE = 3000  # chars per passage sample
+    _WRITING_FRAGMENT_MAX_SAMPLES = 12
