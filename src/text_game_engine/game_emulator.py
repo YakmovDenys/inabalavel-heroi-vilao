@@ -3348,3 +3348,548 @@ class GameEmulator:
 
     _WRITING_FRAGMENT_SAMPLE_SIZE = 3000  # chars per passage sample
     _WRITING_FRAGMENT_MAX_SAMPLES = 12
+    _WRITING_FRAGMENT_MIN_SAMPLES = 4
+    _WRITING_FRAGMENT_MAX_CHARS = 800  # max chars per craft fragment
+
+    async def _extract_writing_fragments(
+        self,
+        text: str,
+        label: str,
+    ) -> List[str]:
+        """Extract prose-craft observation fragments from a literary text.
+
+        Samples multiple passages spread throughout the text, sends each
+        to the LLM for craft analysis, and returns a list of short
+        craft-observation strings suitable for embedding and similarity
+        search during gameplay.
+        """
+        full_text = str(text or "").strip()
+        if not full_text or self._completion_port is None:
+            return []
+
+        # Build passage samples spread evenly through the text.
+        sample_size = self._WRITING_FRAGMENT_SAMPLE_SIZE
+        text_len = len(full_text)
+        n_samples = max(
+            self._WRITING_FRAGMENT_MIN_SAMPLES,
+            min(self._WRITING_FRAGMENT_MAX_SAMPLES, text_len // sample_size),
+        )
+        if text_len <= sample_size * 2:
+            passages = [full_text]
+        else:
+            step = max(1, (text_len - sample_size) // (n_samples - 1))
+            passages = []
+            for i in range(n_samples):
+                start = min(i * step, text_len - sample_size)
+                end = start + sample_size
+                passage = full_text[start:end]
+                # Trim to nearest paragraph/sentence boundary.
+                first_newline = passage.find("\n", 40)
+                if first_newline > 0:
+                    passage = passage[first_newline + 1:]
+                last_period = passage.rfind(".", 0, -40)
+                if last_period > 0:
+                    passage = passage[: last_period + 1]
+                passage = passage.strip()
+                if passage:
+                    passages.append(passage)
+
+        if not passages:
+            return []
+
+        system_prompt = (
+            "You are a prose-craft analyst for a text-adventure game engine. "
+            "Given a passage from a literary work, extract CRAFT observations — NOT plot, NOT content.\n"
+            "For each distinct technique you observe, produce a short fragment describing it.\n"
+            "Focus on: sentence rhythm, clause stacking, vocabulary register, "
+            "punctuation choices, metaphor patterns, dialogue-tag texture, "
+            "pacing techniques, tense usage, emotional register, and what the prose avoids.\n"
+            "Tag each fragment with the REGISTER it applies to (e.g. DESCRIPTION, DIALOGUE, "
+            "ACTION, INTROSPECTION, TRANSITION, ATMOSPHERE).\n"
+            'Return ONLY JSON: {"fragments": [{"register": "...", "observation": "..."}]}\n'
+            f"Each observation must be <= {self._WRITING_FRAGMENT_MAX_CHARS} characters. "
+            "Produce 3-6 fragments per passage."
+        )
+
+        async def _analyze_passage(passage: str) -> List[str]:
+            user_prompt = (
+                f'Analyse the prose craft in this passage from "{label}".\n'
+                f"Passage:\n{passage}\n"
+                "Return only the JSON object."
+            )
+            try:
+                response = await self._completion_port.complete(
+                    system_prompt,
+                    user_prompt,
+                    temperature=0.3,
+                    max_tokens=1500,
+                )
+                cleaned = self._clean_response(response or "")
+                json_text = self._extract_json(cleaned)
+                if not json_text:
+                    return []
+                parsed = self._parse_json_lenient(json_text)
+                if not isinstance(parsed, dict):
+                    return []
+                raw_fragments = parsed.get("fragments")
+                if not isinstance(raw_fragments, list):
+                    return []
+                out: List[str] = []
+                for entry in raw_fragments:
+                    if not isinstance(entry, dict):
+                        continue
+                    register = " ".join(str(entry.get("register") or "GENERAL").split()).upper()[:30]
+                    register = "".join(c for c in register if c.isalnum() or c in ("-", "_", " "))
+                    if not register:
+                        register = "GENERAL"
+                    obs = " ".join(str(entry.get("observation") or "").split())
+                    if obs:
+                        obs = obs[: self._WRITING_FRAGMENT_MAX_CHARS]
+                        out.append(f"[{register}] {obs}")
+                return out
+            except Exception as exc:
+                self._logger.warning("Writing fragment extraction failed for a passage: %s", exc)
+                return []
+
+        # Run in parallel batches of 4.
+        all_fragments: List[str] = []
+        batch_size = 4
+        for batch_start in range(0, len(passages), batch_size):
+            batch = passages[batch_start: batch_start + batch_size]
+            results = await asyncio.gather(*[_analyze_passage(p) for p in batch])
+            for result in results:
+                all_fragments.extend(result)
+
+        # Deduplicate very similar fragments (exact match after lowering).
+        seen: set[str] = set()
+        deduped: List[str] = []
+        for frag in all_fragments:
+            key = frag.lower().strip()
+            if key not in seen:
+                seen.add(key)
+                deduped.append(frag)
+        return deduped
+
+    @classmethod
+    def _estimate_attachment_chunk_count(cls, text: str) -> int:
+        chunks, _, _, _, _ = cls._chunk_text_by_tokens(text)
+        return len(chunks)
+
+    @staticmethod
+    def _is_attachment_header_line(line: str) -> bool:
+        stripped = str(line or "").strip()
+        if not stripped:
+            return False
+        if re.match(r"^#{1,6}\s+\S", stripped):
+            return True
+        return bool(re.match(r"^[A-Z0-9][A-Z0-9 _/\-()&'.]{1,80}:\s*$", stripped))
+
+    @staticmethod
+    def _is_attachment_indented_line(line: str) -> bool:
+        raw = str(line or "").rstrip("\n")
+        return bool(re.match(r"^(?:\t+|\s{4,})\S", raw))
+
+    @classmethod
+    def _split_attachment_structural_blocks(cls, text: str) -> list[str]:
+        clean = str(text or "").strip()
+        if not clean:
+            return []
+        lines = clean.splitlines()
+        blocks: list[str] = []
+        current: list[str] = []
+
+        def flush_current() -> None:
+            if not current:
+                return
+            block = "\n".join(current).strip()
+            current.clear()
+            if block:
+                blocks.append(block)
+
+        for raw_line in lines:
+            line = raw_line.rstrip()
+            stripped = line.strip()
+            if not stripped:
+                flush_current()
+                continue
+            if cls._is_attachment_header_line(line):
+                flush_current()
+                blocks.append(stripped)
+                continue
+            if cls._is_attachment_indented_line(raw_line):
+                flush_current()
+                blocks.append(line)
+                continue
+            current.append(line)
+        flush_current()
+        return blocks or [clean]
+
+    @classmethod
+    def _hard_wrap_attachment_text(
+        cls,
+        text: str,
+        *,
+        target_chunk_tokens: int,
+    ) -> list[str]:
+        clean = str(text or "").strip()
+        if not clean:
+            return []
+        chars_per_tok = max(len(clean) / max(glm_token_count(clean), 1), 1.0)
+        target_chars = max(512, int(target_chunk_tokens * chars_per_tok))
+        out: list[str] = []
+        start = 0
+        length = len(clean)
+        while start < length:
+            end = min(length, start + target_chars)
+            if end < length:
+                window = clean[start:end]
+                breakpoints = [
+                    window.rfind("\n\n"),
+                    window.rfind("\n"),
+                    window.rfind("    "),
+                    window.rfind("\t"),
+                    window.rfind(" "),
+                ]
+                best_break = max(breakpoints)
+                if best_break > max(256, target_chars // 3):
+                    end = start + best_break
+            piece = clean[start:end].strip()
+            if piece:
+                out.append(piece)
+            start = max(end, start + 1)
+            while start < length and clean[start].isspace():
+                start += 1
+        return out
+
+    @classmethod
+    def _pack_attachment_chunks(
+        cls,
+        segments: list[str],
+        *,
+        target_chunk_tokens: int,
+    ) -> list[str]:
+        packed: list[str] = []
+        current: list[str] = []
+
+        def flush_current() -> None:
+            if not current:
+                return
+            block = "\n\n".join(current).strip()
+            current.clear()
+            if block:
+                packed.append(block)
+
+        for segment in segments:
+            piece = str(segment or "").strip()
+            if not piece:
+                continue
+            piece_tokens = glm_token_count(piece)
+            if piece_tokens > target_chunk_tokens:
+                flush_current()
+                packed.extend(
+                    cls._hard_wrap_attachment_text(
+                        piece,
+                        target_chunk_tokens=target_chunk_tokens,
+                    )
+                )
+                continue
+            if not current:
+                current.append(piece)
+                continue
+            candidate = "\n\n".join([*current, piece]).strip()
+            if glm_token_count(candidate) <= target_chunk_tokens:
+                current.append(piece)
+                continue
+            flush_current()
+            current.append(piece)
+        flush_current()
+        return packed
+
+    @classmethod
+    def _chunk_text_by_tokens(
+        cls,
+        text: str,
+        *,
+        min_chunk_tokens: Optional[int] = None,
+        max_chunks: Optional[int] = None,
+    ) -> Tuple[List[str], int, int, float, int]:
+        clean = str(text or "").strip()
+        if not clean:
+            return [], 0, 0, 0.0, 0
+        total_tokens = glm_token_count(clean)
+        chunk_floor = max(1, int(min_chunk_tokens or cls.ATTACHMENT_CHUNK_TOKENS))
+        chunk_limit = max(1, int(max_chunks or cls.ATTACHMENT_MAX_CHUNKS))
+        target_chunk_tokens = max(chunk_floor, total_tokens // chunk_limit)
+        chars_per_tok = len(clean) / max(total_tokens, 1)
+        chunk_char_target = max(1, int(target_chunk_tokens * chars_per_tok))
+        blocks = cls._split_attachment_structural_blocks(clean)
+        chunks = cls._pack_attachment_chunks(
+            blocks,
+            target_chunk_tokens=target_chunk_tokens,
+        )
+        if not chunks:
+            chunks = cls._hard_wrap_attachment_text(
+                clean,
+                target_chunk_tokens=target_chunk_tokens,
+            )
+        return chunks, total_tokens, target_chunk_tokens, chars_per_tok, chunk_char_target
+
+    @classmethod
+    def _attachment_setup_length_error(cls, text: str) -> str | None:
+        # Short setup attachments are accepted; no minimum chunk threshold.
+        return None
+
+    @classmethod
+    def _source_material_prompt_payload(cls, campaign_id: str) -> Dict[str, object]:
+        docs = SourceMaterialMemory.list_source_material_documents(
+            str(campaign_id),
+            limit=cls.SOURCE_MATERIAL_MAX_DOCS_IN_PROMPT,
+        )
+        total_chunk_count = 0
+        compact_docs = []
+        source_keys = []
+        for row in docs:
+            try:
+                chunk_count = int(row.get("chunk_count") or 0)
+            except (TypeError, ValueError):
+                chunk_count = 0
+            total_chunk_count += chunk_count
+            document_key = str(row.get("document_key") or "")
+            source_format = cls._source_material_format_heuristic(
+                str(row.get("sample_chunk") or "")
+            )
+            compact_docs.append(
+                {
+                    "document_key": document_key,
+                    "document_label": str(row.get("document_label") or ""),
+                    "chunk_count": chunk_count,
+                    "format": source_format,
+                }
+            )
+            document_keys: list[str] = []
+            if document_key and source_format == "rulebook":
+                units = SourceMaterialMemory.get_source_material_document_units(
+                    str(campaign_id),
+                    document_key,
+                )
+                seen_keys: set[str] = set()
+                for unit in units:
+                    text = str(unit or "").strip()
+                    if not text or ":" not in text:
+                        continue
+                    key = text.split(":", 1)[0].strip()
+                    if not key or key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    document_keys.append(key)
+            source_keys.append(
+                {
+                    "document_key": document_key,
+                    "document_label": str(row.get("document_label") or ""),
+                    "format": source_format,
+                    "keys": document_keys,
+                }
+            )
+        communication_key = cls.communication_rulebook_document_key()
+        rulebook_document_keys = {
+            str(doc.get("document_key") or "").strip()
+            for doc in compact_docs
+            if str(doc.get("format") or "").strip().lower()
+            == cls.SOURCE_MATERIAL_FORMAT_RULEBOOK
+        }
+        digests = {
+            str(doc_key): digest_text
+            for doc_key, digest_text in (
+                SourceMaterialMemory.get_all_source_material_digests(
+                    str(campaign_id),
+                )
+                or {}
+            ).items()
+            if (
+                SourceMaterialMemory._normalize_source_document_key(str(doc_key or ""))
+                != communication_key
+                and str(doc_key or "").strip() not in rulebook_document_keys
+            )
+        }
+        return {
+            "available": bool(compact_docs),
+            "document_count": len(compact_docs),
+            "chunk_count": total_chunk_count,
+            "docs": compact_docs,
+            "keys": source_keys,
+            "digests": digests,
+        }
+
+    async def _summarise_long_text(
+        self,
+        text: str,
+        ctx_message=None,
+        channel=None,
+        summary_instructions: str | None = None,
+    ) -> str:
+        if not text:
+            return ""
+        if self._attachment_processor is None:
+            return text
+
+        progress_channel = channel
+        if progress_channel is None and ctx_message is not None:
+            progress_channel = getattr(ctx_message, "channel", None)
+
+        status_message = None
+
+        async def _progress(update: str):
+            nonlocal status_message
+            if progress_channel is None or not hasattr(progress_channel, "send"):
+                return
+            try:
+                if status_message is None:
+                    status_message = await progress_channel.send(update)
+                elif hasattr(status_message, "edit"):
+                    await status_message.edit(content=update)
+            except Exception:
+                return
+
+        summary = await self._attachment_processor.summarise_long_text(
+            text,
+            progress=_progress if progress_channel is not None else None,
+            summary_instructions=summary_instructions,
+        )
+        if status_message is not None and hasattr(status_message, "delete"):
+            try:
+                await status_message.delete()
+            except Exception:
+                pass
+        return summary
+
+    async def _summarise_chunk(
+        self,
+        chunk_text: str,
+        *,
+        summarise_system: str,
+        summary_max_tokens: int,
+        guard: str,
+    ) -> str:
+        if self._completion_port is None:
+            return ""
+        try:
+            result = await self._completion_port.complete(
+                summarise_system,
+                chunk_text,
+                max_tokens=summary_max_tokens,
+                temperature=0.3,
+            )
+            result = (result or "").strip()
+            if guard not in result:
+                self._logger.warning("Guard token missing, retrying chunk")
+                result = await self._completion_port.complete(
+                    summarise_system,
+                    chunk_text,
+                    max_tokens=summary_max_tokens,
+                    temperature=0.3,
+                )
+                result = (result or "").strip()
+                if guard not in result:
+                    self._logger.warning("Guard token still missing, accepting as-is")
+            return result.replace(guard, "").strip()
+        except Exception as exc:
+            self._logger.warning("Chunk summarisation failed: %s", exc)
+            return ""
+
+    async def _condense(
+        self,
+        idx: int,
+        summary_text: str,
+        *,
+        target_tokens_per: int,
+        target_chars_per: int,
+        guard: str,
+    ) -> tuple[int, str]:
+        if self._completion_port is None:
+            return idx, summary_text
+        condense_system = (
+            f"Condense this summary to roughly {target_tokens_per} tokens "
+            f"(~{target_chars_per} characters) "
+            "while preserving all character names, plot points, and locations. "
+            f"End with: {guard}"
+        )
+        try:
+            result = await self._completion_port.complete(
+                condense_system,
+                summary_text,
+                max_tokens=target_tokens_per + 50,
+                temperature=0.2,
+            )
+            result = (result or "").strip()
+            if guard not in result:
+                self._logger.warning("Guard token missing in condensation, accepting as-is")
+            return idx, result.replace(guard, "").strip()
+        except Exception as exc:
+            self._logger.warning("Condensation failed: %s", exc)
+            return idx, summary_text
+
+    def is_in_setup_mode(self, campaign: Campaign | None) -> bool:
+        if campaign is None:
+            return False
+        state = self.get_campaign_state(campaign)
+        phase = str(state.get("setup_phase") or "").strip()
+        return bool(phase and phase != "completed")
+
+    async def start_campaign_setup(
+        self,
+        campaign_id: str | Campaign,
+        actor_id: str | None = None,
+        raw_name: str | None = None,
+        *,
+        attachment_text: str | None = None,
+        attachment_summary: str | None = None,
+        on_rails: bool = False,
+        use_imdb: bool | None = None,
+        attachment_summary_instructions: str | None = None,
+        ingest_source_material: bool = True,
+    ) -> str:
+        # Legacy compatibility: start_campaign_setup(campaign, raw_name, attachment_summary=...)
+        if isinstance(campaign_id, Campaign):
+            campaign_obj = campaign_id
+            if raw_name is None and isinstance(actor_id, str):
+                raw_name = actor_id
+                actor_id = campaign_obj.created_by_actor_id or "system"
+            elif actor_id is None:
+                actor_id = campaign_obj.created_by_actor_id or "system"
+            campaign_id = campaign_obj.id
+        if raw_name is None:
+            return "Campaign not found."
+        if actor_id is None:
+            actor_id = "system"
+        if attachment_text is None and attachment_summary is not None:
+            attachment_text = attachment_summary
+        effective_use_imdb = (
+            bool(use_imdb) if isinstance(use_imdb, bool) else False
+        )
+
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                return "Campaign not found."
+            state = parse_json_dict(campaign.state_json)
+            if not effective_use_imdb:
+                imdb_results = []
+                imdb_text = ""
+            else:
+                imdb_results = self._imdb_search(raw_name, max_results=3)
+                imdb_text = self._format_imdb_results(imdb_results)
+
+            imdb_context = ""
+            if imdb_text:
+                imdb_context = (
+                    f"\nIMDB search results for '{raw_name}':\n{imdb_text}\n"
+                    "Use these results to help identify the work.\n"
+                )
+            attachment_context = ""
+            if attachment_text:
+                attachment_context = (
+                    "\nThe user also uploaded source material. Summary of uploaded text:\n"
+                    f"{attachment_text}\n"
+                    "Use this to identify the work.\n"
+                )
+
