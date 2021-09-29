@@ -3893,3 +3893,548 @@ class GameEmulator:
                     "Use this to identify the work.\n"
                 )
 
+            is_known = False
+            work_type = None
+            work_desc = ""
+            suggested = raw_name
+            if self._completion_port is not None:
+                classify_system = (
+                    "You classify whether text references a known published work "
+                    "(movie, book, TV show, video game, etc).\n"
+                    "Return ONLY valid JSON with these keys:\n"
+                    '- "is_known_work": boolean\n'
+                    '- "work_type": string or null\n'
+                    '- "work_description": string or null\n'
+                    '- "suggested_title": string\n'
+                    "No markdown, no code fences."
+                )
+                classify_user = (
+                    f"The user wants to play a campaign called: '{raw_name}'.\n"
+                    f"{imdb_context}"
+                    f"{attachment_context}"
+                    "Is this a known published work? Provide the canonical title and description."
+                )
+                try:
+                    response = await self._completion_port.complete(
+                        classify_system,
+                        classify_user,
+                        temperature=0.3,
+                        max_tokens=300,
+                    )
+                    response = self._clean_response(response or "{}")
+                    json_text = self._extract_json(response)
+                    result = self._parse_json_lenient(json_text) if json_text else {}
+                except Exception:
+                    result = {}
+                is_known = bool(result.get("is_known_work", False))
+                work_type = result.get("work_type")
+                work_desc = result.get("work_description") or ""
+                suggested = result.get("suggested_title") or raw_name
+
+            if effective_use_imdb and not is_known and imdb_results:
+                top = imdb_results[0]
+                top = self._imdb_enrich_results([top])[0]
+                is_known = True
+                suggested = str(top.get("title") or suggested)
+                work_type = (str(top.get("type") or "other").lower().replace(" ", "_")) or "other"
+                work_desc = str(top.get("description") or "").strip()
+                if not work_desc:
+                    year_str = f" ({top.get('year')})" if top.get("year") else ""
+                    stars = str(top.get("stars") or "").strip()
+                    work_desc = f"{suggested}{year_str}"
+                    if stars:
+                        work_desc += f" starring {stars}"
+
+            setup_data: dict[str, Any] = {
+                "raw_name": suggested if is_known else raw_name,
+                "is_known_work": is_known,
+                "work_type": work_type,
+                "work_description": work_desc,
+                "imdb_results": (imdb_results or []) if effective_use_imdb else [],
+                "use_imdb": effective_use_imdb,
+                "imdb_opt_in_explicit": bool(use_imdb is True),
+                "requested_by": actor_id,
+                "on_rails_requested": bool(on_rails),
+                "default_persona": await self.generate_campaign_persona(raw_name),
+            }
+            if attachment_text:
+                setup_data["attachment_summary"] = attachment_text
+            if attachment_summary_instructions:
+                setup_data["attachment_summary_instructions"] = str(
+                    attachment_summary_instructions
+                )[:600]
+            if attachment_text and ingest_source_material:
+                try:
+                    source_chunks, _, _, _, _ = self._chunk_text_by_tokens(
+                        attachment_text
+                    )
+                    if source_chunks:
+                        classification_chunk = source_chunks[0]
+                        try:
+                            source_format = await self._classify_source_material_format(
+                                classification_chunk
+                            )
+                        except Exception as exc:
+                            self._logger.warning(
+                                "Source material classification crashed during setup; defaulting generic: %s",
+                                exc,
+                            )
+                            source_format = self.SOURCE_MATERIAL_FORMAT_GENERIC
+                        source_format = self._normalize_source_material_format(source_format)
+                        stored_count, source_key, literary_profiles = await self.ingest_source_material_with_digest(
+                            str(campaign.id),
+                            document_label=str(raw_name or "source-material"),
+                            text=attachment_text,
+                            source_format=source_format,
+                            replace_document=True,
+                        )
+                        if stored_count > 0 or source_key:
+                            setup_data["source_material_document_key"] = source_key
+                        if literary_profiles:
+                            styles = state.get(self.LITERARY_STYLES_STATE_KEY)
+                            if not isinstance(styles, dict):
+                                styles = {}
+                            styles.update(literary_profiles)
+                            state[self.LITERARY_STYLES_STATE_KEY] = styles
+                except Exception:
+                    self._logger.exception(
+                        "Start setup source-material indexing failed for campaign %s",
+                        campaign.id,
+                    )
+
+            state["setup_phase"] = "classify_confirm"
+            state["setup_data"] = setup_data
+            campaign.state_json = self._dump_json(state)
+            campaign.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+        if is_known:
+            msg = (
+                f"I recognize **{setup_data['raw_name']}** as a known {work_type or 'work'}.\n"
+                f"_{work_desc}_\n\n"
+                "Is this correct? Reply **yes** to confirm, or tell me what it actually is."
+            )
+        else:
+            msg = (
+            f"I don't recognize **{raw_name}** as a known published work. "
+            "I'll treat it as an original setting.\n\n"
+            "Is this correct? Reply **yes** to confirm, or tell me what it actually is."
+            )
+        if attachment_text:
+            msg += (
+                "\n\nAttached source text was loaded and will be used during setup generation."
+            )
+        return msg
+
+    async def handle_setup_message(
+        self,
+        campaign_id: str | Any,
+        actor_id: str | Any,
+        message_text: str | Any,
+        *,
+        attachments: list[Any] | None = None,
+        command_prefix: str = "!",
+    ) -> str:
+        # Legacy compatibility:
+        # handle_setup_message(ctx, content, campaign, command_prefix="!")
+        if (
+            not isinstance(campaign_id, (str, int))
+            and hasattr(campaign_id, "guild")
+            and hasattr(campaign_id, "channel")
+            and isinstance(message_text, Campaign)
+        ):
+            ctx = campaign_id
+            content = actor_id
+            campaign = message_text
+            campaign_id = campaign.id
+            actor_id = str(getattr(getattr(ctx, "author", None), "id", "") or campaign.created_by_actor_id or "system")
+            message_text = str(content or "")
+            if attachments is None:
+                ctx_message = getattr(ctx, "message", None)
+                attachments = getattr(ctx_message, "attachments", None)
+
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, str(campaign_id))
+            if campaign is None:
+                return "Campaign not found."
+            state = parse_json_dict(campaign.state_json)
+            setup_data = state.get("setup_data", {})
+            if not isinstance(setup_data, dict):
+                setup_data = {}
+            phase = str(state.get("setup_phase") or "").strip()
+            if not phase:
+                return "Setup is not active."
+
+            clean_text = str(message_text or "").strip()
+            if phase == "classify_confirm":
+                result = await self._setup_handle_classify_confirm(
+                    campaign,
+                    state,
+                    setup_data,
+                    clean_text,
+                    attachments=attachments,
+                )
+            elif phase == "world_structure_pick":
+                result = await self._setup_handle_world_structure_pick(
+                    campaign,
+                    state,
+                    setup_data,
+                    clean_text,
+                )
+            elif phase == "calendar_time_policy_pick":
+                result = await self._setup_handle_calendar_time_policy_pick(
+                    campaign,
+                    state,
+                    setup_data,
+                    clean_text,
+                )
+            elif phase == "genre_pick":
+                result = await self._setup_handle_genre_pick(
+                    campaign,
+                    state,
+                    setup_data,
+                    clean_text,
+                )
+            elif phase == "storyline_pick":
+                result = await self._setup_handle_storyline_pick(
+                    campaign,
+                    state,
+                    setup_data,
+                    clean_text,
+                    actor_id=actor_id,
+                )
+            elif phase == "novel_questions":
+                result = await self._setup_handle_novel_questions(
+                    campaign,
+                    state,
+                    setup_data,
+                    clean_text,
+                    actor_id=actor_id,
+                )
+            elif phase == "finalize":
+                result = await self._setup_finalize(
+                    campaign,
+                    state,
+                    setup_data,
+                    user_id=actor_id,
+                    db_session=session,
+                )
+            else:
+                state.pop("setup_phase", None)
+                state.pop("setup_data", None)
+                result = "Setup cleared. You can now play normally."
+
+            campaign.state_json = self._dump_json(state)
+            campaign.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+            return result
+
+    async def _setup_generate_draft(
+        self,
+        campaign: Campaign,
+        actor_id: str,
+        source_prompt: str,
+        attachment_summary: str,
+        setup_data: dict[str, Any],
+    ) -> dict[str, Any]:
+        default_persona = str(setup_data.get("default_persona") or self.DEFAULT_CAMPAIGN_PERSONA)
+        base = {
+            "summary": source_prompt or campaign.summary or "A new adventure begins.",
+            "state": {
+                "setting": source_prompt or campaign.name,
+                "on_rails": bool(setup_data.get("on_rails", False)),
+                "default_persona": default_persona,
+            },
+            "start_room": {
+                "room_title": "Starting Point",
+                "room_summary": "The first room of your adventure.",
+                "room_description": "A world stirs as your adventure begins.",
+                "exits": ["look around", "move forward"],
+                "location": "start",
+            },
+            "opening": "The world sharpens around you as the adventure begins.",
+            "characters": {},
+        }
+        if self._completion_port is None:
+            return base
+
+        prompt = (
+            "Build campaign setup JSON for a text adventure.\n"
+            "Return strict JSON with keys: summary, state, start_room, opening, characters.\n"
+            f"CAMPAIGN={campaign.name}\n"
+            f"ACTOR={actor_id}\n"
+            f"SOURCE_PROMPT={source_prompt}\n"
+            f"ATTACHMENT_SUMMARY={attachment_summary}\n"
+            f"IMDB_CANDIDATES={self._dump_json(self._imdb_enrich_results(setup_data.get('imdb_candidates', [])))}\n"
+        )
+        try:
+            response = await self._completion_port.complete(
+                "You generate setup JSON only.",
+                prompt,
+                temperature=0.6,
+                max_tokens=1800,
+            )
+            if not response:
+                return base
+            parsed = self._parse_json_lenient(self._extract_json(response) or response)
+            if not isinstance(parsed, dict) or not parsed:
+                return base
+            out = dict(base)
+            out.update({k: v for k, v in parsed.items() if k in out})
+            return out
+        except Exception:
+            return base
+
+    async def _setup_tool_loop(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        campaign: Campaign,
+        *,
+        temperature: float = 0.8,
+        max_tokens: int = 3000,
+        max_tool_steps: int = 6,
+        final_response_instruction: str = "Return your final JSON now.",
+    ) -> str:
+        """Run a lightweight tool loop for setup LLM calls.
+
+        Supports ``source_browse``, ``memory_search`` (source-scoped), and
+        ``name_generate`` so the model can inspect ingested source material
+        before producing its final JSON response.  Returns the raw final
+        response string.
+        """
+        if self._completion_port is None:
+            self._game_log("_setup_tool_loop", "completion_port is None — returning {}")
+            return "{}"
+        augmented_prompt = user_prompt
+        _empty_retries = 0
+        _max_empty_retries = 3
+
+        for _step in range(max_tool_steps + 1):
+            response = await self._completion_port.complete(
+                system_prompt,
+                augmented_prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+            if not response:
+                _empty_retries += 1
+                self._game_log(
+                    "_setup_tool_loop",
+                    f"step={_step} completion_port returned empty/None "
+                    f"(retry {_empty_retries}/{_max_empty_retries})",
+                )
+                if _empty_retries >= _max_empty_retries:
+                    self._game_log(
+                        "_setup_tool_loop",
+                        f"giving up after {_max_empty_retries} empty responses",
+                    )
+                    return "{}"
+                await asyncio.sleep(2.0 * _empty_retries)
+                continue
+            response = self._clean_response(response)
+            json_text = self._extract_json(response)
+            if not json_text:
+                return response
+            try:
+                payload = self._parse_json_lenient(json_text)
+            except Exception:
+                return response
+            if not self._is_tool_call(payload):
+                return response
+
+            tool_name = str(payload.get("tool_call") or "").strip()
+            tool_result = ""
+
+            if tool_name == "source_browse":
+                doc_key = str(payload.get("document_key") or "").strip()[:120]
+                wildcard_raw = payload.get("wildcard")
+                wildcard = (
+                    str(wildcard_raw).strip()[:120]
+                    if wildcard_raw is not None
+                    else ""
+                )
+                wildcard_provided = bool(wildcard)
+                wildcard = wildcard or "%"
+                wildcard_meta = f"wildcard={wildcard!r}"
+                if not wildcard_provided:
+                    wildcard_meta = "wildcard=(omitted)"
+                limit = 255
+                try:
+                    limit = max(1, min(255, int(payload.get("limit") or 255)))
+                except (TypeError, ValueError):
+                    pass
+                lines = self.browse_source_keys(
+                    str(campaign.id),
+                    document_key=doc_key or None,
+                    wildcard=wildcard,
+                    limit=limit,
+                )
+                if lines:
+                    tool_result = (
+                        f"SOURCE_BROWSE_RESULT "
+                        f"(document_key={doc_key or '*'!r}, "
+                        f"{wildcard_meta}, "
+                        f"showing {len(lines)}):\n"
+                        + "\n".join(lines)
+                    )
+                else:
+                    tool_result = (
+                        f"SOURCE_BROWSE_RESULT "
+                        f"(document_key={doc_key or '*'!r}, "
+                        f"{wildcard_meta}): no entries found"
+                    )
+
+            elif tool_name == "memory_search":
+                raw_queries = payload.get("queries") or []
+                if not raw_queries:
+                    legacy = str(payload.get("query") or "").strip()
+                    if legacy:
+                        raw_queries = [legacy]
+                queries = [
+                    str(q).strip()[:200]
+                    for q in (raw_queries if isinstance(raw_queries, list) else [raw_queries])
+                    if str(q or "").strip()
+                ][:6]
+                category = str(payload.get("category") or "source").strip()
+                if not category.startswith("source"):
+                    category = "source"
+                doc_key_scope = None
+                if category.startswith("source:"):
+                    doc_key_scope = category.split(":", 1)[1].strip() or None
+                before_lines = 0
+                after_lines = 0
+                try:
+                    before_lines = max(0, min(10, int(payload.get("before_lines") or 0)))
+                except (TypeError, ValueError):
+                    pass
+                try:
+                    after_lines = max(0, min(10, int(payload.get("after_lines") or 0)))
+                except (TypeError, ValueError):
+                    pass
+                hits: list[str] = []
+                for q in queries:
+                    results = self.search_source_material(
+                        q,
+                        str(campaign.id),
+                        document_key=doc_key_scope,
+                        top_k=5,
+                        before_lines=before_lines,
+                        after_lines=after_lines,
+                    )
+                    for doc_k, doc_l, idx, text, score in results:
+                        if score >= 0.35:
+                            hits.append(f"[{doc_k}#{idx} score={score:.2f}] {text}")
+                if hits:
+                    tool_result = (
+                        "SOURCE_SEARCH_RESULT:\n" + "\n".join(hits[:20])
+                    )
+                else:
+                    tool_result = "SOURCE_SEARCH_RESULT: no relevant hits"
+
+            elif tool_name == "name_generate":
+                raw_origins = payload.get("origins") or []
+                if isinstance(raw_origins, str):
+                    raw_origins = [raw_origins]
+                origins = [
+                    str(o).strip().lower()
+                    for o in raw_origins
+                    if str(o or "").strip()
+                ][:4]
+                ng_gender = str(payload.get("gender") or "both").strip().lower()
+                ng_count = 5
+                try:
+                    ng_count = max(1, min(6, int(payload.get("count") or 5)))
+                except (TypeError, ValueError):
+                    pass
+                ng_context = str(payload.get("context") or "").strip()[:300]
+                names = self._fetch_random_names(
+                    origins=origins or None,
+                    gender=ng_gender,
+                    count=ng_count,
+                )
+                if names:
+                    tool_result = (
+                        f"NAME_GENERATE_RESULT "
+                        f"(origins={origins or 'any'}, gender={ng_gender}):\n"
+                        + "\n".join(f"- {n}" for n in names)
+                    )
+                    if ng_context:
+                        tool_result += f"\nEvaluate against: {ng_context}"
+                    tool_result += (
+                        "\nPick the best fit or call name_generate again "
+                        "with different origins/gender."
+                    )
+                else:
+                    tool_result = (
+                        f"NAME_GENERATE_RESULT (origins={origins or 'any'}): "
+                        "no names returned — try broader origins."
+                    )
+
+            else:
+                tool_result = (
+                    f"UNKNOWN_TOOL: '{tool_name}' is not available during setup. "
+                    "Available tools: source_browse, memory_search, name_generate. "
+                    f"{final_response_instruction}"
+                )
+
+            self._game_log(
+                f"SETUP TOOL LOOP step={_step} tool={tool_name}",
+                tool_result[:2000],
+            )
+            augmented_prompt = f"{augmented_prompt}\n{tool_result}\n"
+
+        # Exhausted steps — force final response.
+        augmented_prompt = (
+            f"{augmented_prompt}\n"
+            f"TOOL_CHAIN_LIMIT: Stop calling tools. {final_response_instruction}\n"
+        )
+        response = await self._completion_port.complete(
+            system_prompt, augmented_prompt, temperature=temperature, max_tokens=max_tokens
+        )
+        return self._clean_response(response or "{}")
+
+    def _normalize_generated_rulebook_lines(self, raw_text: str) -> list[str]:
+        entries: list[str] = []
+        current = ""
+        for raw_line in str(raw_text or "").splitlines():
+            line = " ".join(str(raw_line or "").strip().split())
+            if not line:
+                continue
+            if line.startswith("```"):
+                continue
+            if re.fullmatch(r"[=\-_*#\s]{3,}", line):
+                continue
+            if re.match(r"^[A-Z][A-Z0-9-]{1,80}:\s*\S", line):
+                if current:
+                    entries.append(current)
+                current = line
+                continue
+            if current:
+                current = f"{current} {line}".strip()
+        if current:
+            entries.append(current)
+        cleaned: list[str] = []
+        for entry in entries:
+            compact = re.sub(r"\s+", " ", str(entry or "")).strip()
+            if re.match(r"^[A-Z][A-Z0-9-]{1,80}:\s+\S", compact):
+                cleaned.append(compact[:8000])
+        return cleaned
+
+    def _rulebook_line_key(self, line: object) -> str:
+        text = str(line or "").strip()
+        if not text:
+            return ""
+        match = re.match(r"^([A-Z][A-Z0-9-]{1,80}):\s+\S", text)
+        if not match:
+            return ""
+        return str(match.group(1) or "").strip().upper()
+
+    @classmethod
+    def communication_rulebook_document_key(cls) -> str:
+        return SourceMaterialMemory._normalize_source_document_key(
+            cls.COMMUNICATION_RULEBOOK_DOCUMENT_LABEL
+        )
+
+    @classmethod
+    def _communication_rulebook_lines(cls) -> list[str]:
+        return [
