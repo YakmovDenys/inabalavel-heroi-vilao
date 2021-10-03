@@ -4983,3 +4983,549 @@ class GameEmulator:
             if event.get("kind") == "player":
                 player_name = str(event.get("player_name") or "").strip()
                 if player_name:
+                    label = f"PLAYER {player_name}"
+            elif event.get("kind") == "narrator":
+                label = "NARRATOR"
+            lines.append(
+                f"[TURN #{event.get('turn_id')} | {event.get('created_at') or ''}] {label}: "
+                f"{str(event.get('content') or '').strip()}"
+            )
+        return "\n".join(lines).strip()
+
+    async def _generate_campaign_raw_export_artifacts(
+        self,
+        campaign: Campaign,
+        *,
+        raw_format: str = "jsonl",
+    ) -> dict[str, str]:
+        fmt = str(raw_format or "jsonl").strip().lower()
+        if fmt not in {"script", "markdown", "json", "jsonl", "loglines"}:
+            fmt = "jsonl"
+        events = self._campaign_export_turn_events(campaign)
+        if not events:
+            return {}
+        if fmt == "json":
+            text = self._render_campaign_raw_json(campaign, events)
+        elif fmt == "markdown":
+            text = self._render_campaign_raw_markdown(campaign, events)
+        elif fmt == "script":
+            text = self._render_campaign_raw_script(campaign, events)
+        elif fmt == "loglines":
+            text = self._render_campaign_raw_loglines(campaign, events)
+        else:
+            text = self._render_campaign_raw_jsonl(campaign, events)
+        if not str(text or "").strip():
+            return {}
+        return {self._campaign_raw_export_filename(fmt): str(text or "").strip()}
+
+    async def _generate_campaign_export_artifacts(
+        self,
+        campaign: Campaign,
+    ) -> dict[str, str]:
+        transcript = self._campaign_export_transcript(campaign)
+        if not transcript:
+            return {}
+        campaign_state = self.get_campaign_state(campaign)
+        characters = self.get_campaign_characters(campaign)
+        campaign_players = self._campaign_players_for_prompt(str(campaign.id), limit=24)
+        story_outline = campaign_state.get("story_outline") if isinstance(campaign_state, dict) else {}
+        plot_threads = campaign_state.get("plot_threads") if isinstance(campaign_state, dict) else []
+        chapter_plan = campaign_state.get("chapters") if isinstance(campaign_state, dict) else []
+        consequences = campaign_state.get("consequences") if isinstance(campaign_state, dict) else []
+        model_state = self._build_model_state(campaign_state if isinstance(campaign_state, dict) else {})
+        model_state = self._fit_state_to_budget(model_state, self.MAX_STATE_CHARS)
+        export_summary = await self._generate_campaign_export_digest(campaign, transcript)
+        if not export_summary:
+            export_summary = await self._summarise_long_text(
+                transcript,
+                summary_instructions=(
+                    "Summarise this full campaign playthrough faithfully for export. Preserve lasting facts, "
+                    "character arcs, relationship changes, major reveals, locations, items, chapter beats, "
+                    "timeline changes, unresolved threads, and the current open state. "
+                    "When facts conflict, prefer the later explicit outcome and the persisted world state."
+                ),
+                allow_single_chunk_passthrough=False,
+            )
+        export_summary = str(export_summary or "").strip()
+        export_summary_excerpt = export_summary
+        if len(export_summary_excerpt) > 32000:
+            export_summary_excerpt = export_summary_excerpt[:32000].rsplit(" ", 1)[0].strip() + "\n...[truncated excerpt for prompt budget]"
+        transcript_excerpt = transcript
+        if len(transcript_excerpt) > 20000:
+            transcript_excerpt = transcript_excerpt[:20000].rsplit(" ", 1)[0].strip() + "\n...[truncated excerpt for prompt budget]"
+        source_payload = self._source_material_prompt_payload(str(campaign.id))
+        source_index_hint = self._auto_rulebook_source_index_hint(source_payload)
+        source_tool_instructions = ""
+        if source_index_hint:
+            source_tool_instructions = (
+                "\nYou may inspect existing source material while resolving canon.\n"
+                'To list keys: {"tool_call": "source_browse"}\n'
+                'To browse one doc: {"tool_call": "source_browse", "document_key": "doc-key"}\n'
+                'To search canon: {"tool_call": "memory_search", "category": "source", "queries": ["keyword1", "keyword2"]}\n'
+                "To call a tool, return ONLY the JSON tool_call object. Otherwise return ONLY the requested final text.\n"
+            )
+        export_context = {
+            "campaign_name": campaign.name,
+            "campaign_summary": campaign.summary or "",
+            "story_outline": story_outline,
+            "chapter_plan": chapter_plan,
+            "plot_threads": plot_threads,
+            "consequences": consequences,
+            "current_state": model_state,
+            "characters": characters,
+            "campaign_players": campaign_players,
+        }
+        rulebook_system = (
+            "You convert a completed campaign playthrough into a retrievable rulebook for recreating that tale.\n"
+            "Output ONLY plain text rulebook lines. No markdown. No headers. No bullets. No numbering.\n"
+            "Every line must be fully self-contained and use exactly CATEGORY-TAG: fact text\n"
+            "Use category families such as TONE, SCENE, SETTING, CHAR, PLOT, INTERACTION, GM-RULE, and venue-specific tags.\n"
+            "Treat WORLD_CHARACTERS as NPC-only and CAMPAIGN_PLAYERS as real human player characters. "
+            "In multiplayer campaigns there is no single main character; preserve ensemble structure.\n"
+            "Conflict resolution priority:\n"
+            "1. Persisted current state / current character roster / current chapter state\n"
+            "2. Later explicit turn outcomes in the playthrough summary\n"
+            "3. Repeated consistent facts across the transcript\n"
+            "4. Existing source material for unchanged background canon\n"
+            "If a fact remains uncertain, omit it or phrase it cautiously instead of inventing certainty.\n"
+            "Preserve major arcs, resolved outcomes, and unresolved threads so the tale can be recreated faithfully.\n"
+            "Do not output a generic world summary. Output dense factual rulebook lines only.\n"
+            f"{source_tool_instructions}"
+        )
+        rulebook_user = (
+            f"Generate a campaign rulebook export for '{campaign.name}'.\n"
+            f"{source_index_hint}"
+            "Use the full playthrough summary and current campaign data below.\n"
+            "This export should describe how to faithfully recreate the tale as it was actually played, not just the initial setup.\n\n"
+            f"PLAYTHROUGH ARC DIGEST:\n{export_summary_excerpt or '(none)'}\n\n"
+            f"EARLY TRANSCRIPT EXCERPT:\n{transcript_excerpt or '(none)'}\n\n"
+            f"CAMPAIGN DATA:\n{self._dump_json(export_context)}\n"
+        )
+        self._game_log(
+            f"CAMPAIGN EXPORT RULEBOOK campaign={campaign.id}",
+            f"--- SYSTEM ---\n{rulebook_system}\n--- USER ---\n{rulebook_user}",
+        )
+        rulebook_response = await self._setup_tool_loop(
+            rulebook_system,
+            rulebook_user,
+            campaign,
+            temperature=0.4,
+            max_tokens=self.AUTO_RULEBOOK_MAX_TOKENS,
+            final_response_instruction="Return your final rulebook text now.",
+        )
+        rulebook_lines = self._normalize_generated_rulebook_lines(rulebook_response or "")
+        if len(rulebook_lines) < 12:
+            repair_system = (
+                "You repair campaign export drafts into proper retrievable rulebook lines.\n"
+                "Output ONLY plain text rulebook lines.\n"
+                "Every line must be exactly CATEGORY-TAG: fact text\n"
+                "No prose paragraphs. No markdown. No headers.\n"
+                "Preserve chronology-derived facts, arcs, characters, plotlines, interactions, and GM rules.\n"
+                "If the draft is a summary instead of a rulebook, convert it into many factual rulebook lines."
+            )
+            repair_user = (
+                f"Repair this campaign export into a rulebook for '{campaign.name}'.\n\n"
+                f"DRAFT EXPORT:\n{str(rulebook_response or '').strip() or '(empty)'}\n\n"
+                f"PLAYTHROUGH ARC DIGEST:\n{export_summary_excerpt or '(none)'}\n\n"
+                f"CAMPAIGN DATA:\n{self._dump_json(export_context)}\n"
+            )
+            self._game_log(
+                f"CAMPAIGN EXPORT RULEBOOK REPAIR campaign={campaign.id}",
+                f"--- SYSTEM ---\n{repair_system}\n--- USER ---\n{repair_user}",
+            )
+            repaired = await self._new_gpt(campaign=campaign).turbo_completion(
+                repair_system,
+                repair_user,
+                temperature=0.3,
+                max_tokens=self.AUTO_RULEBOOK_MAX_TOKENS,
+            )
+            repaired_lines = self._normalize_generated_rulebook_lines(repaired or "")
+            if repaired_lines:
+                rulebook_lines = repaired_lines
+        rulebook_text = "\n".join(rulebook_lines).strip()
+        story_prompt_system = (
+            "You convert a completed campaign playthrough into a reusable story generator prompt.\n"
+            "Output ONLY plain text. No markdown fences.\n"
+            "Write a prompt that could recreate the same campaign faithfully: tone, setting, cast, arcs, open threads, "
+            "facts, and the current shape of the story.\n"
+            "Use clear section labels in plain text such as TITLE, GENRE, FORMAT, PLAY MODE, SETTING, PLAYER CHARACTERS, "
+            "NPC CAST, CANON FACTS, MAJOR ARCS, RELATIONSHIPS, OPEN THREADS, OPENING/START STATE, and RECREATION RULES.\n"
+            "If this was multiplayer, state clearly that it is an ensemble campaign with multiple real player characters and no single protagonist.\n"
+            "Resolve conflicts using the same priority order as the rulebook export: persisted current state, later explicit outcomes, repeated consistent facts, then source canon.\n"
+            "Do not write prose fiction. Write a practical generator prompt for reconstructing the campaign.\n"
+            "This must reflect the whole story arc from first turn to last turn, not just the ending state."
+        )
+        story_prompt_user = (
+            f"Generate a story generator prompt export for '{campaign.name}'.\n"
+            "This should function like a canonical recreation prompt for the whole played campaign.\n\n"
+            f"PLAYTHROUGH ARC DIGEST:\n{export_summary_excerpt or '(none)'}\n\n"
+            f"EARLY TRANSCRIPT EXCERPT:\n{transcript_excerpt or '(none)'}\n\n"
+            f"CAMPAIGN DATA:\n{self._dump_json(export_context)}\n"
+        )
+        self._game_log(
+            f"CAMPAIGN EXPORT STORY PROMPT campaign={campaign.id}",
+            f"--- SYSTEM ---\n{story_prompt_system}\n--- USER ---\n{story_prompt_user}",
+        )
+        story_prompt_text = await self._new_gpt(campaign=campaign).turbo_completion(
+            story_prompt_system,
+            story_prompt_user,
+            temperature=0.5,
+            max_tokens=6000,
+        )
+        story_prompt_text = str(story_prompt_text or "").strip()
+        out: dict[str, str] = {}
+        if rulebook_text:
+            out["campaign-rulebook.txt"] = rulebook_text
+        if story_prompt_text:
+            out["campaign-story-prompt.txt"] = story_prompt_text
+        return out
+
+    async def campaign_export(
+        self,
+        campaign_id: str,
+        *,
+        export_type: str = "full",
+        raw_format: str = "jsonl",
+    ) -> dict[str, str]:
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, str(campaign_id))
+            if campaign is None:
+                raise KeyError(f"Unknown campaign: {campaign_id}")
+        export_type_clean = str(export_type or "full").strip().lower()
+        if export_type_clean not in {"full", "raw"}:
+            export_type_clean = "full"
+        if export_type_clean == "raw":
+            export_files = await self._generate_campaign_raw_export_artifacts(
+                campaign,
+                raw_format=raw_format,
+            )
+        else:
+            export_files = await self._generate_campaign_export_artifacts(campaign)
+        docs = self.list_source_material_documents(str(campaign.id), limit=200)
+        source_export_files: dict[str, str] = {}
+        used_names = set(export_files.keys())
+        for row in docs:
+            document_key = str(row.get("document_key") or "").strip()
+            document_label = str(row.get("document_label") or "").strip()
+            if not document_key:
+                continue
+            units = SourceMaterialMemory.get_source_material_document_units(
+                str(campaign.id),
+                document_key,
+            )
+            export_text = self._source_material_export_text(document_key, units)
+            if not export_text:
+                continue
+            filename = self._source_material_export_filename(
+                document_key,
+                document_label,
+                used_names=used_names,
+            )
+            source_export_files[filename] = export_text
+        export_files.update(source_export_files)
+        return export_files
+
+    async def _setup_generate_storyline_variants(
+        self,
+        campaign: Campaign,
+        setup_data: dict[str, Any],
+        user_guidance: str | None = None,
+    ) -> str:
+        is_known = bool(setup_data.get("is_known_work", False))
+        raw_name = str(setup_data.get("raw_name") or campaign.name).strip()
+        work_desc = str(setup_data.get("work_description") or "").strip()
+        work_type = str(setup_data.get("work_type") or "work").strip()
+        imdb_results = setup_data.get("imdb_results", [])
+        if not isinstance(imdb_results, list):
+            imdb_results = []
+        attachment_summary = str(setup_data.get("attachment_summary") or "").strip()
+        world_structure = str(
+            setup_data.get("world_structure") or "character-centric"
+        ).strip().lower()
+        if world_structure == "shared-world":
+            structure_context = (
+                "\nCampaign structure: shared-world.\n"
+                "Build variants around a world many players can inhabit, not a single chosen protagonist.\n"
+                "Do not make the campaign depend on one singular lead character.\n"
+                "The `main_character` field should name a suggested entry point, first viewpoint, or social anchor, "
+                "not the only person the campaign matters to.\n"
+            )
+        else:
+            structure_context = (
+                "\nCampaign structure: character-centric.\n"
+                "Build variants around a strong central player-facing lead or main viewpoint character.\n"
+            )
+
+        # Build source material index hint if docs are available.
+        source_payload = self._source_material_prompt_payload(str(campaign.id))
+        source_index_hint = ""
+        if source_payload.get("available"):
+            docs = source_payload.get("docs") or []
+            doc_formats = {
+                str(doc.get("format") or "generic").strip().lower() for doc in docs
+            }
+            has_rulebook = "rulebook" in doc_formats
+            doc_lines = []
+            for doc in docs:
+                doc_lines.append(
+                    f"  - document_key='{doc.get('document_key')}' "
+                    f"label='{doc.get('document_label')}' "
+                    f"format='{doc.get('format')}' "
+                    f"snippets={doc.get('chunk_count')}"
+                )
+            browse_instruction = (
+                "  Start by enumerating source keys so you know what is available:"
+                "\n  {\"tool_call\": \"source_browse\"}\n"
+                "  Then query only what you need with memory_search.\n"
+            )
+            if has_rulebook:
+                browse_instruction = (
+                    "  Mandatory first step (before any semantic search):"
+                    "\n  {\"tool_call\": \"source_browse\"}\n"
+                    "  (omit wildcard/document filters on this first pass to list all keys).\n"
+                )
+            source_index_hint = (
+                "\nSOURCE_MATERIAL_INDEX: "
+                f"{source_payload.get('document_count')} document(s), "
+                f"{source_payload.get('chunk_count')} total snippet(s).\n"
+                + "\n".join(doc_lines)
+                + "\nIMPORTANT: Before generating variants, browse the source material to understand "
+                "characters, locations, tone, and rules.\n"
+                + browse_instruction
+                + "Then drill into specific entries with:\n"
+                '  {"tool_call": "memory_search", "category": "source", "queries": ["keyword"]}\n'
+                "Only return your final variants JSON after you have reviewed the source material.\n"
+                "If any source document is rulebook-formatted, do not skip source_browse for keys.\n"
+            )
+
+        name_tool_instructions = (
+            "\nYou have a name_generate tool for culturally-appropriate character names.\n"
+            "To generate names filtered by origin:\n"
+            '  {"tool_call": "name_generate", "origins": ["italian"], "gender": "f", "context": "tough bouncer"}\n'
+            "To call a tool, return ONLY the JSON tool_call object (no other keys). "
+            "You will receive the results and can call more tools or return your final response.\n"
+            "Use name_generate for ALL new original characters instead of inventing names.\n"
+        )
+        source_tool_instructions = name_tool_instructions
+        if source_payload.get("available"):
+            docs = source_payload.get("docs") or []
+            has_only_generic = all(
+                str(doc.get("format") or "generic").strip().lower() == "generic"
+                for doc in docs
+            )
+            if has_only_generic:
+                source_tool_instructions = (
+                    "\nYou have tools for source-material exploration, but this source material "
+                    "is currently classified as generic and already summarized in attachment text.\n"
+                    "Only call source tools when you need exact wording beyond the summary:\n"
+                    '  {"tool_call": "memory_search", "category": "source", "queries": ["keyword"]}\n'
+                    "To generate culturally-appropriate character names:\n"
+                    '  {"tool_call": "name_generate", "origins": ["italian"], "gender": "f", "context": "tough bouncer"}\n'
+                    "To call a tool, return ONLY the JSON tool_call object (no other keys). "
+                    "You will receive the results and can call more tools or return your final response.\n"
+                    "Use name_generate for ALL new original characters instead of inventing names.\n"
+                )
+            else:
+                source_tool_instructions = (
+                    "\nYou have tools to inspect ingested source material before generating your response.\n"
+                    "MANDATORY: first, enumerate keys before semantic search:\n"
+                    '  {"tool_call": "source_browse"}\n'
+                    "(omit wildcard on first pass; do not filter yet).\n"
+                    "If you need one document only:\n"
+                    '  {"tool_call": "source_browse", "document_key": "doc-key"}\n'
+                    "After browsing, drill into specifics:\n"
+                    '  {"tool_call": "memory_search", "category": "source", "queries": ["query1", "query2"]}\n'
+                    "To filter entries by wildcard only after initial listing:\n"
+                    '  {"tool_call": "source_browse", "wildcard": "keyword*"}\n'
+                    "To generate culturally-appropriate character names:\n"
+                    '  {"tool_call": "name_generate", "origins": ["italian"], "gender": "f", "context": "tough bouncer"}\n'
+                    "To call a tool, return ONLY the JSON tool_call object (no other keys). "
+                    "You will receive the results and can call more tools or return your final response.\n"
+                    "ALWAYS browse source material before generating variants — "
+                    "the summary alone may not capture all characters, rules, or locations.\n"
+                    "Use name_generate for ALL new original characters instead of inventing names.\n"
+                )
+
+        variants: list[dict[str, Any]] = []
+        result: dict[str, Any] = {}
+        if self._completion_port is not None:
+            system_prompt = (
+                "You are a creative game designer who builds interactive text-adventure campaigns.\n"
+                "For non-canonical/original characters, choose distinctive specific names; avoid generic defaults "
+                "(Morgan, Chen, Mendoza, Rollins, Nakamura, Kai, River) unless source canon requires them.\n"
+                f"{source_tool_instructions}"
+                "Return ONLY valid JSON with key 'variants' containing 2-3 objects.\n"
+                "Each object must include: id, title, summary, main_character, essential_npcs, chapter_outline.\n"
+                "No markdown, no code fences."
+            )
+            imdb_context = ""
+            if imdb_results:
+                imdb_context = f"\nIMDB reference data:\n{self._format_imdb_results(imdb_results)}\n"
+            attachment_context = ""
+            if attachment_summary:
+                attachment_context = (
+                    "\nDetailed source material summary:\n"
+                    f"{attachment_summary}\n"
+                    "Use this summary to create accurate, faithful variants.\n"
+                )
+            guidance_context = ""
+            if user_guidance:
+                guidance_context = (
+                    "\nThe user gave this direction for the variants:\n"
+                    f"{user_guidance}\n"
+                    "Follow these instructions closely when designing the variants.\n"
+                )
+            genre_context = ""
+            genre_pref = setup_data.get("genre_preference")
+            if isinstance(genre_pref, dict):
+                genre_value = str(genre_pref.get("value") or "").strip()
+                genre_kind = str(genre_pref.get("kind") or "").strip().lower()
+                if genre_value:
+                    if genre_kind == "custom":
+                        genre_context = (
+                            "\nGenre direction (custom):\n"
+                            f"{genre_value}\n"
+                            "Treat this as a hard style/tone preference while staying coherent.\n"
+                        )
+                    else:
+                        genre_context = (
+                            f"\nGenre direction: {genre_value}\n"
+                            "Prioritize this tone and genre conventions in all variants.\n"
+                        )
+
+            if is_known:
+                user_prompt = (
+                    f"Generate 2-3 storyline variants for an interactive text-adventure campaign "
+                    f"based on the {work_type}: '{raw_name}'.\n"
+                    f"Description: {work_desc}\n"
+                    f"{imdb_context}"
+                    f"{attachment_context}"
+                    f"{source_index_hint}"
+                    f"{structure_context}"
+                    f"{genre_context}"
+                    f"{guidance_context}"
+                    "Use actual characters, locations, and plot points from the source work."
+                )
+            else:
+                user_prompt = (
+                    f"Generate 2-3 storyline variants for an original text-adventure campaign "
+                    f"called '{raw_name}'.\n"
+                    f"{attachment_context}"
+                    f"{source_index_hint}"
+                    f"{structure_context}"
+                    f"{genre_context}"
+                    f"{guidance_context}"
+                    "Each variant should have a different tone, central conflict, or protagonist archetype. "
+                    "Be creative and specific with character names and chapter titles."
+                )
+
+            self._game_log(
+                f"SETUP VARIANT GENERATION campaign={campaign.id}",
+                f"is_known={is_known} raw_name={raw_name!r} work_desc={work_desc!r}\n"
+                f"--- SYSTEM ---\n{system_prompt}\n--- USER ---\n{user_prompt}",
+            )
+            for attempt in range(4):
+                try:
+                    cur_user = user_prompt
+                    if attempt >= 1:
+                        cur_user = (
+                            f"{user_prompt}\n\n"
+                            "FORMAT REPAIR: Your previous response was invalid or incomplete JSON. "
+                            "Return ONLY one valid JSON object with key 'variants' and no trailing text."
+                        )
+                        self._game_log(
+                            f"SETUP VARIANT RETRY campaign={campaign.id}", cur_user
+                        )
+                    response = await self._setup_tool_loop(
+                        system_prompt,
+                        cur_user,
+                        campaign,
+                        temperature=0.8,
+                        max_tokens=3000,
+                    )
+                    self._game_log("SETUP VARIANT RAW RESPONSE", response or "(empty)")
+                    json_text = self._extract_json(response)
+                    result = self._parse_json_lenient(json_text) if json_text else {}
+                    if isinstance(result.get("variants"), list) and result["variants"]:
+                        break
+                except Exception as exc:
+                    self._logger.warning(
+                        "Storyline variant generation failed (attempt %s): %s",
+                        attempt,
+                        exc,
+                    )
+                    self._game_log("SETUP VARIANT GENERATION FAILED", str(exc))
+                    result = {}
+            raw_variants = result.get("variants", [])
+            if isinstance(raw_variants, list):
+                for idx, row in enumerate(raw_variants[:3], start=1):
+                    if not isinstance(row, dict):
+                        continue
+                    summary = str(row.get("summary") or "").strip()
+                    if not summary:
+                        continue
+                    variants.append(
+                        {
+                            "id": str(row.get("id") or f"variant-{idx}"),
+                            "title": str(row.get("title") or f"Variant {idx}").strip(),
+                            "summary": summary,
+                            "main_character": self._normalize_setup_variant_main_character(
+                                row.get("main_character")
+                            ),
+                            "essential_npcs": self._normalize_setup_variant_npcs(
+                                row.get("essential_npcs", [])
+                            ),
+                            "chapter_outline": self._normalize_setup_variant_chapter_outline(
+                                row.get("chapter_outline", [])
+                            ),
+                        }
+                    )
+
+        if not variants:
+            self._game_log(
+                "SETUP VARIANT FALLBACK",
+                f"result keys={list(result.keys()) if isinstance(result, dict) else 'not-dict'}",
+            )
+            top_imdb = imdb_results[0] if imdb_results else {}
+            cast = top_imdb.get("cast", []) if isinstance(top_imdb, dict) else []
+            main_char = cast[0] if isinstance(cast, list) and cast else "The Protagonist"
+            npcs = cast[1:5] if isinstance(cast, list) and len(cast) > 1 else []
+            synopsis = str(
+                (
+                    (top_imdb.get("synopsis") if isinstance(top_imdb, dict) else "")
+                    or (top_imdb.get("description") if isinstance(top_imdb, dict) else "")
+                    or work_desc
+                    or ""
+                )
+            ).strip()
+            variants = [
+                {
+                    "id": "variant-1",
+                    "title": f"{raw_name}: Faithful Retelling",
+                    "summary": synopsis[:300] if synopsis else f"An interactive adventure set in the world of {raw_name}.",
+                    "main_character": main_char,
+                    "essential_npcs": npcs,
+                    "chapter_outline": [
+                        {"title": "Chapter 1: The Beginning", "summary": "The adventure begins."},
+                        {"title": "Chapter 2: The Challenge", "summary": "Obstacles arise."},
+                        {"title": "Chapter 3: The Resolution", "summary": "The story concludes."},
+                    ],
+                }
+            ]
+
+        setup_data["storyline_variants"] = variants
+        lines = ["**Choose a storyline variant:**\n"]
+        for idx, variant in enumerate(variants, start=1):
+            lines.append(f"**{idx}. {variant.get('title', 'Untitled')}**")
+            lines.append(f"_{variant.get('summary', '')}_")
+            lines.append(
+                f"Main character: {self._format_setup_variant_person(variant.get('main_character', 'TBD'))}"
+            )
+            npcs = variant.get("essential_npcs", [])
+            if isinstance(npcs, list) and npcs:
+                npc_labels = [
+                    self._format_setup_variant_person(npc)
+                    for npc in npcs
+                    if str(self._format_setup_variant_person(npc) or "").strip()
+                ]
+                if npc_labels:
