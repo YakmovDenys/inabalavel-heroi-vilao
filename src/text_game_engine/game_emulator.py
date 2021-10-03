@@ -4438,3 +4438,548 @@ class GameEmulator:
     @classmethod
     def _communication_rulebook_lines(cls) -> list[str]:
         return [
+            f"{rule_key}: {rule_text}"
+            for rule_key, rule_text in cls.DEFAULT_GM_COMMUNICATION_RULES.items()
+        ]
+
+    def _canonical_seed_rulebook_lines(
+        self,
+        campaign_id: str,
+        source_payload: dict[str, Any],
+    ) -> list[str]:
+        docs = source_payload.get("docs") or []
+        out: list[str] = []
+        seen_keys: set[str] = set()
+        auto_key = SourceMaterialMemory._normalize_source_document_key(
+            self.AUTO_RULEBOOK_DOCUMENT_LABEL
+        )
+        communication_key = self.communication_rulebook_document_key()
+        for doc in docs:
+            if not isinstance(doc, dict):
+                continue
+            doc_key = str(doc.get("document_key") or "").strip()
+            doc_label = str(doc.get("document_label") or "").strip()
+            doc_format = str(doc.get("format") or "").strip().lower()
+            if doc_format != self.SOURCE_MATERIAL_FORMAT_RULEBOOK:
+                continue
+            if (
+                doc_label == self.AUTO_RULEBOOK_DOCUMENT_LABEL
+                or doc_key == auto_key
+                or doc_label == self.COMMUNICATION_RULEBOOK_DOCUMENT_LABEL
+                or doc_key == communication_key
+            ):
+                continue
+            units = SourceMaterialMemory.get_source_material_document_units(
+                str(campaign_id),
+                doc_key,
+            )
+            for unit in units:
+                compact = re.sub(r"\s+", " ", str(unit or "").strip()).strip()
+                key = self._rulebook_line_key(compact)
+                if not key or key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                out.append(compact[:8000])
+        return out
+
+    def _merge_generated_rulebook_lines(
+        self,
+        campaign_id: str,
+        source_payload: dict[str, Any],
+        generated_lines: list[str],
+    ) -> list[str]:
+        canonical_lines = self._canonical_seed_rulebook_lines(campaign_id, source_payload)
+        merged: list[str] = list(canonical_lines)
+        seen_keys = {
+            self._rulebook_line_key(line)
+            for line in canonical_lines
+            if self._rulebook_line_key(line)
+        }
+        for line in generated_lines:
+            compact = re.sub(r"\s+", " ", str(line or "").strip()).strip()
+            key = self._rulebook_line_key(compact)
+            if not key or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            merged.append(compact[:8000])
+        return merged
+
+    def _auto_rulebook_source_index_hint(self, source_payload: dict[str, Any]) -> str:
+        if not source_payload.get("available"):
+            return ""
+        doc_lines = []
+        for doc in source_payload.get("docs") or []:
+            if str(doc.get("document_label") or "") == self.AUTO_RULEBOOK_DOCUMENT_LABEL:
+                continue
+            doc_lines.append(
+                f"  - document_key='{doc.get('document_key')}' "
+                f"label='{doc.get('document_label')}' "
+                f"format='{doc.get('format')}' "
+                f"snippets={doc.get('chunk_count')}"
+            )
+        if not doc_lines:
+            return ""
+        return (
+            "\nEXISTING_SOURCE_INDEX:\n"
+            + "\n".join(doc_lines)
+            + "\nIf you need canonical facts from these source docs, inspect them before writing the rulebook.\n"
+            "Start by enumerating keys with:\n"
+            '  {"tool_call": "source_browse"}\n'
+            "Then query specific facts with:\n"
+            '  {"tool_call": "memory_search", "category": "source", "queries": ["keyword"]}\n'
+        )
+
+    async def _generate_campaign_rulebook(
+        self,
+        campaign: Campaign,
+        setup_data: dict[str, Any],
+        chosen: dict[str, Any],
+        world: dict[str, Any],
+    ) -> tuple[int, str]:
+        if self._completion_port is None:
+            return 0, ""
+        attachment_summary = str(setup_data.get("attachment_summary") or "").strip()
+        world_structure = str(
+            setup_data.get("world_structure") or "character-centric"
+        ).strip().lower()
+        if world_structure == "shared-world":
+            structure_context = (
+                "\nCampaign structure: shared-world.\n"
+                "Build variants around a world many players can inhabit, not a single chosen protagonist.\n"
+                "Do not make the campaign depend on one singular lead character.\n"
+                "The `main_character` field should name a suggested entry point, first viewpoint, or social anchor, "
+                "not the only person the campaign matters to.\n"
+            )
+        else:
+            structure_context = (
+                "\nCampaign structure: character-centric.\n"
+                "Build variants around a strong central player-facing lead or main viewpoint character.\n"
+            )
+        source_payload = self._source_material_prompt_payload(str(campaign.id))
+        source_index_hint = self._auto_rulebook_source_index_hint(source_payload)
+        source_tool_instructions = ""
+        if source_index_hint:
+            source_tool_instructions = (
+                "\nYou may inspect existing source material before writing the new rulebook.\n"
+                "To list all keys in available docs:\n"
+                '  {"tool_call": "source_browse"}\n'
+                "To browse one doc:\n"
+                '  {"tool_call": "source_browse", "document_key": "doc-key"}\n'
+                "To filter keys by wildcard:\n"
+                '  {"tool_call": "source_browse", "document_key": "doc-key", "wildcard": "char-*"}\n'
+                "To semantic-search source material:\n"
+                '  {"tool_call": "memory_search", "category": "source", "queries": ["query1", "query2"]}\n'
+                "To call a tool, return ONLY the JSON tool_call object. Otherwise return ONLY the final rulebook text.\n"
+            )
+
+        genre_context = ""
+        genre_pref = setup_data.get("genre_preference")
+        if isinstance(genre_pref, dict):
+            genre_value = str(genre_pref.get("value") or "").strip()
+            if genre_value:
+                genre_context = f"\nGenre direction: {genre_value}\n"
+
+        system_prompt = (
+            "You convert campaign setup material into a retrievable rulebook for an interactive text adventure.\n"
+            "Output ONLY plain text rulebook lines. No markdown. No headers. No bullets. No numbering.\n"
+            "Every output line must be fully self-contained and independently retrievable.\n"
+            "Format every line exactly as CATEGORY-TAG: fact text\n"
+            "Each line should usually be 50-200 words.\n"
+            "Convert story summaries, plot chapters, character notes, and attachment prose into reusable rules and facts.\n"
+            "Do not write scripts or scene transcripts. Do not rely on adjacent lines for context.\n"
+            "Use these category families when relevant: TONE, SCENE, SETTING, CHAR, PLOT, INTERACTION, GM-RULE, MECHANIC, and location-specific tags.\n"
+            "For location-specific tags, use descriptive names that identify the narrative function of the place (e.g. FRAME-NARRATIVE-ATTIC, IVORY-TOWER, SWAMPS-OF-SADNESS) rather than generic labels like BLUE-ROOM or RED-ROOM. The tag should be unambiguous even if encountered outside this campaign's context.\n"
+            "Existing non-auto rulebook source docs are canonical. If an existing source doc already defines a KEY, do not rewrite or replace that KEY. Only add missing keys or new non-conflicting facts.\n"
+            "Required coverage:\n"
+            "- TONE, TONE-RULES, SCENE-OPENING, SETTING-[MAIN]\n"
+            "- For each named character: CHAR-[NAME], CHAR-[NAME]-PERSONALITY, CHAR-[NAME]-DIALOGUE\n"
+            "- For each important plotline: PLOT-[SHORTNAME]\n"
+            "- For major cast first impressions: INTERACTION-NEWCOMER-[NAME]\n"
+            "- GM-RULE-NO-RAILROADING, GM-RULE-[GENRE]-FIRST, GM-RULE-CHARACTERS-FIRST, GM-RULE-PACING, GM-RULE-NAMES, GM-RULE-NO-RECYCLING-NAMES, GM-RULE-ENSEMBLE, GM-RULE-DIALOGUE-OVER-DESCRIPTION, GM-RULE-ALTERNATIVES\n"
+            "If the setting involves intimacy, vulnerability, or explicit consent norms, include TONE-CONSENT and GM-RULE-CONSENT-ENFORCEMENT.\n"
+            "If the setting has money, rooms, rentals, or prices, include GM-RULE-MONEY.\n"
+            "Dialogue lines must show distinct voice. Running jokes, recurring habits, venue rules, and notable recurring objects should become separate retrievable facts when important.\n"
+            "\n"
+            "MECHANIC EXTRACTION — trackable resource systems:\n"
+            "If the source material contains a system where actions have cumulative costs, track it explicitly. Examples: wishes that cost memories, corruption that grows with power use, sanity that erodes, fuel that depletes, trust that accumulates or decays. For each such system, emit:\n"
+            "- MECHANIC-[NAME]: describe the resource, its starting state, what depletes or restores it, and the consequence of exhaustion.\n"
+            "- MECHANIC-[NAME]-COST-TABLE: list each action and its specific cost. Be concrete — 'wish for courage costs memory of mother's voice' is useful, 'wishes cost memories' is not.\n"
+            "The harness can track these as player_state fields (e.g. player.memories_remaining, player.corruption_level). Name the fields in the MECHANIC entry so the GM knows what to update.\n"
+            "\n"
+            "NPC ESCALATION BEHAVIORS:\n"
+            "For each major NPC, CHAR-[NAME]-PERSONALITY must include not just who they are but what they do when the player stalls, refuses, or doesn't engage. Every NPC who needs something from the player must have an escalation path — what concrete action do they take if the moment passes without player response? Passive NPCs who 'wait' or 'invite' must have an UNLOCKED state: what they do when waiting is no longer an option. If the source material shows this (e.g. a character who forces a story loop, sends an emissary, leaves, attacks, or withdraws an offer), capture that escalation explicitly.\n"
+            "\n"
+            "CONVERSATION-TERMINAL NPCs:\n"
+            "Some NPCs do not engage in extended dialogue. If a character's defining trait is apathy, nihilism, hostility, or inscrutability, say so explicitly in their CHAR entry and add: 'This NPC answers once — poorly, reluctantly, or cryptically — and that is all the player gets. Do not let the player re-ask or interrogate. The NPC does not care enough to test the player or withhold strategically. They gave their answer; it was bad; move on.'\n"
+            "\n"
+            "CONFRONTATION SINCERITY:\n"
+            "For NPCs who challenge the player philosophically or morally (villains, tempters, nihilists, gatekeepers), add a CHAR-[NAME]-CONFRONTATION note. The GM must engage with the sincerity of the player's defiance even when the words are plain. 'You're wrong' spoken with conviction is a valid response. The NPC should not dismiss simple sincerity as naive or re-ask until the player delivers a philosophically sophisticated rebuttal. The NPC reacts to the stance, not the eloquence.\n"
+            "Avoid generic AI-default names for any new characters. Ban list: Morgan, Kai, River, Sage, Quinn, Riley, Jordan, Avery, Harper, Rowan, Blake, Skyler, Ash, Nova, Zara, Milo, Ezra, Luna, Marcus; surnames: Chen, Mendoza, Nakamura, Patel, Rollins, Kim, Santos, Okafor, Volkov, Johansson, Delacroix, Venn, Sands, Kade, Park.\n"
+            "Preserve player agency, kindness, and genre tone. Unless the genre explicitly demands otherwise, do not invent trauma hooks or coercive plot pressure.\n"
+            f"{source_tool_instructions}"
+        )
+        user_prompt = (
+            f"Generate a rulebook for campaign '{setup_data.get('raw_name') or campaign.name}'.\n"
+            f"{genre_context}"
+            f"{source_index_hint}"
+            "Use the chosen storyline, expanded world JSON, and any detailed attachment summary below.\n"
+            "If the attachment summary is a story-generator prompt or setup note, translate it into concise retrievable rulebook facts instead of copying it as prose.\n"
+            "If existing source docs contain canonical facts, merge them faithfully into this synthesized rulebook. Existing user-provided rulebook facts always win conflicts by KEY; only supplement them.\n\n"
+            f"Chosen storyline:\n{self._dump_json(chosen)}\n\n"
+            f"Expanded world JSON:\n{self._dump_json(world)}\n\n"
+            f"Detailed attachment summary:\n{attachment_summary or '(none)'}\n"
+        )
+        self._game_log(
+            f"SETUP RULEBOOK GENERATION campaign={campaign.id}",
+            f"--- SYSTEM ---\n{system_prompt}\n--- USER ---\n{user_prompt}",
+        )
+        try:
+            response = await self._setup_tool_loop(
+                system_prompt,
+                user_prompt,
+                campaign,
+                temperature=0.5,
+                max_tokens=self.AUTO_RULEBOOK_MAX_TOKENS,
+                final_response_instruction="Return your final rulebook text now.",
+            )
+        except Exception as exc:
+            self._logger.warning("Campaign rulebook generation failed: %s", exc)
+            self._game_log("SETUP RULEBOOK GENERATION FAILED", str(exc))
+            return 0, ""
+        self._game_log("SETUP RULEBOOK RAW RESPONSE", response or "(empty)")
+        normalized_lines = self._normalize_generated_rulebook_lines(response or "")
+        normalized_lines = self._merge_generated_rulebook_lines(
+            str(campaign.id),
+            source_payload,
+            normalized_lines,
+        )
+        if not normalized_lines:
+            return 0, ""
+        stored_count, document_key = self.ingest_source_material_text(
+            str(campaign.id),
+            document_label=self.AUTO_RULEBOOK_DOCUMENT_LABEL,
+            text="\n".join(normalized_lines),
+            source_format=self.SOURCE_MATERIAL_FORMAT_RULEBOOK,
+            replace_document=True,
+        )
+        if stored_count <= 0:
+            self._game_log(
+                "SETUP RULEBOOK INGEST FAILED",
+                f"document_key={document_key!r}",
+            )
+            return 0, ""
+        return len(normalized_lines), document_key
+
+    def _source_material_export_text(
+        self,
+        document_key: str,
+        units: list[str],
+    ) -> str:
+        clean_units = [str(unit or "").strip() for unit in units if str(unit or "").strip()]
+        if not clean_units:
+            return ""
+        sample = "\n".join(clean_units[:6])
+        inferred_format = self._source_material_format_heuristic(sample)
+        if inferred_format == self.SOURCE_MATERIAL_FORMAT_RULEBOOK:
+            return "\n".join(clean_units).strip()
+        return "\n\n".join(clean_units).strip()
+
+    def _source_material_export_filename(
+        self,
+        document_key: str,
+        document_label: str | None = None,
+        *,
+        used_names: set[str] | None = None,
+    ) -> str:
+        label = " ".join(str(document_label or "").strip().split())
+        if label:
+            base = label[:180]
+        else:
+            key = str(document_key or "").strip().lower()
+            if not key:
+                key = "source-material"
+            base = SourceMaterialMemory._normalize_source_document_key(key) or "source-material"
+            base = base[:180]
+        filename = f"{base}.txt"
+        if used_names is None:
+            return filename
+        if filename not in used_names:
+            used_names.add(filename)
+            return filename
+        fallback_key = (
+            SourceMaterialMemory._normalize_source_document_key(str(document_key or "").strip())
+            or "source-material"
+        )[:80]
+        suffix = 2
+        while True:
+            candidate = f"{base} ({fallback_key}-{suffix}).txt"
+            if candidate not in used_names:
+                used_names.add(candidate)
+                return candidate
+            suffix += 1
+
+    def _campaign_export_transcript(self, campaign: Campaign) -> str:
+        with self._session_factory() as session:
+            turns = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == str(campaign.id))
+                .order_by(Turn.id.asc())
+                .all()
+            )
+        registry = self._campaign_player_registry(str(campaign.id), self._session_factory)
+        by_actor_id = registry.get("by_actor_id", {})
+        lines: list[str] = []
+        for turn in turns:
+            content = str(turn.content or "").strip()
+            if not content:
+                continue
+            if turn.kind == "narrator":
+                content = self._strip_ephemeral_context_lines(content)
+                content = self._strip_narration_footer(content)
+            if not content:
+                continue
+            if turn.kind == "player":
+                entry = by_actor_id.get(str(turn.actor_id or "")) or {}
+                name = str(entry.get("name") or f"Player {turn.actor_id}").strip()
+                lines.append(f"[TURN {turn.id}] PLAYER {name}: {content}")
+            elif turn.kind == "narrator":
+                lines.append(f"[TURN {turn.id}] NARRATOR: {content}")
+            else:
+                lines.append(f"[TURN {turn.id}] {str(turn.kind or 'system').upper()}: {content}")
+        return "\n".join(lines).strip()
+
+    def _campaign_export_turn_events(
+        self,
+        campaign: Campaign,
+    ) -> list[dict[str, Any]]:
+        with self._session_factory() as session:
+            turns = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == str(campaign.id))
+                .order_by(Turn.id.asc())
+                .all()
+            )
+        registry = self._campaign_player_registry(str(campaign.id), self._session_factory)
+        by_actor_id = registry.get("by_actor_id", {})
+        events: list[dict[str, Any]] = []
+        for turn in turns:
+            meta = parse_json_dict(turn.meta_json)
+            if not isinstance(meta, dict):
+                meta = {}
+            actor_entry = by_actor_id.get(str(turn.actor_id or "")) or {}
+            events.append(
+                {
+                    "turn_id": int(turn.id),
+                    "created_at": turn.created_at.isoformat() if turn.created_at else None,
+                    "kind": str(turn.kind or ""),
+                    "actor_id": str(turn.actor_id or "") or None,
+                    "player_name": str(actor_entry.get("name") or "").strip() or None,
+                    "player_slug": str(actor_entry.get("slug") or "").strip() or None,
+                    "session_id": str(turn.session_id or "") or None,
+                    "external_message_id": str(turn.external_message_id or "") or None,
+                    "external_user_message_id": str(turn.external_user_message_id or "") or None,
+                    "content": str(turn.content or ""),
+                    "meta": meta,
+                }
+            )
+        return events
+
+    async def _generate_campaign_export_digest(
+        self,
+        campaign: Campaign,
+        transcript: str,
+    ) -> str:
+        ordered_chunk_digest = await self._summarise_long_text(
+            transcript,
+            summary_instructions=(
+                "This is a complete campaign transcript from the first turn to the latest turn. "
+                "Preserve the entire story arc in chronological order. Do not collapse the story into a vague world-state summary. "
+                "Track what happens early, middle, and late; major and minor arcs; character relationship changes; discoveries; "
+                "state changes; travel; inventory/item changes that mattered; time jumps; player-to-player dynamics; private reveals "
+                "that later became relevant; NPC attitude shifts; recurring jokes; and unresolved threads. "
+                "When facts conflict, preserve both versions if needed but clearly favor the later explicit outcome. "
+                "Be comprehensive and concrete."
+            ),
+            allow_single_chunk_passthrough=False,
+        )
+        ordered_chunk_digest = str(ordered_chunk_digest or "").strip()
+        if not ordered_chunk_digest:
+            return ""
+        digest_system = (
+            "You convert an ordered set of campaign transcript summaries into a faithful whole-campaign digest.\n"
+            "Output ONLY plain text.\n"
+            "This digest must cover the entire story arc from first turn to last turn without flattening it into a generic setting summary.\n"
+            "Use these exact plain-text section labels:\n"
+            "FULL ARC OVERVIEW\n"
+            "CHRONOLOGICAL STORY BEATS\n"
+            "PLAYER THREADS\n"
+            "NPC ARCS\n"
+            "RELATIONSHIPS AND REVEALS\n"
+            "LOCATIONS ITEMS AND STATE CHANGES\n"
+            "OPEN THREADS AND AFTERMATH\n"
+            "CURRENT END STATE\n"
+            "CONFLICT RESOLUTION NOTES\n"
+            "Requirements:\n"
+            "- preserve chronology from opening setup to ending state\n"
+            "- name the real player characters and major NPCs repeatedly where relevant\n"
+            "- mention major chapter/scene transitions when known\n"
+            "- include all lasting arcs, even if they seemed small at the time\n"
+            "- if two facts conflict, choose the most sensible truthful version and say why in CONFLICT RESOLUTION NOTES\n"
+            "- multiplayer campaigns are ensemble stories, not single-protagonist stories\n"
+            "- do not write fiction prose; write a precise reconstruction digest"
+        )
+        digest_user = (
+            f"Campaign: {campaign.name}\n\n"
+            "ORDERED TRANSCRIPT SUMMARY:\n"
+            f"{ordered_chunk_digest}\n"
+        )
+        digest_text = await self._new_gpt(campaign=campaign).turbo_completion(
+            digest_system,
+            digest_user,
+            temperature=0.3,
+            max_tokens=12000,
+        )
+        digest_text = str(digest_text or "").strip()
+        return digest_text or ordered_chunk_digest
+
+    def _campaign_raw_export_filename(self, raw_format: str) -> str:
+        fmt = str(raw_format or "jsonl").strip().lower()
+        if fmt == "json":
+            return "campaign-raw.json"
+        if fmt == "markdown":
+            return "campaign-raw-markdown.md"
+        if fmt == "script":
+            return "campaign-raw-script.txt"
+        if fmt == "loglines":
+            return "campaign-raw-loglines.txt"
+        return "campaign-raw.jsonl"
+
+    def _render_campaign_raw_jsonl(
+        self,
+        campaign: Campaign,
+        events: list[dict[str, Any]],
+    ) -> str:
+        rows: list[dict[str, Any]] = [
+            {
+                "type": "campaign",
+                "campaign_id": str(campaign.id),
+                "campaign_name": str(campaign.name or ""),
+                "created_at": campaign.created_at.isoformat() if campaign.created_at else None,
+                "updated_at": campaign.updated_at.isoformat() if campaign.updated_at else None,
+            }
+        ]
+        rows.extend({"type": "turn", **event} for event in events)
+        return "\n".join(
+            json.dumps(row, ensure_ascii=False, sort_keys=True) for row in rows
+        ).strip()
+
+    def _render_campaign_raw_json(
+        self,
+        campaign: Campaign,
+        events: list[dict[str, Any]],
+    ) -> str:
+        payload = {
+            "campaign": {
+                "id": str(campaign.id),
+                "name": str(campaign.name or ""),
+                "created_at": campaign.created_at.isoformat() if campaign.created_at else None,
+                "updated_at": campaign.updated_at.isoformat() if campaign.updated_at else None,
+            },
+            "events": events,
+        }
+        return json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+
+    def _render_campaign_raw_markdown(
+        self,
+        campaign: Campaign,
+        events: list[dict[str, Any]],
+    ) -> str:
+        lines = [
+            f"# Campaign Raw Export: {campaign.name}",
+            "",
+            "## Table of Contents",
+            "",
+            "- [Campaign Metadata](#campaign-metadata)",
+        ]
+        for event in events:
+            lines.append(f"- [Turn {event.get('turn_id')}](#turn-{event.get('turn_id')})")
+        lines.extend(
+            [
+                "",
+                "## Campaign Metadata",
+                "",
+                f"- Campaign ID: `{campaign.id}`",
+                f"- Created: `{campaign.created_at.isoformat() if campaign.created_at else ''}`",
+                f"- Updated: `{campaign.updated_at.isoformat() if campaign.updated_at else ''}`",
+            ]
+        )
+        for event in events:
+            lines.extend(
+                [
+                    "",
+                    f"## Turn {event.get('turn_id')}",
+                    "",
+                    f"- Kind: `{event.get('kind')}`",
+                    f"- Timestamp: `{event.get('created_at') or ''}`",
+                    f"- Actor ID: `{event.get('actor_id') or ''}`",
+                    f"- Player: `{event.get('player_name') or ''}`",
+                    f"- Player Slug: `{event.get('player_slug') or ''}`",
+                    f"- Session ID: `{event.get('session_id') or ''}`",
+                    "",
+                    "### Content",
+                    "",
+                    "```text",
+                    str(event.get("content") or ""),
+                    "```",
+                    "",
+                    "### Meta",
+                    "",
+                    "```json",
+                    json.dumps(event.get("meta") or {}, ensure_ascii=False, indent=2, sort_keys=True),
+                    "```",
+                ]
+            )
+        return "\n".join(lines).strip()
+
+    def _render_campaign_raw_script(
+        self,
+        campaign: Campaign,
+        events: list[dict[str, Any]],
+    ) -> str:
+        lines = [
+            f"CAMPAIGN\t{campaign.name}",
+            f"\tID\t{campaign.id}",
+            f"\tCREATED\t{campaign.created_at.isoformat() if campaign.created_at else ''}",
+            f"\tUPDATED\t{campaign.updated_at.isoformat() if campaign.updated_at else ''}",
+        ]
+        for event in events:
+            lines.append("")
+            lines.append(f"TURN\t{event.get('turn_id')}")
+            lines.append(f"\tKIND\t{event.get('kind')}")
+            lines.append(f"\tTIMESTAMP\t{event.get('created_at') or ''}")
+            lines.append(f"\tACTOR_ID\t{event.get('actor_id') or ''}")
+            lines.append(f"\tPLAYER\t{event.get('player_name') or ''}")
+            lines.append(f"\tPLAYER_SLUG\t{event.get('player_slug') or ''}")
+            lines.append(f"\tSESSION_ID\t{event.get('session_id') or ''}")
+            lines.append("\tCONTENT")
+            for row in str(event.get("content") or "").splitlines() or [""]:
+                lines.append(f"\t\t{row}")
+            lines.append("\tMETA")
+            meta_text = json.dumps(event.get("meta") or {}, ensure_ascii=False, indent=2, sort_keys=True)
+            for row in meta_text.splitlines():
+                lines.append(f"\t\t{row}")
+        return "\n".join(lines).strip()
+
+    def _render_campaign_raw_loglines(
+        self,
+        campaign: Campaign,
+        events: list[dict[str, Any]],
+    ) -> str:
+        lines = [
+            f"[CAMPAIGN EXPORT] campaign={campaign.id} name={campaign.name!r} turns={len(events)}"
+        ]
+        for event in events:
+            label = str(event.get("kind") or "event").upper()
+            if event.get("kind") == "player":
+                player_name = str(event.get("player_name") or "").strip()
+                if player_name:
