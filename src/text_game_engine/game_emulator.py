@@ -5529,3 +5529,548 @@ class GameEmulator:
                     if str(self._format_setup_variant_person(npc) or "").strip()
                 ]
                 if npc_labels:
+                    lines.append(f"Key NPCs: {', '.join(npc_labels)}")
+            chapters = variant.get("chapter_outline", [])
+            if isinstance(chapters, list) and chapters:
+                titles = []
+                for ch_idx, ch in enumerate(chapters, start=1):
+                    if not isinstance(ch, dict):
+                        continue
+                    title = str(
+                        ch.get("title")
+                        or ch.get("name")
+                        or ch.get("chapter")
+                        or f"Chapter {ch_idx}"
+                    ).strip()
+                    if title:
+                        titles.append(title)
+                if titles:
+                    lines.append(f"Chapters: {' → '.join(titles)}")
+            lines.append("")
+        lines.append(
+            "Reply with **1**, **2**, or **3** to pick your storyline, "
+            "or **retry: <guidance>** to regenerate (e.g. `retry: make it darker`)."
+        )
+        return "\n".join(lines)
+
+    async def _setup_handle_storyline_pick(
+        self,
+        campaign: Campaign,
+        state: dict[str, Any],
+        setup_data: dict[str, Any],
+        message_text: str,
+        actor_id: str,
+    ) -> str:
+        choice = (message_text or "").strip()
+        variants = setup_data.get("storyline_variants", [])
+        if not isinstance(variants, list):
+            variants = []
+
+        if choice.lower().startswith("retry"):
+            guidance = choice.split(":", 1)[1].strip() if ":" in choice else ""
+            state["setup_data"] = setup_data
+            return await self._setup_generate_storyline_variants(
+                campaign,
+                setup_data,
+                user_guidance=guidance or None,
+            )
+
+        try:
+            idx = int(choice) - 1
+        except (ValueError, TypeError):
+            return (
+                f"Please reply with a number (1-{len(variants)}), "
+                "or **retry: <guidance>** to regenerate."
+            )
+        if idx < 0 or idx >= len(variants):
+            return f"Please reply with a number between 1 and {len(variants)}."
+
+        chosen = variants[idx]
+        setup_data["chosen_variant_id"] = chosen.get("id", f"variant-{idx + 1}")
+        if bool(setup_data.get("is_known_work", False)):
+            state["setup_phase"] = "finalize"
+            state["setup_data"] = setup_data
+            return await self._setup_finalize(campaign, state, setup_data, user_id=actor_id)
+
+        state["setup_phase"] = "novel_questions"
+        state["setup_data"] = setup_data
+        return (
+            "A few more questions for your original campaign:\n\n"
+            "1. **On-rails mode?** Should the story strictly follow the chapter outline, "
+            "or allow freeform exploration? (reply **on-rails** or **freeform**)\n"
+        )
+
+    async def _setup_handle_novel_questions(
+        self,
+        campaign: Campaign,
+        state: dict[str, Any],
+        setup_data: dict[str, Any],
+        message_text: str,
+        actor_id: str,
+    ) -> str:
+        answer = (message_text or "").strip().lower()
+        prefs = setup_data.get("novel_preferences", {})
+        if not isinstance(prefs, dict):
+            prefs = {}
+
+        if "on_rails" not in prefs:
+            # Step 1: parse on-rails answer, ask puzzle question
+            if answer in ("on-rails", "onrails", "on rails", "rails", "strict"):
+                prefs["on_rails"] = True
+            else:
+                prefs["on_rails"] = False
+            setup_data["novel_preferences"] = prefs
+            state["setup_data"] = setup_data
+            return (
+                "2. **Puzzle encounters?** Should the campaign include mechanical challenges "
+                "(dice rolls, riddles, mini-games)?\n"
+                "Options: **none** / **light** (environmental puzzles only) / "
+                "**moderate** (+ skill checks & riddles) / **full** (+ mini-games)\n"
+            )
+        else:
+            # Step 2: parse puzzle mode, finalize
+            puzzle_mode = "none"
+            if answer in ("light", "environmental"):
+                puzzle_mode = "light"
+            elif answer in ("moderate", "mod", "skill", "skill checks", "riddles"):
+                puzzle_mode = "moderate"
+            elif answer in ("full", "all", "yes", "heavy", "mini-games", "minigames"):
+                puzzle_mode = "full"
+            prefs["puzzle_mode"] = puzzle_mode
+            setup_data["novel_preferences"] = prefs
+            state["setup_phase"] = "finalize"
+            state["setup_data"] = setup_data
+            return await self._setup_finalize(campaign, state, setup_data, user_id=actor_id)
+
+    @staticmethod
+    def _is_explicit_setup_no(message_text: str) -> tuple[bool, str]:
+        raw = (message_text or "").strip()
+        lowered = raw.lower()
+        if lowered in ("no", "n", "nope", "nah"):
+            return True, ""
+        if lowered.startswith(("no,", "no.", "no:", "no;", "no!", "no-", "nope ", "nah ")):
+            guidance = re.sub(r"^\s*(?:no|nope|nah|n)\b[\s,.:;!\-]*", "", raw, flags=re.IGNORECASE).strip()
+            return True, guidance
+        if lowered.startswith("no "):
+            tail = lowered[3:].lstrip()
+            if re.match(r"^(?:i|we|this|that|it|rather|prefer|want|novel|original|custom|homebrew)\b", tail):
+                guidance = re.sub(r"^\s*(?:no|nope|nah|n)\b[\s,.:;!\-]*", "", raw, flags=re.IGNORECASE).strip()
+                return True, guidance
+        return False, ""
+
+    @staticmethod
+    def _looks_like_novel_intent(message_text: str) -> bool:
+        lowered = (message_text or "").strip().lower()
+        if not lowered:
+            return False
+        markers = (
+            "my own",
+            "original",
+            "custom",
+            "homebrew",
+            "from scratch",
+            "made up",
+        )
+        if any(marker in lowered for marker in markers):
+            return True
+        return bool(
+            re.search(
+                r"\b(i(?:'d| would)? rather|i want|let'?s|make|do)\b.*\b(novel|original|custom|homebrew)\b",
+                lowered,
+            )
+        )
+
+    @classmethod
+    def _setup_genre_prompt(cls) -> str:
+        lines = ["Choose a genre direction before I generate variants:\n"]
+        for idx, (genre, description) in enumerate(cls.SETUP_GENRE_TEMPLATES.items(), 1):
+            lines.append(f"{idx}. **{genre}** — {description}")
+        lines.append(
+            "\nReply with a number or exact genre name.\n"
+            "For custom direction, reply `custom: <your genre description>`."
+        )
+        return "\n".join(lines)
+
+    @classmethod
+    def _parse_setup_genre_choice(
+        cls, content: str
+    ) -> tuple[dict[str, str] | None, str | None]:
+        raw = str(content or "").strip()
+        if not raw:
+            return None, "Please choose a genre."
+
+        genre_keys = list(cls.SETUP_GENRE_TEMPLATES.keys())
+
+        if raw.isdigit():
+            idx = int(raw)
+            if 1 <= idx <= len(genre_keys):
+                genre = genre_keys[idx - 1]
+                return {"kind": "template", "value": genre}, None
+            return None, f"Please choose a number between 1 and {len(genre_keys)}."
+
+        lowered = raw.lower().strip()
+        if lowered.startswith("custom:") or lowered.startswith("other:"):
+            custom = raw.split(":", 1)[1].strip()
+            if len(custom) < 3:
+                return None, "Custom genre is too short. Add a bit more detail."
+            return {"kind": "custom", "value": custom[:200]}, None
+
+        normalized = lowered.replace("_", "-").replace(" ", "-")
+        normalized = re.sub(r"-{2,}", "-", normalized).strip("-")
+        if normalized in cls.SETUP_GENRE_TEMPLATES:
+            return {"kind": "template", "value": normalized}, None
+
+        return {"kind": "custom", "value": raw[:200]}, None
+
+    @classmethod
+    def _setup_world_structure_prompt(cls) -> str:
+        return (
+            "What kind of campaign structure do you want?\n\n"
+            "1. **character-centric** — a main player character / lead viewpoint anchors the campaign.\n"
+            "2. **shared-world** — the world matters more than one singular protagonist; multiple players can inhabit it.\n\n"
+            "Reply with **character-centric** or **shared-world**.\n"
+            "Short aliases also work: **main-player** / **ensemble**."
+        )
+
+    @classmethod
+    def _parse_setup_world_structure_choice(
+        cls,
+        content: str,
+    ) -> tuple[str | None, str | None]:
+        raw = str(content or "").strip().lower()
+        if not raw:
+            return None, "Please choose a campaign structure."
+
+        normalized = raw.replace("_", "-").replace(" ", "-")
+        normalized = re.sub(r"-{2,}", "-", normalized).strip("-")
+        protagonist_tokens = {
+            "1",
+            "character-centric",
+            "charactercentric",
+            "main-player",
+            "main-character",
+            "protagonist",
+            "lead",
+            "solo",
+        }
+        shared_tokens = {
+            "2",
+            "shared-world",
+            "sharedworld",
+            "ensemble",
+            "world-centric",
+            "sandbox",
+            "multi-player",
+            "multiplayer",
+        }
+        if normalized in protagonist_tokens:
+            return "character-centric", None
+        if normalized in shared_tokens:
+            return "shared-world", None
+        return None, "Reply with `character-centric` or `shared-world`."
+
+    @classmethod
+    def _setup_calendar_time_policy_prompt(cls) -> str:
+        return (
+            "How should time and personal calendar events work in this campaign?\n\n"
+            "1. **loose-calendar** — one shared world clock; if another player's progress would skip a personal appointment, the harness slides it forward by one day instead of dropping it.\n"
+            "2. **consequential-calendar** — one shared world clock; if a personal appointment is missed, it stays visible as missed until the player deals with it.\n"
+            "3. **individual-calendars** — each player keeps their own personal game_time and personal calendar pace; players can share a location slug without sharing the same moment.\n\n"
+            "Reply with **loose-calendar**, **consequential-calendar**, or **individual-calendars**.\n"
+            "Short aliases also work: **loose**, **consequential**, **individual**."
+        )
+
+    @classmethod
+    def _parse_setup_calendar_time_policy_choice(
+        cls,
+        content: str,
+    ) -> tuple[dict[str, str] | None, str | None]:
+        raw = str(content or "").strip().lower()
+        if not raw:
+            return None, "Please choose a time/calendar handling mode."
+
+        normalized = raw.replace("_", "-").replace(" ", "-")
+        normalized = re.sub(r"-{2,}", "-", normalized).strip("-")
+        loose_tokens = {
+            "1",
+            "loose",
+            "loose-calendar",
+            "soft-calendar",
+            "floating-calendar",
+            "reschedule",
+        }
+        consequential_tokens = {
+            "2",
+            "consequential",
+            "consequential-calendar",
+            "strict-calendar",
+            "missed-events",
+            "shared-clock",
+        }
+        individual_tokens = {
+            "3",
+            "individual",
+            "individual-calendar",
+            "individual-calendars",
+            "individual-clocks",
+            "async",
+            "asynchronous",
+        }
+        if normalized in loose_tokens:
+            return {
+                "time_model": cls.TIME_MODEL_SHARED_CLOCK,
+                "calendar_policy": cls.CALENDAR_POLICY_LOOSE,
+            }, None
+        if normalized in consequential_tokens:
+            return {
+                "time_model": cls.TIME_MODEL_SHARED_CLOCK,
+                "calendar_policy": cls.CALENDAR_POLICY_CONSEQUENTIAL,
+            }, None
+        if normalized in individual_tokens:
+            return {
+                "time_model": cls.TIME_MODEL_INDIVIDUAL_CLOCKS,
+                "calendar_policy": cls.CALENDAR_POLICY_CONSEQUENTIAL,
+            }, None
+        return None, (
+            "Reply with `loose-calendar`, `consequential-calendar`, or `individual-calendars`."
+        )
+
+    async def _setup_handle_classify_confirm(
+        self,
+        campaign: Campaign,
+        state: dict[str, Any],
+        setup_data: dict[str, Any],
+        message_text: str,
+        attachments: list[Any] | None = None,
+    ) -> str:
+        raw_answer = (message_text or "").strip()
+        answer = raw_answer.lower()
+        user_guidance: str | None = None
+        explicit_no, no_guidance = self._is_explicit_setup_no(raw_answer)
+        novel_intent = self._looks_like_novel_intent(raw_answer)
+        if answer in ("yes", "y", "correct", "yep", "yeah"):
+            confirmed = str(setup_data.get("raw_name") or "").lower()
+            old_results = setup_data.get("imdb_results", [])
+            if isinstance(old_results, list) and old_results and confirmed:
+                best = None
+                for row in old_results:
+                    title = str(row.get("title") or "").lower() if isinstance(row, dict) else ""
+                    if title in confirmed or confirmed in title:
+                        best = row
+                        break
+                setup_data["imdb_results"] = [best] if best else [old_results[0]]
+            if setup_data.get("imdb_results"):
+                setup_data["imdb_results"] = self._imdb_enrich_results(setup_data["imdb_results"])
+        elif explicit_no or answer in ("no", "n", "nope") or novel_intent:
+            setup_data["is_known_work"] = False
+            setup_data["work_type"] = None
+            setup_data["imdb_results"] = []
+            if explicit_no and no_guidance:
+                user_guidance = no_guidance
+                setup_data["work_description"] = no_guidance
+            elif novel_intent:
+                user_guidance = raw_answer
+                setup_data["work_description"] = raw_answer
+            else:
+                setup_data["work_description"] = ""
+        else:
+            use_imdb_cfg = setup_data.get("use_imdb")
+            use_imdb_effective = (
+                bool(use_imdb_cfg)
+                if isinstance(use_imdb_cfg, bool)
+                else False
+            )
+            if not bool(setup_data.get("imdb_opt_in_explicit")):
+                use_imdb_effective = False
+            imdb_results = (
+                []
+                if not use_imdb_effective
+                else self._imdb_search(answer, max_results=3)
+            )
+            result = {}
+            if self._completion_port is not None:
+                imdb_context = ""
+                if imdb_results:
+                    imdb_context = (
+                        f"\nIMDB search results for '{answer}':\n"
+                        f"{self._format_imdb_results(imdb_results)}\n"
+                        "Use these results to help identify the work.\n"
+                    )
+                try:
+                    response = await self._completion_port.complete(
+                        "Return JSON only: is_known_work, work_type, work_description, suggested_title.",
+                        (
+                            f"The user clarified their campaign: '{answer}'.\n"
+                            f"Original input was: '{setup_data.get('raw_name', '')}'.\n"
+                            f"{imdb_context}"
+                            "Classify whether this is a known published work."
+                        ),
+                        temperature=0.3,
+                        max_tokens=300,
+                    )
+                    response = self._clean_response(response or "{}")
+                    json_text = self._extract_json(response)
+                    result = self._parse_json_lenient(json_text) if json_text else {}
+                except Exception:
+                    result = {}
+            setup_data["is_known_work"] = bool(result.get("is_known_work", False))
+            setup_data["work_type"] = result.get("work_type")
+            setup_data["work_description"] = result.get("work_description") or ""
+            setup_data["raw_name"] = result.get("suggested_title") or answer.strip()
+
+            if (
+                use_imdb_effective
+                and not setup_data["is_known_work"]
+                and imdb_results
+                and not novel_intent
+            ):
+                top = imdb_results[0]
+                setup_data["is_known_work"] = True
+                setup_data["raw_name"] = top.get("title") or setup_data["raw_name"]
+                setup_data["work_type"] = (str(top.get("type") or "").lower().replace(" ", "_")) or "other"
+                setup_data["work_description"] = str(top.get("description") or setup_data["work_description"] or "")
+            confirmed = str(setup_data.get("raw_name") or "").lower()
+            if use_imdb_effective and imdb_results and confirmed:
+                best = None
+                for row in imdb_results:
+                    title = str(row.get("title") or "").lower()
+                    if title in confirmed or confirmed in title:
+                        best = row
+                        break
+                setup_data["imdb_results"] = [best] if best else [imdb_results[0]]
+            else:
+                setup_data["imdb_results"] = imdb_results
+            if not use_imdb_effective:
+                setup_data["imdb_results"] = []
+            if setup_data.get("imdb_results"):
+                setup_data["imdb_results"] = self._imdb_enrich_results(setup_data["imdb_results"])
+                top = setup_data["imdb_results"][0]
+                if top.get("description") and not setup_data.get("work_description"):
+                    setup_data["work_description"] = top["description"]
+
+        if attachments:
+            attachment_texts = await extract_attachment_texts(
+                attachments,
+                config=AttachmentProcessingConfig(
+                    attachment_max_bytes=self.ATTACHMENT_MAX_BYTES,
+                    attachment_chunk_tokens=self.ATTACHMENT_CHUNK_TOKENS,
+                    attachment_model_ctx_tokens=self.ATTACHMENT_MODEL_CTX_TOKENS,
+                    attachment_prompt_overhead_tokens=self.ATTACHMENT_PROMPT_OVERHEAD_TOKENS,
+                    attachment_response_reserve_tokens=self.ATTACHMENT_RESPONSE_RESERVE_TOKENS,
+                    attachment_summary_max_tokens=self.ATTACHMENT_SUMMARY_MAX_TOKENS,
+                    attachment_max_parallel=self.ATTACHMENT_MAX_PARALLEL,
+                    attachment_guard_token=self.ATTACHMENT_GUARD_TOKEN,
+                    attachment_max_chunks=self.ATTACHMENT_MAX_CHUNKS,
+                ),
+                logger=self._logger,
+            )
+            summary_parts: list[str] = []
+            if setup_data.get("attachment_summary"):
+                summary_parts.append(str(setup_data.get("attachment_summary")).strip())
+            summary_instructions = str(
+                setup_data.get("attachment_summary_instructions") or ""
+            ).strip()
+            for attachment, extracted in attachment_texts:
+                source_label = self._extract_attachment_label(
+                    [attachment],
+                    fallback=str(setup_data.get("raw_name") or "source-material"),
+                )
+                if isinstance(extracted, str) and extracted.startswith("ERROR:"):
+                    summary_parts.append(f"{source_label}: {extracted}")
+                    continue
+                if not extracted:
+                    continue
+                try:
+                    source_chunks, _, _, _, _ = self._chunk_text_by_tokens(
+                        extracted
+                    )
+                    if source_chunks:
+                        classification_chunk = source_chunks[0]
+                        try:
+                            source_format = await self._classify_source_material_format(
+                                classification_chunk
+                            )
+                        except Exception as exc:
+                            self._logger.warning(
+                                "Setup source material classification failed; defaulting generic: %s",
+                                exc,
+                            )
+                            source_format = self.SOURCE_MATERIAL_FORMAT_GENERIC
+                        source_format = self._normalize_source_material_format(
+                            source_format
+                        )
+                        if source_format == self.SOURCE_MATERIAL_FORMAT_GENERIC:
+                            summary = await self._summarise_long_text(
+                                extracted,
+                                summary_instructions=summary_instructions or None,
+                            )
+                            if summary:
+                                summary_parts.append(f"{source_label}: {summary}")
+                        else:
+                            stored_count, source_key, literary_profiles = await self.ingest_source_material_with_digest(
+                                str(campaign.id),
+                                document_label=source_label,
+                                text=extracted,
+                                source_format=source_format,
+                                replace_document=True,
+                            )
+                            if stored_count > 0 or source_key:
+                                setup_data["source_material_document_key"] = source_key
+                            if literary_profiles:
+                                styles = state.get(self.LITERARY_STYLES_STATE_KEY)
+                                if not isinstance(styles, dict):
+                                    styles = {}
+                                styles.update(literary_profiles)
+                                state[self.LITERARY_STYLES_STATE_KEY] = styles
+                except Exception:
+                    self._logger.exception(
+                        "Setup source-material indexing failed for campaign %s",
+                        campaign.id,
+                    )
+
+            summary_value = "\n\n".join(
+                part for part in summary_parts if part and part.strip()
+            ).strip()
+            if summary_value:
+                setup_data["attachment_summary"] = summary_value
+
+        if user_guidance:
+            setup_data["variant_user_guidance"] = user_guidance
+        state["setup_phase"] = "world_structure_pick"
+        state["setup_data"] = setup_data
+        return self._setup_world_structure_prompt()
+
+    async def _setup_handle_world_structure_pick(
+        self,
+        campaign: Campaign,
+        state: dict[str, Any],
+        setup_data: dict[str, Any],
+        message_text: str,
+    ) -> str:
+        world_structure, error = self._parse_setup_world_structure_choice(message_text)
+        if error:
+            return f"{error}\n\n{self._setup_world_structure_prompt()}"
+        setup_data["world_structure"] = world_structure
+        state["setup_phase"] = "calendar_time_policy_pick"
+        state["setup_data"] = setup_data
+        return self._setup_calendar_time_policy_prompt()
+
+    async def _setup_handle_calendar_time_policy_pick(
+        self,
+        campaign: Campaign,
+        state: dict[str, Any],
+        setup_data: dict[str, Any],
+        message_text: str,
+    ) -> str:
+        choice, error = self._parse_setup_calendar_time_policy_choice(message_text)
+        if error:
+            return f"{error}\n\n{self._setup_calendar_time_policy_prompt()}"
+        setup_data["time_model"] = str(choice.get("time_model") or self.TIME_MODEL_SHARED_CLOCK)
+        setup_data["calendar_policy"] = str(
+            choice.get("calendar_policy") or self.CALENDAR_POLICY_CONSEQUENTIAL
+        )
+        state["setup_phase"] = "genre_pick"
+        state["setup_data"] = setup_data
+        return self._setup_genre_prompt()
+
+    async def _setup_handle_genre_pick(
