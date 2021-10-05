@@ -6619,3 +6619,548 @@ class GameEmulator:
         with self._session_factory() as session:
             player = (
                 session.query(Player)
+                .filter(Player.campaign_id == str(campaign_id))
+                .filter(Player.actor_id == str(user_id))
+                .first()
+            )
+            if player is None:
+                return False, "Player not found."
+            player_state = parse_json_dict(player.state_json)
+            pending_url = player_state.get("pending_avatar_url")
+            if not isinstance(pending_url, str) or not pending_url.strip():
+                return False, "No pending avatar to accept."
+            player_state["avatar_url"] = pending_url.strip()
+            player_state.pop("pending_avatar_url", None)
+            player_state.pop("pending_avatar_prompt", None)
+            player_state.pop("pending_avatar_generated_at", None)
+            player.state_json = self._dump_json(player_state)
+            player.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+            return True, f"Avatar accepted: {player_state.get('avatar_url')}"
+
+    def decline_pending_avatar(self, campaign_id: str | int, user_id: str | int) -> tuple[bool, str]:
+        with self._session_factory() as session:
+            player = (
+                session.query(Player)
+                .filter(Player.campaign_id == str(campaign_id))
+                .filter(Player.actor_id == str(user_id))
+                .first()
+            )
+            if player is None:
+                return False, "Player not found."
+            player_state = parse_json_dict(player.state_json)
+            had_pending = bool(player_state.get("pending_avatar_url"))
+            player_state.pop("pending_avatar_url", None)
+            player_state.pop("pending_avatar_prompt", None)
+            player_state.pop("pending_avatar_generated_at", None)
+            player.state_json = self._dump_json(player_state)
+            player.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+            if had_pending:
+                return True, "Pending avatar discarded."
+            return False, "No pending avatar to discard."
+
+    def _normalize_match_text(self, value: object) -> str:
+        if value is None:
+            return ""
+        text = str(value).strip().lower()
+        return re.sub(r"\s+", " ", text)
+
+    @staticmethod
+    def _normalize_location_key(value: object) -> str:
+        """Collapse a location key to a canonical alphanumeric form.
+
+        Both human-readable names (``"Nothing's Edge Approach"``) and
+        slug-style keys (``"nothing-edge-approach"``) normalise to the
+        same string (``"nothingsedgeapproach"``), so they compare equal
+        regardless of which format was used at storage time.
+        """
+        if value is None:
+            return ""
+        return re.sub(r"[^a-z0-9]", "", str(value).strip().lower())
+
+    def _room_key_from_player_state(self, player_state: Dict[str, object]) -> str:
+        if not isinstance(player_state, dict):
+            return "unknown-room"
+        for key in ("location_key", "room_id", "location", "room_title", "room_summary"):
+            raw = player_state.get(key)
+            normalized = self._normalize_match_text(raw)
+            if normalized:
+                return normalized[:120]
+        return "unknown-room"
+
+    def _same_scene(self, actor_state: Dict[str, object], other_state: Dict[str, object]) -> bool:
+        if not isinstance(actor_state, dict) or not isinstance(other_state, dict):
+            return False
+        actor_room_id = self._normalize_match_text(actor_state.get("room_id"))
+        other_room_id = self._normalize_match_text(other_state.get("room_id"))
+        if actor_room_id and other_room_id:
+            return actor_room_id == other_room_id
+
+        actor_location = self._normalize_match_text(actor_state.get("location"))
+        other_location = self._normalize_match_text(other_state.get("location"))
+        actor_title = self._normalize_match_text(actor_state.get("room_title"))
+        other_title = self._normalize_match_text(other_state.get("room_title"))
+        actor_summary = self._normalize_match_text(actor_state.get("room_summary"))
+        other_summary = self._normalize_match_text(other_state.get("room_summary"))
+
+        if actor_location and other_location and actor_location == other_location:
+            title_known = bool(actor_title and other_title)
+            summary_known = bool(actor_summary and other_summary)
+            title_match = title_known and actor_title == other_title
+            summary_match = summary_known and actor_summary == other_summary
+            if title_known or summary_known:
+                return title_match or summary_match
+            return True
+
+        if (not actor_location and not other_location) and actor_title and other_title:
+            if actor_title != other_title:
+                return False
+            if actor_summary and other_summary:
+                return actor_summary == other_summary
+            return False
+        return False
+
+    def _build_attribute_cues(self, attributes: Dict[str, int]) -> List[str]:
+        if not isinstance(attributes, dict):
+            return []
+        ranked = [(str(key), value) for key, value in attributes.items() if isinstance(value, int)]
+        ranked.sort(key=lambda item: item[1], reverse=True)
+        return [f"{key} {value}" for key, value in ranked[:2]]
+
+    def _build_party_snapshot_for_prompt(
+        self,
+        campaign: Campaign,
+        actor: Player,
+        actor_state: Dict[str, object],
+    ) -> List[Dict[str, object]]:
+        out: List[Dict[str, object]] = []
+        with self._session_factory() as session:
+            players = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign.id)
+                .order_by(Player.last_active_at.desc())
+                .all()
+            )
+            for entry in players:
+                state = parse_json_dict(entry.state_json)
+                is_co_located = entry.actor_id == actor.actor_id or self._same_scene(actor_state, state)
+                fallback_name = f"Adventurer-{entry.actor_id[-4:]}" if entry.actor_id else "Adventurer"
+                display_name = str(state.get("character_name") or fallback_name).strip()
+                player_slug = self._player_visibility_slug(entry.actor_id)
+                record: Dict[str, object] = {
+                    "actor_id": entry.actor_id,
+                    "discord_mention": f"<@{entry.actor_id}>",
+                    "name": display_name,
+                    "player_slug": player_slug,
+                    "is_actor": entry.actor_id == actor.actor_id,
+                }
+                record["location"] = state.get("location")
+                record["room_title"] = state.get("room_title")
+                if is_co_located:
+                    persona = str(state.get("persona") or "").strip()
+                    if persona:
+                        persona = self._trim_text(persona, self.MAX_PERSONA_PROMPT_CHARS)
+                        persona = " ".join(persona.split()[:18])
+                    attributes = self.get_player_attributes(entry)
+                    attribute_cues = self._build_attribute_cues(attributes)
+                    record.update({
+                        "level": entry.level,
+                        "persona": persona,
+                        "attribute_cues": attribute_cues,
+                        "game_time": state.get("game_time") if isinstance(state.get("game_time"), dict) else None,
+                    })
+                out.append(record)
+                if len(out) >= self.MAX_PARTY_CONTEXT_PLAYERS:
+                    break
+        return out
+
+    def _build_scene_avatar_references(
+        self,
+        campaign: Campaign | None,
+        actor: Player | None,
+        actor_state: Dict[str, object],
+    ) -> List[Dict[str, object]]:
+        if campaign is None or actor is None:
+            return []
+        refs: List[Dict[str, object]] = []
+        seen_urls: set[str] = set()
+        with self._session_factory() as session:
+            players = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign.id)
+                .order_by(Player.last_active_at.desc())
+                .all()
+            )
+            for entry in players:
+                state = parse_json_dict(entry.state_json)
+                if entry.actor_id != actor.actor_id and not self._same_scene(actor_state, state):
+                    continue
+                avatar_url = state.get("avatar_url")
+                if not isinstance(avatar_url, str):
+                    continue
+                avatar_url = avatar_url.strip()
+                if not avatar_url or avatar_url in seen_urls:
+                    continue
+                if self._is_image_url_404(avatar_url):
+                    continue
+                seen_urls.add(avatar_url)
+                suffix = entry.actor_id[-4:] if entry.actor_id else "anon"
+                identity = str(state.get("character_name") or f"Adventurer-{suffix}").strip()
+                refs.append(
+                    {
+                        "user_id": entry.actor_id,
+                        "name": identity,
+                        "url": avatar_url,
+                        "is_actor": entry.actor_id == actor.actor_id,
+                    }
+                )
+                if len(refs) >= self.MAX_SCENE_REFERENCE_IMAGES - 1:
+                    break
+        return refs
+
+    def _compose_scene_prompt_with_references(
+        self,
+        scene_prompt: str,
+        has_room_reference: bool,
+        avatar_refs: List[Dict[str, object]],
+    ) -> str:
+        prompt = (scene_prompt or "").strip()
+        if not prompt:
+            return ""
+        directives: List[str] = []
+        image_index = 2 if has_room_reference else 1
+        for ref in avatar_refs:
+            name = self._scene_image_reference_name(ref.get("name"))
+            directives.append(f"Render {name} to match the person in image {image_index}.")
+            image_index += 1
+        if directives:
+            prompt = f"{' '.join(directives)} {prompt}"
+        prompt = re.sub(r"\s+", " ", prompt).strip()
+        return prompt
+
+    @staticmethod
+    def _scene_image_reference_name(value: object) -> str:
+        words = [part for part in re.split(r"\s+", str(value or "").strip()) if part]
+        if not words:
+            return "character"
+        return " ".join(words[:2])
+
+    def _compose_empty_room_scene_prompt(
+        self,
+        scene_prompt: str,
+        player_state: Dict[str, object],
+    ) -> str:
+        room_title = str(player_state.get("room_title") or "").strip()
+        location = str(player_state.get("location") or "").strip()
+        room_summary = str(player_state.get("room_summary") or "").strip()
+        room_description = str(player_state.get("room_description") or "").strip()
+
+        room_label = room_title or location or "the current room"
+        detail_text = room_description or room_summary or (scene_prompt or "").strip()
+        prompt = (
+            f"Environmental establishing shot of {room_label}. "
+            f"{detail_text} "
+            "No characters, no people, no creatures, no animals, no humanoids. "
+            "Focus on architecture, props, lighting, and atmosphere only."
+        )
+        prompt = re.sub(r"\s+", " ", prompt).strip()
+        return prompt
+
+    def _missing_scene_names(self, scene_prompt: str, party_snapshot: List[Dict[str, object]]) -> List[str]:
+        prompt_l = (scene_prompt or "").lower()
+        missing: List[str] = []
+        for entry in party_snapshot:
+            name = str(entry.get("name") or "").strip()
+            if not name:
+                continue
+            name_l = name.lower()
+            name_pattern = re.escape(name_l).replace(r"\ ", r"\s+")
+            if not re.search(rf"(?<![a-z0-9]){name_pattern}(?![a-z0-9])", prompt_l):
+                missing.append(name)
+        return missing
+
+    def _enrich_scene_image_prompt(
+        self,
+        scene_prompt: str,
+        player_state: Dict[str, object],
+        party_snapshot: List[Dict[str, object]],
+    ) -> str:
+        if not isinstance(scene_prompt, str):
+            return ""
+        prompt = scene_prompt.strip()
+        if not prompt:
+            return ""
+        pending_prefixes: List[str] = []
+        room_bits: List[str] = []
+        room_title = str(player_state.get("room_title") or "").strip()
+        location = str(player_state.get("location") or "").strip()
+        if room_title:
+            room_bits.append(room_title)
+        if location and self._normalize_match_text(location) != self._normalize_match_text(room_title):
+            room_bits.append(location)
+        room_clause = ", ".join(room_bits).strip()
+        if room_clause and room_clause.lower() not in prompt.lower():
+            pending_prefixes.append(f"Location: {room_clause}.")
+
+        missing_names = self._missing_scene_names(prompt, party_snapshot)
+        if missing_names:
+            cast_fragments: List[str] = []
+            for entry in party_snapshot:
+                name = str(entry.get("name") or "").strip()
+                if not name or name not in missing_names:
+                    continue
+                tags: List[str] = []
+                persona = str(entry.get("persona") or "").strip()
+                if persona:
+                    tags.append(persona)
+                cues = entry.get("attribute_cues") or []
+                if cues:
+                    tags.append(" / ".join([str(cue) for cue in cues[:2]]))
+                cast_fragments.append(f"{name} ({'; '.join(tags)})" if tags else name)
+            if cast_fragments:
+                pending_prefixes.append(f"Characters: {'; '.join(cast_fragments)}.")
+
+        if pending_prefixes:
+            prompt = f"{' '.join(pending_prefixes)} {prompt}".strip()
+        prompt = re.sub(r"\s+", " ", prompt).strip()
+        return prompt
+
+    def _compose_avatar_prompt(
+        self,
+        player_state: Dict[str, object],
+        requested_prompt: str,
+        fallback_name: str,
+    ) -> str:
+        identity = str(player_state.get("character_name") or fallback_name or "adventurer").strip()
+        persona = str(player_state.get("persona") or "").strip()
+        prompt_parts = [
+            f"Single-character concept portrait of {identity}.",
+            requested_prompt.strip(),
+            "isolated subject",
+            "full body",
+            "centered composition",
+        ]
+        if persona:
+            prompt_parts.insert(1, f"Appearance: {persona}.")
+        composed = " ".join([part for part in prompt_parts if part])
+        composed = re.sub(r"\s+", " ", composed).strip()
+        return self._trim_text(composed, 900)
+
+    def _gpu_worker_available(self) -> bool:
+        if self._media_port is None:
+            return False
+        try:
+            return bool(self._media_port.gpu_worker_available())
+        except Exception:
+            return False
+
+    def _build_synthetic_generation_context(self, channel, user_id: str):
+        return {
+            "channel_id": str(getattr(channel, "id", channel)),
+            "user_id": str(user_id),
+        }
+
+    async def _enqueue_scene_image(
+        self,
+        ctx,
+        scene_image_prompt: str,
+        campaign_id: Optional[str] = None,
+        room_key: Optional[str] = None,
+    ):
+        if not scene_image_prompt:
+            return
+        if not self._gpu_worker_available():
+            return
+        if self._media_port is None:
+            return
+
+        actor_id = str(getattr(getattr(ctx, "author", None), "id", "") or "")
+        channel_id = str(getattr(getattr(ctx, "channel", None), "id", "") or "")
+        if not actor_id:
+            return
+
+        reference_images: List[str] = []
+        avatar_refs: List[Dict[str, object]] = []
+        selected_model = self.DEFAULT_SCENE_IMAGE_MODEL
+        prompt_for_generation = scene_image_prompt
+        should_store_room_image = False
+        has_room_reference = False
+        player_state_for_prompt: Dict[str, object] = {}
+
+        if campaign_id is not None:
+            with self._session_factory() as session:
+                campaign = session.get(Campaign, str(campaign_id))
+                if campaign is not None:
+                    campaign_state = parse_json_dict(campaign.state_json)
+                    model_override = campaign_state.get("scene_image_model")
+                    if isinstance(model_override, str) and model_override.strip():
+                        selected_model = model_override.strip()
+                    player = (
+                        session.query(Player)
+                        .filter(Player.campaign_id == campaign.id)
+                        .filter(Player.actor_id == actor_id)
+                        .first()
+                    )
+                    player_state = parse_json_dict(player.state_json) if player is not None else {}
+                    player_state_for_prompt = player_state
+                    if not room_key:
+                        room_key = self._room_key_from_player_state(player_state)
+                    if room_key:
+                        cached_url = self.get_room_scene_image_url(campaign, room_key)
+                        if cached_url and self._is_image_url_404(cached_url):
+                            self.clear_room_scene_image_url(campaign, room_key)
+                            cached_url = None
+                        if cached_url:
+                            reference_images.append(cached_url)
+                            has_room_reference = True
+                        else:
+                            should_store_room_image = True
+                    if player is not None and not should_store_room_image:
+                        avatar_refs = self._build_scene_avatar_references(campaign, player, player_state)
+                        for ref in avatar_refs:
+                            ref_url = str(ref.get("url") or "").strip()
+                            if not ref_url or ref_url in reference_images:
+                                continue
+                            reference_images.append(ref_url)
+                            if len(reference_images) >= self.MAX_SCENE_REFERENCE_IMAGES:
+                                break
+                    if should_store_room_image:
+                        prompt_for_generation = self._compose_empty_room_scene_prompt(
+                            scene_image_prompt,
+                            player_state=player_state_for_prompt,
+                        )
+                    else:
+                        prompt_for_generation = self._compose_scene_prompt_with_references(
+                            scene_image_prompt,
+                            has_room_reference=has_room_reference,
+                            avatar_refs=avatar_refs[: max(self.MAX_SCENE_REFERENCE_IMAGES - 1, 0)],
+                        )
+        prefix = self.SCENE_IMAGE_PRESERVE_PREFIX.strip() if has_room_reference else ""
+        if prefix and not prompt_for_generation.lower().startswith(prefix.lower()):
+            prompt_for_generation = f"{prefix}. {prompt_for_generation}".strip()
+
+        metadata = {
+            "game_scene": True,
+            "game_store_image": should_store_room_image,
+            "game_seed_room_image": should_store_room_image,
+            "game_scene_prompt": scene_image_prompt,
+            "game_campaign_id": str(campaign_id) if campaign_id is not None else None,
+            "game_room_key": room_key,
+            "game_user_id": actor_id,
+        }
+        try:
+            await self._media_port.enqueue_scene_generation(
+                actor_id=actor_id,
+                prompt=prompt_for_generation,
+                model=selected_model,
+                reference_images=reference_images if reference_images else None,
+                metadata=metadata,
+                channel_id=channel_id or None,
+            )
+        except Exception:
+            return
+
+    async def enqueue_scene_composite_from_seed(
+        self,
+        channel,
+        campaign_id: str | int,
+        room_key: str,
+        user_id: str | int,
+        scene_prompt: str,
+        base_image_url: str,
+    ) -> bool:
+        if not self._gpu_worker_available():
+            return False
+        if not campaign_id or not room_key or not user_id:
+            return False
+        if not isinstance(scene_prompt, str) or not scene_prompt.strip():
+            return False
+        if not isinstance(base_image_url, str) or not base_image_url.strip():
+            return False
+        if self._media_port is None:
+            return False
+
+        reference_images: List[str] = [base_image_url.strip()]
+        avatar_refs: List[Dict[str, object]] = []
+        selected_model = self.DEFAULT_SCENE_IMAGE_MODEL
+
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, str(campaign_id))
+            if campaign is None:
+                return False
+            campaign_state = parse_json_dict(campaign.state_json)
+            model_override = campaign_state.get("scene_image_model")
+            if isinstance(model_override, str) and model_override.strip():
+                selected_model = model_override.strip()
+            player = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign.id)
+                .filter(Player.actor_id == str(user_id))
+                .first()
+            )
+            player_state = parse_json_dict(player.state_json) if player is not None else {}
+            if player is not None:
+                avatar_refs = self._build_scene_avatar_references(campaign, player, player_state)
+                for ref in avatar_refs:
+                    ref_url = str(ref.get("url") or "").strip()
+                    if not ref_url or ref_url in reference_images:
+                        continue
+                    reference_images.append(ref_url)
+                    if len(reference_images) >= self.MAX_SCENE_REFERENCE_IMAGES:
+                        break
+
+        composed_prompt = self._compose_scene_prompt_with_references(
+            scene_prompt.strip(),
+            has_room_reference=True,
+            avatar_refs=avatar_refs[: max(self.MAX_SCENE_REFERENCE_IMAGES - 1, 0)],
+        )
+        if not composed_prompt:
+            return False
+        metadata = {
+            "game_scene": True,
+            "game_store_image": False,
+            "game_seed_room_image": False,
+            "game_campaign_id": str(campaign_id),
+            "game_room_key": room_key,
+            "game_user_id": str(user_id),
+        }
+        channel_id = str(getattr(channel, "id", channel))
+        try:
+            return await self._media_port.enqueue_scene_generation(
+                actor_id=str(user_id),
+                prompt=composed_prompt,
+                model=selected_model,
+                reference_images=reference_images,
+                metadata=metadata,
+                channel_id=channel_id,
+            )
+        except Exception:
+            return False
+
+    async def enqueue_avatar_generation(
+        self,
+        ctx,
+        campaign: Campaign,
+        player: Player,
+        requested_prompt: str,
+    ) -> tuple[bool, str]:
+        if not requested_prompt or not requested_prompt.strip():
+            return False, "Avatar prompt cannot be empty."
+        if not self._gpu_worker_available():
+            return False, "No GPU workers available right now."
+        if self._media_port is None:
+            return False, "Image generation integration is not configured."
+
+        player_state = self.get_player_state(player)
+        fallback_name = getattr(getattr(ctx, "author", None), "display_name", "adventurer")
+        composed_prompt = self._compose_avatar_prompt(
+            player_state,
+            requested_prompt=requested_prompt,
+            fallback_name=fallback_name,
+        )
+        campaign_state = self.get_campaign_state(campaign)
+        selected_model = campaign_state.get("avatar_image_model")
+        if not isinstance(selected_model, str) or not selected_model.strip():
+            selected_model = self.DEFAULT_AVATAR_IMAGE_MODEL
+
