@@ -6074,3 +6074,548 @@ class GameEmulator:
         return self._setup_genre_prompt()
 
     async def _setup_handle_genre_pick(
+        self,
+        campaign: Campaign,
+        state: dict[str, Any],
+        setup_data: dict[str, Any],
+        message_text: str,
+    ) -> str:
+        genre_pref, error = self._parse_setup_genre_choice(message_text)
+        if error:
+            return f"{error}\n\n{self._setup_genre_prompt()}"
+
+        setup_data["genre_preference"] = genre_pref
+        user_guidance = (
+            str(setup_data.pop("variant_user_guidance", "") or "").strip() or None
+        )
+        variants_msg = await self._setup_generate_storyline_variants(
+            campaign,
+            setup_data,
+            user_guidance=user_guidance,
+        )
+        state["setup_phase"] = "storyline_pick"
+        state["setup_data"] = setup_data
+        return variants_msg
+
+    async def _setup_finalize(
+        self,
+        campaign: Campaign,
+        state: dict[str, Any],
+        setup_data: dict[str, Any],
+        *,
+        user_id: str | None = None,
+        db_session=None,
+    ) -> str:
+        variants = setup_data.get("storyline_variants", [])
+        if not isinstance(variants, list):
+            variants = []
+        chosen_id = str(setup_data.get("chosen_variant_id") or "variant-1")
+        chosen = None
+        for variant in variants:
+            if isinstance(variant, dict) and str(variant.get("id")) == chosen_id:
+                chosen = variant
+                break
+        if chosen is None and variants:
+            chosen = variants[0]
+        if chosen is None:
+            chosen = {
+                "title": "Adventure",
+                "summary": "",
+                "main_character": "The Protagonist",
+                "essential_npcs": [],
+                "chapter_outline": [],
+            }
+
+        is_known = bool(setup_data.get("is_known_work", False))
+        raw_name = str(setup_data.get("raw_name") or "unknown")
+        novel_prefs = setup_data.get("novel_preferences", {})
+        if not isinstance(novel_prefs, dict):
+            novel_prefs = {}
+        on_rails = True if is_known else bool(novel_prefs.get("on_rails", False))
+        world_structure = str(
+            setup_data.get("world_structure") or "character-centric"
+        ).strip().lower()
+        time_model = self._time_model_from_state(setup_data)
+        calendar_policy = self._calendar_policy_from_state(setup_data)
+
+        # Build source material index hint if docs are available.
+        source_payload = self._source_material_prompt_payload(str(campaign.id))
+        source_index_hint = ""
+        if source_payload.get("available"):
+            doc_lines = []
+            for doc in source_payload.get("docs") or []:
+                doc_lines.append(
+                    f"  - document_key='{doc.get('document_key')}' "
+                    f"label='{doc.get('document_label')}' "
+                    f"format='{doc.get('format')}' "
+                    f"snippets={doc.get('chunk_count')}"
+                )
+            source_index_hint = (
+                "\nSOURCE_MATERIAL_INDEX: "
+                f"{source_payload.get('document_count')} document(s), "
+                f"{source_payload.get('chunk_count')} total snippet(s).\n"
+                + "\n".join(doc_lines)
+                + "\nIMPORTANT: Before building the world, browse the source material to understand "
+                "characters, locations, tone, and rules. Start by listing all keys:\n"
+                '  {"tool_call": "source_browse"}\n'
+                "Then drill into specific entries with:\n"
+                '  {"tool_call": "memory_search", "category": "source", "queries": ["keyword"]}\n'
+                "Only return your final world JSON after you have reviewed the source material.\n"
+            )
+
+        name_tool_instructions = (
+            "\nYou have a name_generate tool for culturally-appropriate character names.\n"
+            "To generate names filtered by origin:\n"
+            '  {"tool_call": "name_generate", "origins": ["italian"], "gender": "f", "context": "tough bouncer"}\n'
+            "To call a tool, return ONLY the JSON tool_call object (no other keys). "
+            "You will receive the results and can call more tools or return your final response.\n"
+            "Use name_generate for ALL new original characters instead of inventing names.\n"
+        )
+        source_tool_instructions = name_tool_instructions
+        if source_payload.get("available"):
+            source_tool_instructions = (
+                "\nYou have tools to inspect ingested source material before generating your response.\n"
+                "To list all entries in a source document:\n"
+                '  {"tool_call": "source_browse", "document_key": "doc-key"}\n'
+                "To list all entries across all documents:\n"
+                '  {"tool_call": "source_browse"}\n'
+                "To filter entries by wildcard:\n"
+                '  {"tool_call": "source_browse", "wildcard": "keyword*"}\n'
+                "To semantic-search source material:\n"
+                '  {"tool_call": "memory_search", "category": "source", "queries": ["query1", "query2"]}\n'
+                "To generate culturally-appropriate character names:\n"
+                '  {"tool_call": "name_generate", "origins": ["italian"], "gender": "f", "context": "tough bouncer"}\n'
+                "To call a tool, return ONLY the JSON tool_call object (no other keys). "
+                "You will receive the results and can call more tools or return your final response.\n"
+                "ALWAYS browse source material before building the world — "
+                "the summary alone may not capture all characters, rules, or locations.\n"
+                "Use name_generate for ALL new original characters instead of inventing names.\n"
+            )
+
+        world: dict[str, Any] = {}
+        if self._completion_port is not None:
+            imdb_results = setup_data.get("imdb_results", [])
+            if not isinstance(imdb_results, list):
+                imdb_results = []
+            imdb_context = ""
+            if imdb_results:
+                imdb_context = f"\nIMDB reference data:\n{self._format_imdb_results(imdb_results)}\n"
+            attachment_summary = str(setup_data.get("attachment_summary") or "").strip()
+            attachment_context = ""
+            if attachment_summary:
+                attachment_context = (
+                    "\nDetailed source material:\n"
+                    f"{attachment_summary}\n"
+                    "Use this to create an accurate world with faithful characters and locations.\n"
+                )
+            genre_context = ""
+            genre_pref = setup_data.get("genre_preference")
+            if isinstance(genre_pref, dict):
+                genre_value = str(genre_pref.get("value") or "").strip()
+                if genre_value:
+                    genre_context = f"\nGenre direction: {genre_value}\n"
+            if world_structure == "shared-world":
+                structure_context = (
+                    "\nCampaign structure: shared-world.\n"
+                    "Build a setting that supports multiple player characters, factions, and entry points.\n"
+                    "Do not center the world on one singular destined protagonist.\n"
+                    "If you name a `main_character`, treat that as a suggested entry point or initial viewpoint only.\n"
+                )
+            else:
+                structure_context = (
+                    "\nCampaign structure: character-centric.\n"
+                    "It is acceptable to build the world around a central player-facing lead or main viewpoint.\n"
+                )
+            if time_model == self.TIME_MODEL_INDIVIDUAL_CLOCKS:
+                time_context = (
+                    "\nTime/calendar handling: individual-calendars.\n"
+                    "Different players may occupy the same location in different personal times. "
+                    "Build a world that tolerates asynchronous progression, traces of prior visits, "
+                    "and personal appointments that matter on each player's own pace.\n"
+                )
+            elif calendar_policy == self.CALENDAR_POLICY_LOOSE:
+                time_context = (
+                    "\nTime/calendar handling: loose-calendar on a shared world clock.\n"
+                    "Personal appointments should be resilient. If timing slips because of other players' progress, "
+                    "the harness may slide them forward instead of treating them as lost.\n"
+                )
+            else:
+                time_context = (
+                    "\nTime/calendar handling: consequential-calendar on a shared world clock.\n"
+                    "Missed appointments should matter and remain part of continuity until addressed.\n"
+                )
+            finalize_system = (
+                "You are a world-builder for interactive text-adventure campaigns.\n"
+                "For non-canonical/original characters, choose distinctive specific names; avoid generic defaults "
+                "(Morgan, Chen, Mendoza, Rollins, Nakamura, Kai, River) unless source canon requires them.\n"
+                f"{source_tool_instructions}"
+                "Return ONLY valid JSON with keys: characters, story_outline, summary, "
+                "start_room, landmarks, setting, tone, default_persona, opening_narration, starting_day_of_week.\n"
+                "Choose a starting_day_of_week for Day 1 using a real weekday name.\n"
+                "No markdown, no code fences."
+            )
+            finalize_user = (
+                f"Build the complete world for: '{raw_name}'\n"
+                f"Known work: {is_known}\n"
+                f"Description: {setup_data.get('work_description', '')}\n"
+                f"{imdb_context}"
+                f"{attachment_context}"
+                f"{source_index_hint}"
+                f"{structure_context}"
+                f"{time_context}"
+                f"{genre_context}"
+                f"Chosen storyline:\n{self._dump_json(chosen)}\n\n"
+                "Expand chapter outline into full chapters with 2-4 scenes each."
+            )
+            for attempt in range(2):
+                try:
+                    cur_user = finalize_user
+                    if attempt == 1:
+                        cur_user = (
+                            f"Build the complete world for an adult text-adventure game inspired by '{raw_name}'.\n"
+                            f"{imdb_context}"
+                            f"{attachment_context}"
+                            f"{source_index_hint}"
+                            f"{structure_context}"
+                            f"{time_context}"
+                            f"{genre_context}"
+                            "Source-material summary (if present) is authoritative; keep names, locations, and plot faithful to it.\n"
+                            f"Chosen storyline:\n{self._dump_json(chosen)}"
+                        )
+                    response = await self._setup_tool_loop(
+                        finalize_system,
+                        cur_user,
+                        campaign,
+                        temperature=0.7,
+                        max_tokens=4000,
+                    )
+                    json_text = self._extract_json(response)
+                    world = self._parse_json_lenient(json_text) if json_text else {}
+                    if world and (world.get("characters") or world.get("start_room")):
+                        break
+                except Exception:
+                    world = {}
+
+        if not world:
+            world = {
+                "characters": {},
+                "story_outline": {"chapters": []},
+                "summary": str(chosen.get("summary") or campaign.summary or ""),
+                "start_room": {
+                    "room_title": "Starting Point",
+                    "room_summary": "The first room of your adventure.",
+                    "room_description": "A world stirs as your adventure begins.",
+                    "exits": ["look around", "move forward"],
+                    "location": "start",
+                },
+                "landmarks": [],
+                "setting": raw_name,
+                "tone": "adventurous",
+                "default_persona": setup_data.get("default_persona") or self.DEFAULT_CAMPAIGN_PERSONA,
+                "opening_narration": "The world sharpens around you as the adventure begins.",
+                "starting_day_of_week": "monday",
+            }
+
+        characters = world.get("characters", {})
+        if isinstance(characters, dict) and characters:
+            for _char in characters.values():
+                if isinstance(_char, dict):
+                    _char["_enriched"] = True
+            campaign.characters_json = self._dump_json(characters)
+
+        story_outline = world.get("story_outline", {})
+        start_room = world.get("start_room", {})
+        landmarks = world.get("landmarks", [])
+        setting = world.get("setting", "")
+        tone = world.get("tone", "")
+        default_persona = world.get("default_persona", "")
+        summary = world.get("summary", "")
+        opening = world.get("opening_narration", "")
+        starting_day_of_week = self._normalize_weekday_name(
+            world.get("starting_day_of_week", state.get(self.CLOCK_START_DAY_OF_WEEK_KEY, "monday"))
+        )
+
+        if summary:
+            campaign.summary = self._trim_text(str(summary), self.MAX_SUMMARY_CHARS)
+        auto_rulebook_count = 0
+        auto_rulebook_key = ""
+        try:
+            auto_rulebook_count, auto_rulebook_key = await self._generate_campaign_rulebook(
+                campaign,
+                setup_data,
+                chosen,
+                world if isinstance(world, dict) else {},
+            )
+        except Exception as exc:
+            self._logger.warning("Auto rulebook generation crashed: %s", exc)
+            self._game_log("SETUP RULEBOOK CRASHED", str(exc))
+        state.pop("setup_phase", None)
+        state.pop("setup_data", None)
+        if isinstance(story_outline, dict):
+            state["story_outline"] = story_outline
+            state["current_chapter"] = 0
+            state["current_scene"] = 0
+        if isinstance(start_room, dict):
+            state["start_room"] = start_room
+        if isinstance(landmarks, list):
+            state["landmarks"] = landmarks
+        if setting:
+            state["setting"] = setting
+        if tone:
+            state["tone"] = tone
+        if default_persona:
+            state["default_persona"] = self._trim_text(str(default_persona), self.MAX_PERSONA_PROMPT_CHARS)
+        state[self.CLOCK_START_DAY_OF_WEEK_KEY] = starting_day_of_week
+        state["on_rails"] = on_rails
+        state["puzzle_mode"] = novel_prefs.get("puzzle_mode", "none")
+        state["world_structure"] = world_structure
+        state["time_model"] = time_model
+        state["calendar_policy"] = calendar_policy
+
+        if opening:
+            room_title = start_room.get("room_title", "") if isinstance(start_room, dict) else ""
+            narration = f"{room_title}\n{opening}" if room_title else str(opening)
+            exits = start_room.get("exits") if isinstance(start_room, dict) else None
+            if isinstance(exits, list) and exits:
+                labels = []
+                for exit_entry in exits:
+                    if isinstance(exit_entry, dict):
+                        labels.append(exit_entry.get("direction") or exit_entry.get("name") or str(exit_entry))
+                    else:
+                        labels.append(str(exit_entry))
+                narration += f"\nExits: {', '.join(labels)}"
+            campaign.last_narration = self._trim_text(narration, self.MAX_NARRATION_CHARS)
+
+        active_session = db_session
+        owns_session = False
+        if active_session is None:
+            active_session = self._session_factory()
+            owns_session = True
+        try:
+            if user_id is not None:
+                player = (
+                    active_session.query(Player)
+                    .filter(Player.campaign_id == campaign.id)
+                    .filter(Player.actor_id == str(user_id))
+                    .first()
+                )
+                if player is None:
+                    player = Player(
+                        campaign_id=campaign.id,
+                        actor_id=str(user_id),
+                        state_json="{}",
+                        attributes_json="{}",
+                    )
+                    active_session.add(player)
+                    active_session.flush()
+                player_state = parse_json_dict(player.state_json)
+                main_char = chosen.get("main_character", "")
+                if isinstance(main_char, dict):
+                    main_char = str(main_char.get("name") or "").strip()
+                if (
+                    world_structure != "shared-world"
+                    and main_char
+                    and not player_state.get("character_name")
+                ):
+                    player_state["character_name"] = main_char
+                if default_persona and not player_state.get("persona"):
+                    player_state["persona"] = self._trim_text(str(default_persona), self.MAX_PERSONA_PROMPT_CHARS)
+                if isinstance(start_room, dict):
+                    for key in ("room_title", "room_summary", "room_description", "exits", "location"):
+                        value = start_room.get(key)
+                        if value is not None:
+                            player_state[key] = value
+                player.state_json = self._dump_json(player_state)
+                player.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            if owns_session:
+                active_session.commit()
+        finally:
+            if owns_session:
+                active_session.close()
+
+        rails_label = "**On-Rails**" if on_rails else "**Freeform**"
+        char_count = len(characters) if isinstance(characters, dict) else 0
+        chapter_count = len(story_outline.get("chapters", [])) if isinstance(story_outline, dict) else 0
+        result_msg = (
+            f"Campaign **{raw_name}** is ready! ({rails_label} mode)\n"
+            f"Characters: {char_count} | Chapters: {chapter_count}\n\n"
+        )
+        chapter_outline_text = self.format_chapter_outline(story_outline)
+        if chapter_outline_text:
+            result_msg += f"__**Chapter Outline**__\n{chapter_outline_text}\n\n"
+        if campaign.last_narration:
+            result_msg += campaign.last_narration
+        self._game_log(
+            f"CAMPAIGN SETUP FINALIZED campaign={campaign.id}",
+            f"characters={char_count} chapters={chapter_count} on_rails={on_rails} "
+            f"auto_rulebook_lines={auto_rulebook_count} auto_rulebook_key={auto_rulebook_key!r}",
+        )
+        return result_msg
+
+    def _extract_room_image_url(self, room_image_entry) -> Optional[str]:
+        if isinstance(room_image_entry, str):
+            value = room_image_entry.strip()
+            return value if value else None
+        if isinstance(room_image_entry, dict):
+            raw = room_image_entry.get("url")
+            if isinstance(raw, str):
+                value = raw.strip()
+                return value if value else None
+        return None
+
+    def _is_image_url_404(self, image_url: str) -> bool:
+        if not isinstance(image_url, str):
+            return False
+        url = image_url.strip()
+        if not url:
+            return False
+        try:
+            request = urllib_request.Request(url, method="HEAD")
+            with urllib_request.urlopen(request, timeout=6) as response:  # noqa: S310
+                code = int(getattr(response, "status", 200))
+                if code == 404:
+                    return True
+                if code in (405, 501):
+                    get_request = urllib_request.Request(url, method="GET")
+                    with urllib_request.urlopen(get_request, timeout=8) as get_response:  # noqa: S310
+                        return int(getattr(get_response, "status", 200)) == 404
+                return False
+        except urllib_error.HTTPError as exc:
+            return int(getattr(exc, "code", 0)) == 404
+        except Exception:
+            return False
+
+    def get_room_scene_image_url(
+        self,
+        campaign: Campaign | None,
+        room_key: str,
+    ) -> Optional[str]:
+        if campaign is None or not room_key:
+            return None
+        campaign_state = self.get_campaign_state(campaign)
+        room_images = campaign_state.get(self.ROOM_IMAGE_STATE_KEY, {})
+        if not isinstance(room_images, dict):
+            return None
+        return self._extract_room_image_url(room_images.get(room_key))
+
+    def clear_room_scene_image_url(
+        self,
+        campaign: Campaign | None,
+        room_key: str,
+    ) -> bool:
+        if campaign is None or not room_key:
+            return False
+        campaign_state = self.get_campaign_state(campaign)
+        room_images = campaign_state.get(self.ROOM_IMAGE_STATE_KEY, {})
+        if not isinstance(room_images, dict):
+            return False
+        if room_key not in room_images:
+            return False
+        room_images.pop(room_key, None)
+        campaign_state[self.ROOM_IMAGE_STATE_KEY] = room_images
+        with self._session_factory() as session:
+            row = session.get(Campaign, campaign.id)
+            if row is None:
+                return False
+            row.state_json = self._dump_json(campaign_state)
+            row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+            campaign.state_json = row.state_json
+            campaign.updated_at = row.updated_at
+        return True
+
+    def record_room_scene_image_url_for_channel(
+        self,
+        guild_id: int | str,
+        channel_id: int | str,
+        room_key: str,
+        image_url: str,
+        campaign_id: Optional[str | int] = None,
+        scene_prompt: Optional[str] = None,
+        overwrite: bool = False,
+    ) -> bool:
+        guild = str(guild_id)
+        channel = str(channel_id)
+        if not room_key:
+            room_key = "unknown-room"
+        if not isinstance(image_url, str) or not image_url.strip():
+            return False
+
+        with self._session_factory() as session:
+            effective_campaign_id: str | None = str(campaign_id) if campaign_id is not None else None
+            if effective_campaign_id is None:
+                row = (
+                    session.query(GameSession)
+                    .filter(GameSession.surface_guild_id == guild)
+                    .filter(
+                        or_(
+                            GameSession.surface_channel_id == channel,
+                            GameSession.surface_thread_id == channel,
+                            GameSession.surface_key == f"discord:{guild}:{channel}",
+                        )
+                    )
+                    .first()
+                )
+                if row is None:
+                    return False
+                meta = self._load_session_metadata(row)
+                active = meta.get("active_campaign_id")
+                if isinstance(active, str) and active:
+                    effective_campaign_id = active
+                else:
+                    effective_campaign_id = row.campaign_id
+
+            campaign = session.get(Campaign, effective_campaign_id)
+            if campaign is None:
+                return False
+            campaign_state = parse_json_dict(campaign.state_json)
+            room_images = campaign_state.get(self.ROOM_IMAGE_STATE_KEY, {})
+            if not isinstance(room_images, dict):
+                room_images = {}
+            if (not overwrite) and room_key in room_images:
+                return False
+            room_images[room_key] = {
+                "url": image_url.strip(),
+                "updated": datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0).isoformat() + "Z",
+                "prompt": (scene_prompt or "").strip(),
+            }
+            campaign_state[self.ROOM_IMAGE_STATE_KEY] = room_images
+            campaign.state_json = self._dump_json(campaign_state)
+            campaign.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+            return True
+
+    def record_pending_avatar_image_for_campaign(
+        self,
+        campaign_id: str | int,
+        user_id: str | int,
+        image_url: str,
+        avatar_prompt: Optional[str] = None,
+    ) -> bool:
+        if not campaign_id or not user_id:
+            return False
+        if not isinstance(image_url, str) or not image_url.strip():
+            return False
+        with self._session_factory() as session:
+            player = (
+                session.query(Player)
+                .filter(Player.campaign_id == str(campaign_id))
+                .filter(Player.actor_id == str(user_id))
+                .first()
+            )
+            if player is None:
+                return False
+            player_state = parse_json_dict(player.state_json)
+            player_state["pending_avatar_url"] = image_url.strip()
+            if isinstance(avatar_prompt, str) and avatar_prompt.strip():
+                player_state["pending_avatar_prompt"] = self._trim_text(avatar_prompt.strip(), 500)
+            player_state["pending_avatar_generated_at"] = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0).isoformat() + "Z"
+            player.state_json = self._dump_json(player_state)
+            player.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+            return True
+
+    def accept_pending_avatar(self, campaign_id: str | int, user_id: str | int) -> tuple[bool, str]:
+        with self._session_factory() as session:
+            player = (
+                session.query(Player)
