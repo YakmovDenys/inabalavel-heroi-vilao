@@ -7709,3 +7709,548 @@ class GameEmulator:
 
     def end_turn(self, campaign_id: str, actor_id: str):
         key = (campaign_id, actor_id)
+        with self._inflight_turns_lock:
+            self._inflight_turns.discard(key)
+            self._claims.pop(key, None)
+
+    def _try_set_inflight_turn(self, campaign_id: str, actor_id: str) -> bool:
+        key = (campaign_id, actor_id)
+        with self._inflight_turns_lock:
+            if key in self._inflight_turns:
+                return False
+            self._inflight_turns.add(key)
+            self._claims[key] = TurnClaim(campaign_id=campaign_id, actor_id=actor_id)
+            return True
+
+    def _clear_inflight_turn(self, campaign_id: str, actor_id: str):
+        key = (campaign_id, actor_id)
+        with self._inflight_turns_lock:
+            self._inflight_turns.discard(key)
+            self._claims.pop(key, None)
+
+    def _set_timed_event_inflight(
+        self,
+        campaign_id: str,
+        actor_id: str,
+        event_description: str,
+    ) -> None:
+        key = (str(campaign_id), str(actor_id))
+        with self._inflight_turns_lock:
+            self._timed_event_inflight[key] = str(event_description or "").strip()
+
+    def _clear_timed_event_inflight(self, campaign_id: str, actor_id: str) -> None:
+        key = (str(campaign_id), str(actor_id))
+        with self._inflight_turns_lock:
+            self._timed_event_inflight.pop(key, None)
+
+    def get_timed_event_in_progress_notice(
+        self,
+        campaign_id: str,
+        actor_id: str,
+    ) -> str | None:
+        key = (str(campaign_id), str(actor_id))
+        with self._inflight_turns_lock:
+            event_description = str(self._timed_event_inflight.get(key) or "").strip()
+        if not event_description:
+            return None
+        return (
+            "⏰ Timed event in progress. Your action is waiting for it to finish.\n"
+            f"Pending event: {event_description}"
+        )
+
+    async def _play_action_with_ids(
+        self,
+        campaign_id: str,
+        actor_id: str,
+        action: str,
+        session_id: str | None = None,
+        manage_claim: bool = True,
+        *,
+        progress=None,
+    ) -> Optional[str]:
+        should_end = False
+        pre_inventory_rich: list[dict[str, str]] = []
+        pre_character_slugs: set[str] = set()
+        sms_sender_name = f"Player {actor_id}"
+        if manage_claim:
+            cid, error_text = await self.begin_turn(campaign_id, actor_id)
+            if error_text is not None:
+                return error_text
+            if cid is None:
+                return None
+            should_end = True
+        self._set_turn_ephemeral_notices(campaign_id, actor_id, session_id, [])
+        try:
+            pending = self._pending_timers.get(campaign_id)
+            can_interrupt = (
+                pending is not None
+                and pending.get("interruptible", True)
+                and self._timer_can_be_interrupted_by(pending, actor_id)
+            )
+            if can_interrupt:
+                cancelled_timer = self.cancel_pending_timer(campaign_id)
+                with self._session_factory() as session:
+                    row = (
+                        session.query(Player)
+                        .filter(Player.campaign_id == campaign_id)
+                        .filter(Player.actor_id == actor_id)
+                        .first()
+                    )
+                    if row is not None:
+                        self.increment_player_stat(row, self.PLAYER_STATS_TIMERS_AVERTED_KEY)
+                if cancelled_timer is not None:
+                    event_desc = str(cancelled_timer.get("event") or "an impending event")
+                    interrupt_action = cancelled_timer.get("interrupt_action")
+                    interrupt_note = (
+                        "[TIMER INTERRUPTED] The player acted before the timed event fired. "
+                        f'Averted event: "{event_desc}"'
+                    )
+                    if isinstance(interrupt_action, str) and interrupt_action.strip():
+                        interrupt_note += f' Interruption context: "{interrupt_action.strip()}"'
+                    with self._session_factory() as session:
+                        campaign = session.get(Campaign, campaign_id)
+                        actor = (
+                            session.query(Player)
+                            .filter(Player.campaign_id == campaign_id)
+                            .filter(Player.actor_id == actor_id)
+                            .first()
+                        )
+                        campaign_state = parse_json_dict(campaign.state_json) if campaign is not None else {}
+                        turn_visibility = self._default_turn_visibility_meta(
+                            campaign,
+                            actor,
+                            is_private_context=False,
+                        ) if campaign is not None else {
+                            "scope": "limited",
+                            "actor_player_slug": None,
+                            "actor_actor_id": actor_id,
+                            "visible_player_slugs": [],
+                            "visible_actor_ids": [actor_id],
+                            "location_key": None,
+                            "context_key": None,
+                            "aware_npc_slugs": [],
+                            "source": "timer-interrupted-fallback",
+                        }
+                        if str(turn_visibility.get("scope") or "").strip().lower() == "public":
+                            turn_visibility["scope"] = "limited"
+                            turn_visibility["visible_actor_ids"] = [str(actor_id)]
+                            actor_slug = self._player_slug_key(turn_visibility.get("actor_player_slug"))
+                            turn_visibility["visible_player_slugs"] = [actor_slug] if actor_slug else []
+                            turn_visibility["location_key"] = None
+                            turn_visibility["source"] = "timer-interrupted-limited"
+                        turn_meta_payload = {
+                            "game_time": self._extract_game_time_snapshot(campaign_state),
+                            "visibility": turn_visibility,
+                            "suppress_context": True,
+                        }
+                        resolved_keys = self._resolved_turn_visibility_keys(
+                            turn_visibility,
+                            scene_output_raw=None,
+                            player_state_update=None,
+                        )
+                        if resolved_keys.get("location_key"):
+                            turn_meta_payload["location_key"] = resolved_keys["location_key"]
+                        if resolved_keys.get("context_key"):
+                            turn_meta_payload["context_key"] = resolved_keys["context_key"]
+                        turn_meta = self._dump_json(turn_meta_payload)
+                        session.add(
+                            Turn(
+                                campaign_id=campaign_id,
+                                session_id=session_id,
+                                actor_id=actor_id,
+                                kind="narrator",
+                                content=interrupt_note,
+                                meta_json=turn_meta,
+                            )
+                        )
+                        session.commit()
+
+            with self._session_factory() as session:
+                row = (
+                    session.query(Player)
+                    .filter(Player.campaign_id == campaign_id)
+                    .filter(Player.actor_id == actor_id)
+                    .first()
+                )
+                if row is not None:
+                    pre_inventory_rich = self._get_inventory_rich(parse_json_dict(row.state_json))
+                    row_state = parse_json_dict(row.state_json)
+                    sms_sender_name = str(row_state.get("character_name") or f"Player {actor_id}")[:80]
+                    self.record_player_message(row)
+                campaign_row = session.get(Campaign, campaign_id)
+                if campaign_row is not None:
+                    pre_character_slugs = set(parse_json_dict(campaign_row.characters_json).keys())
+            is_ooc = bool(re.match(r"\s*\[OOC\b", action or "", re.IGNORECASE))
+            if not is_ooc:
+                sms_intent = self._extract_inline_sms_intent(action)
+                if sms_intent is not None:
+                    sms_recipient, sms_message = sms_intent
+                    with self._session_factory() as session:
+                        campaign_row = session.get(Campaign, campaign_id)
+                        if campaign_row is not None:
+                            campaign_state = parse_json_dict(campaign_row.state_json)
+                            game_time = self._extract_game_time_snapshot(campaign_state)
+                            # Prefer player's individual clock over global time.
+                            if row is not None:
+                                player_time = self._player_known_game_time(
+                                    row, fallback_time=game_time
+                                )
+                                if player_time:
+                                    game_time = player_time
+                            self._sms_write(
+                                campaign_state,
+                                thread=self._sms_normalize_thread_key(sms_recipient) or sms_recipient,
+                                sender=sms_sender_name,
+                                recipient=sms_recipient,
+                                message=sms_message,
+                                game_time=game_time,
+                                turn_id=0,
+                                owner_actor_id=actor_id,
+                            )
+                            campaign_row.state_json = self._dump_json(campaign_state)
+                            campaign_row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                            session.commit()
+
+            result = await self._engine.resolve_turn(
+                ResolveTurnInput(
+                    campaign_id=campaign_id,
+                    actor_id=actor_id,
+                    action=action,
+                    session_id=session_id,
+                    record_player_turn=not is_ooc,
+                ),
+                progress=progress,
+            )
+            if result.status == "ok":
+                self._apply_give_item_transfer(
+                    campaign_id=campaign_id,
+                    actor_id=actor_id,
+                    action_text=action,
+                    narration_text=result.narration or "",
+                    give_item=result.give_item,
+                    pre_inventory_rich=pre_inventory_rich,
+                )
+                self._sync_main_party_room_state(campaign_id, actor_id)
+                timer_delay_seconds: int | None = None
+                if result.timer_instruction is not None:
+                    timer_delay_seconds = int(result.timer_instruction.delay_seconds)
+                    with self._session_factory() as session:
+                        campaign_row = session.get(Campaign, campaign_id)
+                    speed = self.get_timed_events_speed_multiplier(campaign_row)
+                    if speed > 0:
+                        timer_delay_seconds = int(timer_delay_seconds / speed)
+                    timer_delay_seconds = max(90, min(300, timer_delay_seconds))
+                    timer_delay_seconds = self._compress_realtime_timer_delay(
+                        timer_delay_seconds
+                    )
+                if result.timer_instruction is not None and session_id is not None:
+                    with self._session_factory() as session:
+                        sess = session.get(GameSession, session_id)
+                        channel_ref = None
+                        if sess is not None:
+                            channel_ref = sess.surface_thread_id or sess.surface_channel_id or sess.surface_key
+                        if channel_ref is None:
+                            channel_ref = session_id
+                    self._schedule_timer(
+                        campaign_id=campaign_id,
+                        channel_id=str(channel_ref),
+                        delay_seconds=int(timer_delay_seconds or result.timer_instruction.delay_seconds),
+                        event_description=result.timer_instruction.event_text,
+                        interruptible=bool(result.timer_instruction.interruptible),
+                        interrupt_action=result.timer_instruction.interrupt_action,
+                        interrupt_scope=self._normalize_timer_interrupt_scope(
+                            getattr(result.timer_instruction, "interrupt_scope", "global")
+                        ),
+                        interrupt_actor_id=actor_id,
+                    )
+                portrait_channel_ref: str | None = None
+                if session_id is not None:
+                    with self._session_factory() as session:
+                        sess = session.get(GameSession, session_id)
+                        if sess is not None:
+                            portrait_channel_ref = (
+                                sess.surface_thread_id or sess.surface_channel_id or sess.surface_key
+                            )
+                    if portrait_channel_ref is None:
+                        portrait_channel_ref = session_id
+                await self._enqueue_new_character_portraits(
+                    campaign_id=campaign_id,
+                    actor_id=actor_id,
+                    pre_slugs=pre_character_slugs,
+                    channel_id=portrait_channel_ref,
+                )
+                if result.scene_image_prompt and portrait_channel_ref:
+                    scene_ctx = SimpleNamespace(
+                        author=SimpleNamespace(id=str(actor_id)),
+                        channel=SimpleNamespace(id=str(portrait_channel_ref)),
+                    )
+                    asyncio.create_task(
+                        self._enqueue_scene_image(
+                            scene_ctx,
+                            str(result.scene_image_prompt),
+                            campaign_id=campaign_id,
+                        )
+                    )
+                asyncio.create_task(self._enqueue_new_character_enrichments(
+                    campaign_id=campaign_id,
+                    pre_slugs=pre_character_slugs,
+                ))
+                if self._private_setup_warning_needed(action):
+                    self._set_turn_ephemeral_notices(
+                        campaign_id,
+                        actor_id,
+                        session_id,
+                        [
+                            "Warning: if you include the real whisper/private content in the same setup message, it may leak before the aside is fully established. Use one short setup turn first, then continue once the reply keeps it private."
+                        ],
+                    )
+                display_narration = self._decorate_narration_and_persist(
+                    campaign_id=campaign_id,
+                    actor_id=actor_id,
+                    narration=result.narration or "",
+                    timer_instruction=result.timer_instruction,
+                    timer_delay_seconds=timer_delay_seconds,
+                )
+
+                # Cross-thread mention forwarding
+                if display_narration and self._notification_port is not None:
+                    _turn_is_public = self._is_last_narrator_turn_public(
+                        campaign_id,
+                    )
+                    if _turn_is_public:
+                        _cross_thread_recipients = self._detect_cross_thread_mentions(
+                            display_narration,
+                            campaign_id,
+                            session_id,
+                            actor_id,
+                        )
+                        if _cross_thread_recipients:
+                            _actor_name = str(sms_sender_name or "Unknown").strip()
+                            _campaign_display_name = campaign_id
+                            with self._session_factory() as _sf_session:
+                                _cmp = _sf_session.get(Campaign, campaign_id)
+                                if _cmp is not None:
+                                    _campaign_display_name = _cmp.name or campaign_id
+                            asyncio.create_task(
+                                self._send_cross_thread_mention_forwards(
+                                    campaign_name=_campaign_display_name,
+                                    actor_character_name=_actor_name,
+                                    narration=display_narration,
+                                    recipients=_cross_thread_recipients,
+                                )
+                            )
+
+                # Fire-and-forget: embed the narrator turn for memory search.
+                if self._memory_port is not None and display_narration:
+                    try:
+                        with self._session_factory() as _embed_session:
+                            last_turns = (
+                                _embed_session.query(Turn)
+                                .filter(Turn.campaign_id == campaign_id)
+                                .filter(Turn.kind == "narrator")
+                                .order_by(Turn.id.desc())
+                                .limit(1)
+                                .all()
+                            )
+                        if last_turns:
+                            _embed_turn = last_turns[0]
+                            _embed_meta = self._safe_turn_meta(_embed_turn)
+                            _embed_visibility = _embed_meta.get("visibility")
+                            self._memory_port.store_turn_embedding(
+                                turn_id=int(_embed_turn.id),
+                                campaign_id=campaign_id,
+                                actor_id=actor_id,
+                                kind="narrator",
+                                content=result.narration or "",
+                                metadata=self._turn_embedding_metadata(
+                                    visibility=_embed_visibility if isinstance(_embed_visibility, dict) else None,
+                                    actor_player_slug=_embed_meta.get("actor_player_slug"),
+                                    location_key=_embed_meta.get("location_key"),
+                                    session_id=session_id,
+                                ),
+                            )
+                    except Exception:
+                        self._logger.debug(
+                            "Turn embedding skipped for campaign=%s",
+                            campaign_id,
+                            exc_info=True,
+                        )
+
+                return display_narration
+            if result.status == "busy":
+                timed_event_notice = self.get_timed_event_in_progress_notice(
+                    campaign_id,
+                    actor_id,
+                )
+                if timed_event_notice:
+                    self._logger.warning(
+                        "play_action busy during timed event: campaign=%s actor=%s",
+                        campaign_id,
+                        actor_id,
+                    )
+                    return timed_event_notice
+                self._logger.warning(
+                    "play_action busy with no timed-event notice: campaign=%s actor=%s",
+                    campaign_id,
+                    actor_id,
+                )
+                return "Another turn is already resolving. Please retry."
+            if result.status == "conflict":
+                return "The world shifts under your feet. Please try again."
+            return f"Engine error: {result.conflict_reason or 'unknown'}"
+        finally:
+            if should_end:
+                self.end_turn(campaign_id, actor_id)
+
+    def _decorate_narration_and_persist(
+        self,
+        *,
+        campaign_id: str,
+        actor_id: str,
+        narration: str,
+        timer_instruction=None,
+        timer_delay_seconds: int | None = None,
+    ) -> str:
+        clean_narration = self._strip_ephemeral_context_lines(
+            strip_invalid_tts_closing_tags(
+                self._strip_narration_footer((narration or "").strip())
+            )
+        )
+        decorated = clean_narration
+        has_inventory_line = any(
+            line.strip().lower().startswith("inventory:")
+            for line in decorated.splitlines()
+        )
+        has_timer_line = any(
+            line.strip().startswith("⏰")
+            for line in decorated.splitlines()
+        )
+
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            player = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign_id)
+                .filter(Player.actor_id == actor_id)
+                .first()
+            )
+            player_state = self.get_player_state(player) if player is not None else {}
+            campaign_state = self.get_campaign_state(campaign) if campaign is not None else {}
+            post_turn_game_time = self._extract_game_time_snapshot(campaign_state)
+            if self.append_inventory_to_narration:
+                inventory_line = self._format_inventory(player_state) or "Inventory: empty"
+
+                if not has_inventory_line:
+                    if decorated:
+                        decorated = f"{decorated}\n\n{inventory_line}"
+                    else:
+                        decorated = inventory_line
+
+            sms_notice = self._sms_unread_hourly_notification(
+                campaign_state,
+                actor_id=actor_id,
+                player_state=player_state,
+                game_time=post_turn_game_time,
+                contact_roster=self._sms_contact_roster(campaign) if campaign is not None else None,
+            )
+            if sms_notice:
+                decorated = f"{decorated}\n\n{sms_notice}"
+                self._increment_auto_fix_counter(campaign_state, "sms_unread_notice")
+
+            if timer_instruction is not None and not has_timer_line:
+                delay_seconds = (
+                    int(timer_delay_seconds)
+                    if timer_delay_seconds is not None
+                    else self._compress_realtime_timer_delay(
+                        int(getattr(timer_instruction, "delay_seconds", 0) or 0)
+                    )
+                )
+                expiry_ts = int(time.time()) + delay_seconds
+                event_hint = str(getattr(timer_instruction, "event_text", "") or "Something happens")
+                interruptible = bool(getattr(timer_instruction, "interruptible", True))
+                interrupt_scope = self._normalize_timer_interrupt_scope(
+                    getattr(timer_instruction, "interrupt_scope", "global")
+                )
+                if interruptible:
+                    interrupt_hint = (
+                        "acting player can prevent"
+                        if interrupt_scope == "local"
+                        else "act to prevent!"
+                    )
+                else:
+                    interrupt_hint = "unavoidable"
+                decorated = (
+                    f"{decorated}\n\n"
+                    f"⏰ *Timed event:* <t:{expiry_ts}:R> - {event_hint} ({interrupt_hint})"
+                )
+
+            if campaign is not None:
+                campaign.last_narration = clean_narration
+                campaign.state_json = self._dump_json(campaign_state)
+                campaign.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+
+            narrator_turn = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == campaign_id)
+                .filter(Turn.kind == "narrator")
+                .order_by(Turn.id.desc())
+                .first()
+            )
+            if narrator_turn is not None:
+                narrator_turn.content = clean_narration
+                snapshot = session.query(Snapshot).filter(Snapshot.turn_id == narrator_turn.id).first()
+                if snapshot is not None:
+                    snapshot.campaign_last_narration = clean_narration
+            session.commit()
+
+        return decorated
+
+    def _is_thread_channel(self, channel_obj: Any) -> bool:
+        if channel_obj is None:
+            return False
+        channel_type = str(getattr(channel_obj, "type", "") or "").lower()
+        if "thread" in channel_type:
+            return True
+        if getattr(channel_obj, "parent_id", None) is not None:
+            return True
+        class_name = channel_obj.__class__.__name__.lower()
+        return "thread" in class_name
+
+    def _persist_player_state_for_campaign_actor(
+        self,
+        campaign_id: str,
+        actor_id: str,
+        player_state: dict[str, object],
+    ) -> None:
+        with self._session_factory() as session:
+            row = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign_id)
+                .filter(Player.actor_id == actor_id)
+                .first()
+            )
+            if row is None:
+                return
+            row.state_json = self._dump_json(player_state)
+            row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+
+    def _sync_main_party_room_state(self, campaign_id: str, source_actor_id: str) -> None:
+        with self._session_factory() as session:
+            source_player = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign_id)
+                .filter(Player.actor_id == source_actor_id)
+                .first()
+            )
+            if source_player is None:
+                return
+            source_state = parse_json_dict(source_player.state_json)
+            source_party = str(source_state.get("party_status") or "").strip().lower()
+            if source_party != "main_party":
+                return
+            has_room_context = any(
+                source_state.get(key)
+                for key in ("room_id", "location", "room_title", "room_summary", "room_description")
+            )
+            if not has_room_context:
