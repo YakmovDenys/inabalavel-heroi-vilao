@@ -8254,3 +8254,548 @@ class GameEmulator:
                 for key in ("room_id", "location", "room_title", "room_summary", "room_description")
             )
             if not has_room_context:
+                return
+            targets = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign_id)
+                .filter(Player.actor_id != source_actor_id)
+                .all()
+            )
+            changed = False
+            for target in targets:
+                target_state = parse_json_dict(target.state_json)
+                if str(target_state.get("party_status") or "").strip().lower() != "main_party":
+                    continue
+                before = dict(target_state)
+                for key in self.ROOM_STATE_KEYS:
+                    src_val = source_state.get(key)
+                    if src_val is None:
+                        target_state.pop(key, None)
+                    else:
+                        target_state[key] = src_val
+                if target_state != before:
+                    target.state_json = self._dump_json(target_state)
+                    target.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                    changed = True
+            if changed:
+                session.commit()
+
+    def _record_simple_turn_pair(
+        self,
+        *,
+        campaign_id: str,
+        actor_id: str,
+        session_id: str | None,
+        action_text: str,
+        narration: str,
+    ) -> None:
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            campaign_state = parse_json_dict(campaign.state_json) if campaign is not None else {}
+            game_time_snapshot = self._extract_game_time_snapshot(campaign_state)
+            turn_meta = self._dump_json({"game_time": game_time_snapshot})
+            session.add(
+                Turn(
+                    campaign_id=campaign_id,
+                    session_id=session_id,
+                    actor_id=actor_id,
+                    kind="player",
+                    content=action_text,
+                    meta_json=turn_meta,
+                )
+            )
+            session.add(
+                Turn(
+                    campaign_id=campaign_id,
+                    session_id=session_id,
+                    actor_id=actor_id,
+                    kind="narrator",
+                    content=narration,
+                    meta_json=turn_meta,
+                )
+            )
+            if campaign is not None:
+                campaign.last_narration = narration
+                campaign.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+
+    def _apply_give_item_transfer(
+        self,
+        *,
+        campaign_id: str,
+        actor_id: str,
+        action_text: str,
+        narration_text: str,
+        give_item: dict[str, object] | None,
+        pre_inventory_rich: list[dict[str, str]],
+    ) -> None:
+        if not pre_inventory_rich:
+            return
+        pre_map = {entry["name"].lower(): entry["name"] for entry in pre_inventory_rich if entry.get("name")}
+        if not pre_map:
+            return
+
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            campaign_state = parse_json_dict(campaign.state_json) if campaign is not None else {}
+            game_time_snapshot = self._extract_game_time_snapshot(campaign_state)
+            source_player = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign_id)
+                .filter(Player.actor_id == actor_id)
+                .first()
+            )
+            if source_player is None:
+                return
+            source_state = parse_json_dict(source_player.state_json)
+            source_inventory = self._get_inventory_rich(source_state)
+            source_now = {entry["name"].lower() for entry in source_inventory if entry.get("name")}
+
+            removed = [pre_map[key] for key in pre_map if key not in source_now]
+            resolved_give_item: dict[str, object] | None = give_item if isinstance(give_item, dict) else None
+
+            # Heuristic fallback: if model forgot give_item but removed
+            # items + narration mentions giving to another player, infer it.
+            if resolved_give_item is None:
+                if not removed:
+                    return
+                give_re = re.compile(r"\b(?:give|hand|pass|toss|offer|slide)\b", re.IGNORECASE)
+                refuse_re = re.compile(
+                    r"\b(?:doesn'?t take|does not take|refuse[sd]?|reject[sd]?|decline[sd]?"
+                    r"|push(?:es|ed)? (?:it |the \w+ )?(?:back|away)"
+                    r"|won'?t (?:take|accept)|shake[sd]? (?:his|her|their) head"
+                    r"|hands? it back|gives? it back|returns? (?:it|the))\b",
+                    re.IGNORECASE,
+                )
+                if not (give_re.search(action_text) or give_re.search(narration_text)):
+                    return
+                if refuse_re.search(narration_text):
+                    return
+                mention_re = self._MENTION_RE
+                target_actor_id: str | None = None
+                for match in mention_re.finditer(narration_text):
+                    candidate = str(match.group(1))
+                    if candidate and candidate != str(actor_id):
+                        target_actor_id = candidate
+                        break
+                if not target_actor_id:
+                    return
+                inferred_item: str | None = removed[0] if len(removed) == 1 else None
+                if inferred_item is None:
+                    action_lower = action_text.lower()
+                    for removed_item in removed:
+                        if removed_item.lower() in action_lower:
+                            inferred_item = removed_item
+                            break
+                if not inferred_item:
+                    return
+                resolved_give_item = {
+                    "item": inferred_item,
+                    "to_discord_mention": f"<@{target_actor_id}>",
+                }
+
+            gi_item_name = str(resolved_give_item.get("item") or "").strip()
+            gi_target_actor_id = str(resolved_give_item.get("to_actor_id") or "").strip()
+            gi_mention = str(resolved_give_item.get("to_discord_mention") or "").strip()
+            if not gi_target_actor_id and gi_mention.startswith("<@") and gi_mention.endswith(">"):
+                try:
+                    gi_target_actor_id = str(int(gi_mention.strip("<@!>")))
+                except (ValueError, TypeError):
+                    gi_target_actor_id = ""
+
+            if not gi_item_name or not gi_target_actor_id or gi_target_actor_id == str(actor_id):
+                return
+
+            giver_has_now = any(
+                entry["name"].lower() == gi_item_name.lower()
+                for entry in source_inventory
+                if entry.get("name")
+            )
+            giver_had_before = gi_item_name.lower() in pre_map
+            if not (giver_has_now or giver_had_before):
+                return
+
+            target_player = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign_id)
+                .filter(Player.actor_id == gi_target_actor_id)
+                .first()
+            )
+            if target_player is None:
+                return
+
+            if giver_has_now:
+                source_state["inventory"] = self._apply_inventory_delta(
+                    source_inventory,
+                    [],
+                    [gi_item_name],
+                    origin_hint="",
+                    game_time=game_time_snapshot,
+                )
+                source_player.state_json = self._dump_json(source_state)
+
+            target_state = parse_json_dict(target_player.state_json)
+            target_inventory = self._get_inventory_rich(target_state)
+            target_state["inventory"] = self._apply_inventory_delta(
+                target_inventory,
+                [gi_item_name],
+                [],
+                origin_hint=f"Received from <@{actor_id}>",
+                game_time=game_time_snapshot,
+            )
+            target_player.state_json = self._dump_json(target_state)
+            target_player.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            source_player.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+
+    async def _enqueue_new_character_portraits(
+        self,
+        *,
+        campaign_id: str,
+        actor_id: str,
+        pre_slugs: set[str],
+        channel_id: str | None = None,
+    ) -> None:
+        if self._media_port is None or not self._gpu_worker_available():
+            return
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                return
+            characters = parse_json_dict(campaign.characters_json)
+        if not isinstance(characters, dict):
+            return
+        for slug, value in characters.items():
+            if slug in pre_slugs or not isinstance(value, dict):
+                continue
+            appearance = str(value.get("appearance") or "").strip()
+            image_url = str(value.get("image_url") or "").strip()
+            if not appearance or image_url:
+                continue
+            name = str(value.get("name") or slug).strip()
+            await self._enqueue_character_portrait(
+                campaign_id=campaign_id,
+                actor_id=actor_id,
+                character_slug=slug,
+                name=name,
+                appearance=appearance,
+                channel_id=channel_id,
+            )
+
+    async def play_action(
+        self,
+        campaign_or_ctx: str | Any | None = None,
+        actor_id: str | None = None,
+        action: str | None = None,
+        session_id: str | None = None,
+        manage_claim: bool = True,
+        *,
+        command_prefix: str = "!",
+        campaign_id: str | None = None,
+        progress=None,
+    ) -> Optional[str]:
+        # Legacy compatibility: play_action(ctx, action, command_prefix="!", campaign_id=..., manage_claim=...)
+        if self._is_context_like(campaign_or_ctx):
+            ctx = campaign_or_ctx
+            action_text = str(actor_id or action or "").strip()
+            if not action_text:
+                return None
+            actor_id_text = str(getattr(getattr(ctx, "author", None), "id", ""))
+            resolved_campaign_id = str(campaign_id or "").strip()
+            if not resolved_campaign_id:
+                resolved_campaign_id, error_text = self._resolve_campaign_for_context(
+                    ctx,
+                    command_prefix=command_prefix,
+                )
+                if error_text is not None:
+                    return error_text
+                if resolved_campaign_id is None:
+                    return None
+            guild = getattr(ctx, "guild", None)
+            channel = getattr(ctx, "channel", None)
+            derived_session_id = ""
+            session_row = None
+            if guild is not None and channel is not None:
+                session_row = self.get_or_create_channel(
+                    str(getattr(guild, "id", "") or ""),
+                    str(getattr(channel, "id", "") or ""),
+                )
+                derived_session_id = str(session_row.id or "")
+            with self._session_factory() as session:
+                campaign_obj = session.get(Campaign, str(resolved_campaign_id))
+            if campaign_obj is None:
+                return "Campaign not found."
+            player = self.get_or_create_player(str(resolved_campaign_id), actor_id_text)
+            player_state = self.get_player_state(player)
+            action_clean = action_text.strip().lower()
+            is_thread_channel = self._is_thread_channel(channel)
+
+            has_character_name = bool(str(player_state.get("character_name") or "").strip())
+            campaign_has_content = bool((campaign_obj.summary or "").strip())
+            needs_identity = campaign_has_content and not has_character_name
+            if needs_identity:
+                return (
+                    "This campaign already has adventurers. "
+                    f"Set your identity first with `{command_prefix}game identity <name>`. "
+                    "Then return to the adventure."
+                )
+
+            onboarding_state = player_state.get("onboarding_state")
+            party_status = player_state.get("party_status")
+            if not is_thread_channel:
+                if not party_status and not onboarding_state:
+                    player_state["onboarding_state"] = "await_party_choice"
+                    self._persist_player_state_for_campaign_actor(str(resolved_campaign_id), actor_id_text, player_state)
+                    return (
+                        "Mission rejected until path is selected. Reply with exactly one option:\n"
+                        f"- `{self.MAIN_PARTY_TOKEN}`\n"
+                        f"- `{self.NEW_PATH_TOKEN}`"
+                    )
+
+                if onboarding_state == "await_party_choice":
+                    if action_clean == self.MAIN_PARTY_TOKEN:
+                        player_state["party_status"] = "main_party"
+                        player_state["onboarding_state"] = None
+                        self._persist_player_state_for_campaign_actor(str(resolved_campaign_id), actor_id_text, player_state)
+                        return "Joined main party. Your next message will be treated as an in-world action."
+
+                    if action_clean == self.NEW_PATH_TOKEN:
+                        player_state["onboarding_state"] = "await_campaign_name"
+                        self._persist_player_state_for_campaign_actor(str(resolved_campaign_id), actor_id_text, player_state)
+                        options = self._build_campaign_suggestion_text(str(getattr(guild, "id", "default") or "default"))
+                        return (
+                            "Reply next with your campaign name (letters/numbers/spaces).\n"
+                            f"{options}\n"
+                            f"Hint: `{command_prefix}game thread <name>` also creates your own path thread."
+                        )
+
+                    return (
+                        "Mission rejected. Reply with exactly one option:\n"
+                        f"- `{self.MAIN_PARTY_TOKEN}`\n"
+                        f"- `{self.NEW_PATH_TOKEN}`"
+                    )
+
+                if onboarding_state == "await_campaign_name":
+                    campaign_name = self._sanitize_campaign_name_text(action_text)
+                    if not campaign_name:
+                        return "Mission rejected. Reply with a campaign name using letters/numbers/spaces."
+                    if len(campaign_name) < 2:
+                        return "Mission rejected. Campaign name must be at least 2 characters."
+
+                    if session_row is None:
+                        return f"Could not create a new path thread here. Use `{command_prefix}game thread {campaign_name}`."
+
+                    switched_campaign, switched, reason = self.set_active_campaign(
+                        session_row,
+                        str(getattr(guild, "id", "default") or "default"),
+                        campaign_name,
+                        actor_id_text,
+                        enforce_activity_window=False,
+                    )
+                    if not switched or switched_campaign is None:
+                        return f"Could not switch campaign: {reason or 'unknown error'}"
+
+                    switched_player = self.get_or_create_player(switched_campaign.id, actor_id_text)
+                    switched_state = self.get_player_state(switched_player)
+                    switched_state = self._copy_identity_fields(player_state, switched_state)
+                    switched_state["party_status"] = "new_path"
+                    switched_state["onboarding_state"] = None
+                    self._persist_player_state_for_campaign_actor(switched_campaign.id, actor_id_text, switched_state)
+
+                    player_state["party_status"] = "new_path"
+                    player_state["onboarding_state"] = None
+                    self._persist_player_state_for_campaign_actor(str(resolved_campaign_id), actor_id_text, player_state)
+                    return (
+                        f"Switched to campaign: `{switched_campaign.name}`\n"
+                        "Continue your adventure here."
+                    )
+
+            if action_clean in ("look", "l") and (
+                player_state.get("room_description") or player_state.get("room_summary")
+            ):
+                title = str(
+                    player_state.get("room_title")
+                    or player_state.get("location")
+                    or "Unknown"
+                )
+                desc = str(
+                    player_state.get("room_description")
+                    or player_state.get("room_summary")
+                    or ""
+                )
+                exits = player_state.get("exits")
+                if exits and isinstance(exits, list):
+                    exit_list = [
+                        (entry.get("direction") or entry.get("name") or str(entry))
+                        if isinstance(entry, dict)
+                        else str(entry)
+                        for entry in exits
+                    ]
+                    exits_text = f"\nExits: {', '.join(exit_list)}"
+                else:
+                    exits_text = ""
+                narration = f"{title}\n{desc}{exits_text}"
+                inventory_line = self._format_inventory(player_state)
+                if inventory_line:
+                    narration = f"{narration}\n\n{inventory_line}"
+                narration = self._trim_text(narration, self.MAX_NARRATION_CHARS)
+                self._record_simple_turn_pair(
+                    campaign_id=str(resolved_campaign_id),
+                    actor_id=actor_id_text,
+                    session_id=derived_session_id or None,
+                    action_text=action_text,
+                    narration=narration,
+                )
+                return narration
+
+            if action_clean in ("inventory", "inv", "i"):
+                narration = self._format_inventory(player_state) or "Inventory: empty"
+                narration = self._trim_text(narration, self.MAX_NARRATION_CHARS)
+                self._record_simple_turn_pair(
+                    campaign_id=str(resolved_campaign_id),
+                    actor_id=actor_id_text,
+                    session_id=derived_session_id or None,
+                    action_text=action_text,
+                    narration=narration,
+                )
+                return narration
+
+            if action_clean in ("calendar", "cal", "events"):
+                campaign_state = self.get_campaign_state(campaign_obj)
+                game_time, _global_game_time, _time_model, _calendar_policy = self._current_game_time_for_prompt(
+                    campaign_state,
+                    player_state,
+                )
+                calendar_entries = self._calendar_for_prompt(
+                    campaign_state,
+                    player_state=player_state,
+                    viewer_actor_id=actor_id_text,
+                )
+                player_calendar_lines = self._player_calendar_events_for_display(
+                    player_state
+                )
+                date_label = game_time.get("date_label")
+                if not date_label:
+                    day = game_time.get("day", "?")
+                    period = str(game_time.get("period", "?")).title()
+                    date_label = f"Day {day}, {period}"
+                lines = [f"**Game Time:** {date_label}"]
+                if calendar_entries:
+                    lines.append("**Upcoming Events:**")
+                    for event in calendar_entries:
+                        days_remaining = int(event.get("days_remaining", 0))
+                        hours_remaining = int(event.get("hours_remaining", days_remaining * 24))
+                        fire_day = int(event.get("fire_day", 1))
+                        fire_hour = max(0, min(23, int(event.get("fire_hour", 23))))
+                        desc = str(event.get("description", "") or "")
+                        recurring = bool(event.get("recurring"))
+                        if recurring and hours_remaining < 0:
+                            eta = f"recurs daily at {fire_hour:02d}:00"
+                        elif recurring and hours_remaining == 0:
+                            eta = "recurs now"
+                        elif recurring:
+                            eta = f"recurs in {hours_remaining} hour(s)"
+                        elif hours_remaining < 0:
+                            if str(event.get("status") or "").strip().lower() == "missed":
+                                eta = "missed and still unresolved"
+                            else:
+                                eta = f"overdue by {abs(hours_remaining)} hour(s)"
+                        elif hours_remaining == 0:
+                            eta = "fires now"
+                        elif hours_remaining < 48:
+                            eta = f"fires in {hours_remaining} hour(s)"
+                        else:
+                            eta_days = (hours_remaining + 23) // 24
+                            eta = f"fires in {eta_days} day(s)"
+                        line = (
+                            f"- **{event.get('name', 'Unknown')}** - "
+                            f"Day {fire_day}, {fire_hour:02d}:00 ({eta})"
+                        )
+                        if desc:
+                            line += f" ({desc})"
+                        lines.append(line)
+                else:
+                    lines.append("No upcoming events.")
+                if player_calendar_lines:
+                    lines.append("**Personal Events:**")
+                    lines.extend(player_calendar_lines)
+                return "\n".join(lines)
+
+            if action_clean in ("roster", "characters", "npcs"):
+                characters = self.get_campaign_characters(campaign_obj)
+                return self.format_roster(characters)
+
+            return await self._play_action_with_ids(
+                campaign_id=str(resolved_campaign_id),
+                actor_id=actor_id_text,
+                action=action_text,
+                session_id=derived_session_id or None,
+                manage_claim=manage_claim,
+                progress=progress,
+            )
+
+        campaign_id_text = str(campaign_id or campaign_or_ctx or "")
+        actor_id_text = str(actor_id or "")
+        action_text = str(action or "")
+        if not campaign_id_text or not actor_id_text:
+            return "Campaign or actor not found."
+        return await self._play_action_with_ids(
+            campaign_id=campaign_id_text,
+            actor_id=actor_id_text,
+            action=action_text,
+            session_id=session_id,
+            manage_claim=manage_claim,
+            progress=progress,
+        )
+
+    def execute_rewind(
+        self,
+        campaign_id: str,
+        target_discord_message_id: str | int,
+        channel_id: str | None = None,
+    ) -> Optional[Tuple[int, int]]:
+        target_turn_id = self._resolve_rewind_target_turn_id(campaign_id, str(target_discord_message_id))
+        if target_turn_id is None:
+            return None
+
+        if channel_id is not None:
+            return self._execute_rewind_channel_scoped(campaign_id, target_turn_id, str(channel_id))
+
+        # Ensure FK-safe rewind when embeddings exist for to-be-deleted turns.
+        self._cleanup_embeddings_after_rewind(campaign_id, after_turn_id=target_turn_id)
+        result = self._engine.rewind_to_turn(campaign_id, target_turn_id)
+        if result.status != "ok" or result.target_turn_id is None:
+            return None
+        self._cleanup_embeddings_after_rewind(campaign_id, after_turn_id=result.target_turn_id)
+        return (result.target_turn_id, result.deleted_turns)
+
+    def _resolve_rewind_target_turn_id(self, campaign_id: str, target_message_id: str) -> int | None:
+        with self._session_factory() as session:
+            target_turn = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == campaign_id)
+                .filter(Turn.kind == "narrator")
+                .filter(Turn.external_message_id == target_message_id)
+                .first()
+            )
+            if target_turn is None:
+                player_turn = (
+                    session.query(Turn)
+                    .filter(Turn.campaign_id == campaign_id)
+                    .filter(Turn.external_user_message_id == target_message_id)
+                    .order_by(Turn.id.asc())
+                    .first()
+                )
+                if player_turn is not None:
+                    target_turn = (
+                        session.query(Turn)
+                        .filter(Turn.campaign_id == campaign_id)
+                        .filter(Turn.kind == "narrator")
+                        .filter(Turn.id >= player_turn.id)
+                        .order_by(Turn.id.asc())
+                        .first()
+                    )
+            if target_turn is None:
+                return None
+            return target_turn.id
+
