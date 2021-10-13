@@ -9345,3 +9345,548 @@ class GameEmulator:
         resolved_day = max(1, self._coerce_non_negative_int(day, default=1) or 1)
         resolved_hour = min(23, max(0, self._coerce_non_negative_int(hour, default=0)))
         resolved_minute = min(59, max(0, self._coerce_non_negative_int(minute, default=0)))
+        campaign_state = self.get_campaign_state(campaign)
+        if day_of_week is not None and str(day_of_week).strip():
+            requested_weekday = self._normalize_weekday_name(day_of_week)
+            inferred_start = self._infer_start_day_of_week_from_game_time(
+                {
+                    "day": resolved_day,
+                    "day_of_week": requested_weekday,
+                }
+            )
+            if inferred_start:
+                campaign_state[self.CLOCK_START_DAY_OF_WEEK_KEY] = inferred_start
+        start_day_of_week = self._campaign_start_day_of_week(campaign_state)
+        total_minutes = ((resolved_day - 1) * 24 * 60) + (resolved_hour * 60) + resolved_minute
+        canonical = self._game_time_from_total_minutes(
+            total_minutes,
+            start_day_of_week=start_day_of_week,
+        )
+        campaign_state["game_time"] = canonical
+        with self._session_factory() as session:
+            row = session.get(Campaign, campaign.id)
+            if row is None:
+                return None
+            row.state_json = self._dump_json(campaign_state)
+            row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+            campaign.state_json = row.state_json
+            campaign.updated_at = row.updated_at
+        return canonical
+
+    def get_campaign_clock_type(self, campaign: Campaign | None) -> str:
+        if campaign is None:
+            return "consequential-calendar"
+        campaign_state = self.get_campaign_state(campaign)
+        time_model = self._time_model_from_state(campaign_state)
+        calendar_policy = self._calendar_policy_from_state(campaign_state)
+        if time_model == self.TIME_MODEL_INDIVIDUAL_CLOCKS:
+            return "individual-calendars"
+        if calendar_policy == self.CALENDAR_POLICY_LOOSE:
+            return "loose-calendar"
+        return "consequential-calendar"
+
+    def set_campaign_clock_type(
+        self,
+        campaign: Campaign | None,
+        value: object,
+    ) -> tuple[str | None, str | None]:
+        if campaign is None:
+            return None, "No campaign."
+        choice, error = self._parse_setup_calendar_time_policy_choice(str(value or ""))
+        if choice is None:
+            return None, error or (
+                "Reply with `loose-calendar`, `consequential-calendar`, or `individual-calendars`."
+            )
+        campaign_state = self.get_campaign_state(campaign)
+        campaign_state["time_model"] = str(
+            choice.get("time_model") or self.TIME_MODEL_SHARED_CLOCK
+        )
+        campaign_state["calendar_policy"] = str(
+            choice.get("calendar_policy") or self.CALENDAR_POLICY_CONSEQUENTIAL
+        )
+        with self._session_factory() as session:
+            row = session.get(Campaign, campaign.id)
+            if row is None:
+                return None, "Campaign not found."
+            row.state_json = self._dump_json(campaign_state)
+            row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+            campaign.state_json = row.state_json
+            campaign.updated_at = row.updated_at
+        return self.get_campaign_clock_type(campaign), None
+
+    @classmethod
+    def normalize_difficulty(cls, value: object) -> str:
+        text = " ".join(str(value or "").strip().lower().split())
+        if text in cls.DIFFICULTY_LEVELS:
+            return text
+        aliases = {
+            "default": "normal",
+            "std": "normal",
+            "story mode": "story",
+            "easy mode": "easy",
+            "medium mode": "medium",
+            "normal mode": "normal",
+            "hard mode": "hard",
+            "impossible mode": "impossible",
+        }
+        return aliases.get(text, "normal")
+
+    def get_difficulty(self, campaign: Campaign | None) -> str:
+        if campaign is None:
+            return "normal"
+        campaign_state = self.get_campaign_state(campaign)
+        return self.normalize_difficulty(campaign_state.get("difficulty", "normal"))
+
+    def set_difficulty(self, campaign: Campaign | None, difficulty: str) -> bool:
+        if campaign is None:
+            return False
+        normalized = self.normalize_difficulty(difficulty)
+        campaign_state = self.get_campaign_state(campaign)
+        campaign_state["difficulty"] = normalized
+        with self._session_factory() as session:
+            row = session.get(Campaign, campaign.id)
+            if row is None:
+                return False
+            row.state_json = self._dump_json(campaign_state)
+            row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+            campaign.state_json = row.state_json
+            campaign.updated_at = row.updated_at
+        return True
+
+    @classmethod
+    def _difficulty_response_note(cls, difficulty: object) -> str:
+        normalized = cls.normalize_difficulty(difficulty)
+        note = cls.DIFFICULTY_NOTES.get(normalized)
+        if not note:
+            return ""
+        return (
+            f"[SYSTEM NOTE: FOR THIS RESPONSE ONLY: difficulty={normalized}. {note}]"
+        )
+
+    @classmethod
+    def _merge_system_notes(cls, *notes: object) -> str:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for note in notes:
+            text = str(note or "").strip()
+            if not text:
+                continue
+            if text in seen:
+                continue
+            seen.add(text)
+            if text.startswith("[SYSTEM NOTE:") and text.endswith("]"):
+                text = text[len("[SYSTEM NOTE:") : -1].strip()
+            cleaned.append(text)
+        if not cleaned:
+            return ""
+        return f"[SYSTEM NOTE: FOR THIS RESPONSE ONLY: {' '.join(cleaned)}]"
+
+    def _resolve_style_direction(
+        self,
+        campaign: object = None,
+    ) -> str:
+        """Return the active style direction for a campaign.
+
+        Checks campaign state for a ``style_direction`` override, falling
+        back to ``DEFAULT_STYLE_DIRECTION``.
+        """
+        if campaign is not None:
+            state = self.get_campaign_state(campaign)
+            if isinstance(state, dict):
+                override = str(state.get("style_direction") or "").strip()
+                if override:
+                    return override
+        return self.DEFAULT_STYLE_DIRECTION
+
+    @classmethod
+    def _turn_response_style_note(
+        cls,
+        difficulty: object,
+        *,
+        style_direction: str = "",
+    ) -> str:
+        style = style_direction or cls.DEFAULT_STYLE_DIRECTION
+        return cls._merge_system_notes(
+            f"Style direction: {style}.",
+            cls.RESPONSE_STYLE_NOTE,
+            cls._difficulty_response_note(difficulty),
+            (
+                'Return final JSON only. Include reasoning first. '
+                'state_update is required and must include "game_time", "current_chapter", and "current_scene" explicitly. '
+                'summary_update is required — one sentence capturing any lasting change or the scene\'s current dramatic state.'
+            ),
+        )
+
+    @classmethod
+    def _turn_stage_note(
+        cls,
+        difficulty: object,
+        prompt_stage: str,
+        *,
+        style_direction: str = "",
+    ) -> str:
+        stage = str(prompt_stage or cls.PROMPT_STAGE_FINAL).strip().lower()
+        style = style_direction or cls.DEFAULT_STYLE_DIRECTION
+        if stage == cls.PROMPT_STAGE_RESEARCH:
+            return cls._merge_system_notes(
+                f"Style direction: {style}.",
+                cls._difficulty_response_note(difficulty),
+                (
+                    "RECENT_TURNS is pre-loaded for research reference — do not call recent_turns again this turn."
+                ),
+                (
+                    "Use memory/source/SMS/planning tools to look up character history, relationships, and prior events before writing. "
+                    "Do not invent backstory, origin details, or relationship history from inference — look it up."
+                ),
+                (
+                    "You MUST return ready_to_write to proceed — it triggers a separate writing prompt with "
+                    "scene-filtered RECENT_TURNS_LCD context, character cards, and location cards that are NOT available yet. "
+                    'Return {"tool_call": "ready_to_write", "speakers": [...], "listeners": [...]} '
+                    "with only the characters who will actually speak/act and the listeners who materially constrain shared knowledge. "
+                    "Do NOT write narration or final JSON during research."
+                ),
+                (
+                    "No planning prose or self-talk in research phase. Do not write 'I need to...', 'Let me...', or explanation outside the JSON."
+                ),
+            )
+        return cls._turn_response_style_note(
+            difficulty,
+            style_direction=style,
+        )
+
+    @classmethod
+    def _build_turn_prompt_tail(
+        cls,
+        player_state: dict[str, object],
+        action: str,
+        response_style_note: str,
+        *,
+        turn_attachment_context: str | None = None,
+        extra_lines: list[str] | None = None,
+    ) -> str:
+        active_name = str(player_state.get("character_name") or "").strip()
+        action_label = f"PLAYER_ACTION ({active_name.upper()})" if active_name else "PLAYER_ACTION"
+        # Quoted input → explicit speech: "foo" becomes "foo", I say
+        action_stripped = action.strip()
+        if (
+            len(action_stripped) >= 2
+            and action_stripped.startswith('"')
+            and action_stripped.endswith('"')
+        ):
+            action = f'{action_stripped}, I say'
+        parts = [f"{action_label}: {action}"]
+        if turn_attachment_context:
+            parts.append(f"TURN_ATTACHMENT_CONTEXT:\n{turn_attachment_context}")
+        for line in extra_lines or []:
+            text = str(line or "").strip()
+            if text:
+                parts.append(text)
+        if response_style_note:
+            parts.append(response_style_note)
+        return "\n".join(parts)
+
+    def cancel_pending_timer(self, campaign_id: str) -> dict[str, Any] | None:
+        ctx_dict = self._pending_timers.pop(campaign_id, None)
+        if ctx_dict is None:
+            return None
+        task = ctx_dict.get("task")
+        if task is not None and not task.done():
+            task.cancel()
+        message_id = ctx_dict.get("message_id")
+        channel_id = ctx_dict.get("channel_id")
+        if message_id and channel_id:
+            event = ctx_dict.get("event", "unknown event")
+            asyncio.ensure_future(
+                self._edit_timer_line(
+                    str(channel_id),
+                    str(message_id),
+                    f"✅ *Timer interrupted/averted - you acted in time. (Averted: {event})*",
+                )
+            )
+        return ctx_dict
+
+    async def _edit_timer_line(self, channel_id: str, message_id: str, replacement: str) -> None:
+        if self._timer_effects_port is None:
+            return
+        try:
+            await self._timer_effects_port.edit_timer_line(channel_id, message_id, replacement)
+        except Exception:
+            self._logger.debug("Failed to edit timer message %s", message_id, exc_info=True)
+            return
+
+    def _schedule_timer(
+        self,
+        campaign_id: str,
+        channel_id: str,
+        delay_seconds: int,
+        event_description: str,
+        interruptible: bool = True,
+        interrupt_action: str | None = None,
+        interrupt_scope: str = "global",
+        interrupt_actor_id: str | None = None,
+    ) -> None:
+        effective_delay = max(0, int(delay_seconds or 0))
+        actual_due_at = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(
+            seconds=effective_delay
+        )
+        timer_session_id: str | None = None
+        with self._session_factory() as session:
+            timer = (
+                session.query(Timer)
+                .filter_by(campaign_id=campaign_id)
+                .filter(Timer.status.in_(["scheduled_unbound", "scheduled_bound"]))
+                .order_by(Timer.created_at.desc())
+                .first()
+            )
+            if timer is not None:
+                timer.due_at = actual_due_at
+                timer.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                timer_session_id = str(getattr(timer, "session_id", "") or "").strip() or None
+                session.commit()
+        task = asyncio.create_task(
+            self._timer_task(
+                campaign_id,
+                channel_id,
+                effective_delay,
+                event_description,
+            )
+        )
+        self._pending_timers[campaign_id] = {
+            "task": task,
+            "channel_id": channel_id,
+            "message_id": None,
+            "event": event_description,
+            "delay": effective_delay,
+            "session_id": timer_session_id,
+            "interruptible": interruptible,
+            "interrupt_action": interrupt_action,
+            "interrupt_scope": self._normalize_timer_interrupt_scope(interrupt_scope),
+            "interrupt_actor_id": str(interrupt_actor_id or "").strip() or None,
+        }
+
+    async def _timer_task(
+        self,
+        campaign_id: str,
+        channel_id: str,
+        delay_seconds: int,
+        event_description: str,
+    ) -> None:
+        try:
+            await asyncio.sleep(delay_seconds)
+        except asyncio.CancelledError:
+            return
+        timer_ctx = self._pending_timers.get(campaign_id)
+        if timer_ctx is None:
+            return
+        grace_seconds = 0.0
+        if bool(timer_ctx.get("interruptible", True)):
+            try:
+                grace_seconds = max(
+                    0.0,
+                    float(getattr(self, "TIMER_INTERRUPT_GRACE_SECONDS", 0.0) or 0.0),
+                )
+            except (TypeError, ValueError):
+                grace_seconds = 0.0
+        if grace_seconds > 0:
+            try:
+                await asyncio.sleep(grace_seconds)
+            except asyncio.CancelledError:
+                return
+        timer_ctx = self._pending_timers.pop(campaign_id, None)
+        if timer_ctx:
+            msg_id = timer_ctx.get("message_id")
+            ch_id = timer_ctx.get("channel_id")
+            if msg_id and ch_id:
+                asyncio.ensure_future(
+                    self._edit_timer_line(
+                        str(ch_id),
+                        str(msg_id),
+                        f"⚠️ *Timer expired - {event_description}*",
+                    )
+                )
+        preferred_actor_id = None
+        session_id = None
+        if timer_ctx is not None:
+            raw_actor_id = timer_ctx.get("interrupt_actor_id")
+            if raw_actor_id is not None:
+                preferred_actor_id = str(raw_actor_id).strip() or None
+            raw_session_id = timer_ctx.get("session_id")
+            if raw_session_id is not None:
+                session_id = str(raw_session_id).strip() or None
+        try:
+            await self._execute_timed_event(
+                campaign_id,
+                channel_id,
+                event_description,
+                preferred_actor_id=preferred_actor_id,
+                session_id=session_id,
+            )
+        except Exception:
+            self._logger.exception(
+                "Game timed event failed: campaign=%s event=%r",
+                campaign_id,
+                event_description,
+            )
+
+    async def _execute_timed_event(
+        self,
+        campaign_id: str,
+        channel_id: str,
+        event_description: str,
+        preferred_actor_id: str | None = None,
+        session_id: str | None = None,
+    ) -> None:
+        active_actor_id: str | None = None
+        pre_character_slugs: set[str] = set()
+        fired_timer_id: str | None = None
+        lock = self._get_lock(campaign_id)
+        async with lock:
+            with self._session_factory() as session:
+                campaign = session.get(Campaign, campaign_id)
+                if campaign is None:
+                    return
+                pre_character_slugs = set(parse_json_dict(campaign.characters_json).keys())
+                if not self.is_timed_events_enabled(campaign):
+                    return
+                now = datetime.now(timezone.utc).replace(tzinfo=None)
+                active_timer = (
+                    session.query(Timer)
+                    .filter(Timer.campaign_id == campaign_id)
+                    .filter(Timer.status.in_(["scheduled_unbound", "scheduled_bound"]))
+                    .order_by(Timer.created_at.desc())
+                    .first()
+                )
+                if active_timer is not None:
+                    active_timer.status = "expired"
+                    active_timer.fired_at = now
+                    active_timer.updated_at = now
+                    fired_timer_id = str(active_timer.id)
+                    session.commit()
+                latest_turn = (
+                    session.query(Turn)
+                    .filter(Turn.campaign_id == campaign_id)
+                    .order_by(Turn.id.desc())
+                    .first()
+                )
+                if latest_turn is not None and latest_turn.kind == "player":
+                    created_at = latest_turn.created_at
+                    if created_at is not None:
+                        age_seconds = (datetime.now(timezone.utc).replace(tzinfo=None) - created_at).total_seconds()
+                        if age_seconds < 5:
+                            return
+                active_player = None
+                if preferred_actor_id:
+                    active_player = (
+                        session.query(Player)
+                        .filter(Player.campaign_id == campaign_id)
+                        .filter(Player.actor_id == preferred_actor_id)
+                        .first()
+                    )
+                if active_player is None:
+                    active_player = (
+                        session.query(Player)
+                        .filter(Player.campaign_id == campaign_id)
+                        .order_by(Player.last_active_at.desc())
+                        .first()
+                    )
+                if active_player is None:
+                    return
+                active_actor_id = active_player.actor_id
+                self.increment_player_stat(active_player, self.PLAYER_STATS_TIMERS_MISSED_KEY)
+
+        if not active_actor_id:
+            return
+
+        self._set_timed_event_inflight(campaign_id, active_actor_id, event_description)
+        try:
+            result = await self._engine.resolve_turn(
+                ResolveTurnInput(
+                    campaign_id=campaign_id,
+                    actor_id=active_actor_id,
+                    action=f"[SYSTEM EVENT - TIMED]: {event_description}",
+                    session_id=session_id,
+                    record_player_turn=False,
+                    allow_timer_instruction=False,
+                )
+            )
+            if result.status != "ok":
+                return
+            self._sync_main_party_room_state(campaign_id, active_actor_id)
+            await self._enqueue_new_character_portraits(
+                campaign_id=campaign_id,
+                actor_id=active_actor_id,
+                pre_slugs=pre_character_slugs,
+                channel_id=channel_id,
+            )
+            if result.scene_image_prompt and channel_id:
+                scene_ctx = SimpleNamespace(
+                    author=SimpleNamespace(id=str(active_actor_id)),
+                    channel=SimpleNamespace(id=str(channel_id)),
+                )
+                asyncio.create_task(
+                    self._enqueue_scene_image(
+                        scene_ctx,
+                        str(result.scene_image_prompt),
+                        campaign_id=campaign_id,
+                    )
+                )
+            asyncio.create_task(self._enqueue_new_character_enrichments(
+                campaign_id=campaign_id,
+                pre_slugs=pre_character_slugs,
+            ))
+            narration = self._strip_narration_footer(result.narration or "")
+            if (
+                " ".join(str(narration or "").lower().split())
+                == "the world shifts, but nothing clear emerges."
+            ):
+                self._logger.warning(
+                    "Timed event generic fallback: campaign=%s actor=%s event=%r",
+                    campaign_id,
+                    active_actor_id,
+                    event_description,
+                )
+                narration = str(event_description or "Something happens.").strip()
+            # Embed the timed-event narrator turn for memory search.
+            if self._memory_port is not None and narration:
+                try:
+                    with self._session_factory() as _embed_session:
+                        last_turns = (
+                            _embed_session.query(Turn)
+                            .filter(Turn.campaign_id == campaign_id)
+                            .filter(Turn.kind == "narrator")
+                            .order_by(Turn.id.desc())
+                            .limit(1)
+                            .all()
+                        )
+                    if last_turns:
+                        _embed_turn = last_turns[0]
+                        _embed_meta = self._safe_turn_meta(_embed_turn)
+                        _embed_visibility = _embed_meta.get("visibility")
+                        self._memory_port.store_turn_embedding(
+                            turn_id=int(_embed_turn.id),
+                            campaign_id=campaign_id,
+                            actor_id=active_actor_id,
+                            kind="narrator",
+                            content=narration,
+                            metadata=self._turn_embedding_metadata(
+                                visibility=_embed_visibility if isinstance(_embed_visibility, dict) else None,
+                                actor_player_slug=_embed_meta.get("actor_player_slug"),
+                                location_key=_embed_meta.get("location_key"),
+                                session_id=None,
+                            ),
+                        )
+                except Exception:
+                    logger.debug(
+                        "Timed-event turn embedding skipped for campaign=%s",
+                        campaign_id,
+                        exc_info=True,
+                    )
+            if narration and self._timer_effects_port is not None:
+                try:
+                    await self._timer_effects_port.emit_timed_event(
+                        campaign_id=campaign_id,
+                        channel_id=channel_id,
+                        actor_id=active_actor_id,
