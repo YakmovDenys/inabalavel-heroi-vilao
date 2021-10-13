@@ -7164,3 +7164,548 @@ class GameEmulator:
         if not isinstance(selected_model, str) or not selected_model.strip():
             selected_model = self.DEFAULT_AVATAR_IMAGE_MODEL
 
+        player_state["pending_avatar_prompt"] = self._trim_text(requested_prompt.strip(), 500)
+        player_state.pop("pending_avatar_url", None)
+        with self._session_factory() as session:
+            row = session.get(Player, player.id)
+            if row is None:
+                return False, "Player not found."
+            row.state_json = self._dump_json(player_state)
+            row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+            player.state_json = row.state_json
+            player.updated_at = row.updated_at
+
+        metadata = {
+            "game_scene": True,
+            "game_store_avatar": True,
+            "game_campaign_id": campaign.id,
+            "game_avatar_user_id": player.actor_id,
+        }
+        channel_id = str(getattr(getattr(ctx, "channel", None), "id", "") or "")
+        try:
+            ok = await self._media_port.enqueue_avatar_generation(
+                actor_id=player.actor_id,
+                prompt=composed_prompt,
+                model=selected_model,
+                metadata=metadata,
+                channel_id=channel_id or None,
+            )
+        except Exception as exc:
+            return False, f"Failed to queue avatar generation: {exc}"
+        if not ok:
+            return False, "Failed to queue avatar generation."
+        return (
+            True,
+            "Avatar candidate queued. Use `!game avatar accept` or `!game avatar decline` after it arrives.",
+        )
+
+    def _compose_character_portrait_prompt(self, name: str, appearance: str) -> str:
+        prompt_parts = [
+            f"Character portrait of {name}.",
+            appearance.strip() if appearance else "",
+            "single character",
+            "centered composition",
+            "detailed fantasy illustration",
+        ]
+        composed = " ".join([part for part in prompt_parts if part])
+        composed = re.sub(r"\s+", " ", composed).strip()
+        return self._trim_text(composed, 900)
+
+    async def _enqueue_character_portrait(
+        self,
+        *,
+        campaign_id: str,
+        actor_id: str,
+        character_slug: str,
+        name: str,
+        appearance: str,
+        channel_id: str | None = None,
+    ) -> bool:
+        if not appearance or not appearance.strip():
+            return False
+        if not self._gpu_worker_available():
+            return False
+        if self._media_port is None:
+            return False
+
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                return False
+            campaign_state = parse_json_dict(campaign.state_json)
+            selected_model = campaign_state.get("avatar_image_model")
+            if not isinstance(selected_model, str) or not selected_model.strip():
+                selected_model = self.DEFAULT_AVATAR_IMAGE_MODEL
+
+        composed_prompt = self._compose_character_portrait_prompt(name, appearance)
+        metadata = {
+            "game_scene": True,
+            "suppress_image_reactions": True,
+            "suppress_image_details": True,
+            "game_store_character_portrait": True,
+            "game_campaign_id": campaign_id,
+            "game_character_slug": character_slug,
+        }
+        try:
+            return await self._media_port.enqueue_avatar_generation(
+                actor_id=actor_id,
+                prompt=composed_prompt,
+                model=selected_model,
+                metadata=metadata,
+                channel_id=channel_id or None,
+            )
+        except Exception:
+            return False
+
+    def record_character_portrait_url(
+        self,
+        campaign_id: str | int,
+        character_slug: str,
+        image_url: str,
+    ) -> bool:
+        if not isinstance(image_url, str) or not image_url.strip():
+            return False
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, str(campaign_id))
+            if campaign is None:
+                return False
+            characters = parse_json_dict(campaign.characters_json)
+            if character_slug not in characters:
+                return False
+            character = characters.get(character_slug)
+            if not isinstance(character, dict):
+                return False
+            character["image_url"] = image_url.strip()
+            campaign.characters_json = self._dump_json(characters)
+            campaign.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+        return True
+
+    # ── Async Mid-Game NPC Enrichment ─────────────────────────────────────
+
+    ENRICHMENT_FIELDS = {
+        "personality", "background", "appearance", "speech_style",
+        "goals", "skills", "hobbies", "cultural_touchstones",
+        "childhood_memories", "relationships_history",
+        "escalation_behavior", "confrontation_style",
+    }
+
+    def _build_character_enrichment_prompt(
+        self,
+        campaign_name: str,
+        setting: str,
+        tone: str,
+        summary: str,
+        existing_character_names: list,
+        character_seed: dict,
+    ) -> tuple[str, str]:
+        """Return (system_prompt, user_prompt) for character enrichment."""
+        system_prompt = (
+            "You are a character-depth engine for an interactive text-adventure game.\n"
+            "Given a seed character profile, expand it into a rich, deep character.\n"
+            "Return ONLY valid JSON with two keys:\n\n"
+            '"profile" — object with these string fields:\n'
+            "  - personality (expanded: coping mechanisms, conflict handling, discomfort, deflection)\n"
+            "  - background (expanded: childhood, pivotal moments, how they changed since youth)\n"
+            "  - appearance (seed plus consistent physical details, gestures, wear patterns)\n"
+            "  - speech_style (expanded: verbal tics, phrases, angry vs calm vs lying, sentence structure)\n"
+            "  - goals (immediate and deep life goals)\n"
+            "  - skills (practical and social)\n"
+            "  - hobbies (free time activities)\n"
+            "  - cultural_touchstones (books read, stories referenced, cultural knowledge)\n"
+            "  - childhood_memories (2-3 specific memories that shaped them)\n"
+            "  - relationships_history (previous relationships good AND bad, or none; trust patterns)\n"
+            "  - escalation_behavior (what they do when player stalls/refuses/doesn't engage)\n"
+            "  - confrontation_style (how they handle direct philosophical/moral challenges)\n\n"
+            '"rulebook_lines" — array of exactly 4 strings in CATEGORY-TAG: fact text format:\n'
+            "  - CHAR-[NAME]: general character summary (50-200 words)\n"
+            "  - CHAR-[NAME]-PERSONALITY: personality and behavioral patterns (50-200 words)\n"
+            "  - CHAR-[NAME]-DIALOGUE: speech patterns and dialogue guidance (50-200 words)\n"
+            "  - INTERACTION-NEWCOMER-[NAME]: how to introduce and play this character when meeting the player (50-200 words)\n\n"
+            "Rules:\n"
+            "- Build on the seed character data — NEVER contradict it\n"
+            "- Match the campaign tone\n"
+            "- Do not invent trauma or abuse unless the seed implies it\n"
+            "- Describe what the character DOES, not what they don't. "
+            "Negation-based traits ('doesn't chase,' 'won't perform,' 'refuses to show') "
+            "become prohibitions the narrator enforces as absolute gates, blocking authentic "
+            "behavior that would read as violating the rule. Instead write positive behaviors: "
+            "'Expresses care through proximity and attention. Shows up. Notices.' "
+            "- Relationship nuance: do not flatten every romance or partnership into pure loyalty and honesty. "
+            "Most of the time, relationship patterns should cohere with the seed and the rest of the generated profile. "
+            "Rarely, if it genuinely fits the character's background, appetites, evasions, or self-protective habits, they may be flaky, deceitful, or unfaithful. "
+            "If so, encode that as part of trust patterns and relationship history, not as random shock value.\n"
+            "Reserve negations only for hard limits that genuinely cannot happen regardless of context.\n"
+            "- Rulebook lines must be plain text (no markdown, no JSON)\n"
+            "- Each rulebook line must be 50-200 words\n"
+            "- No markdown, no code fences in the response\n"
+        )
+        trimmed_summary = (summary or "")[:500]
+        banned_names = ", ".join(existing_character_names) if existing_character_names else "none"
+        user_prompt = (
+            f"Campaign: {campaign_name}\n"
+            f"Setting: {setting}\n"
+            f"Tone: {tone}\n"
+            f"Summary: {trimmed_summary}\n"
+            f"Existing characters (do not duplicate names): {banned_names}\n\n"
+            f"Seed character to enrich:\n{json.dumps(character_seed, indent=2)}\n"
+        )
+        return system_prompt, user_prompt
+
+    async def _enqueue_character_enrichment(
+        self,
+        campaign_id: str,
+        character_slug: str,
+        character_seed_dict: dict,
+    ) -> bool:
+        """Async enrichment: expand a shallow NPC seed into a deep character profile."""
+        try:
+            self._logger.info(
+                "CHARACTER ENRICHMENT START slug=%s campaign=%s",
+                character_slug, campaign_id,
+            )
+            # Extract campaign context
+            with self._session_factory() as session:
+                campaign = session.get(Campaign, str(campaign_id))
+                if campaign is None:
+                    return False
+                campaign_state = parse_json_dict(campaign.state_json)
+                setting = str(campaign_state.get("setting") or "").strip()
+                tone = str(campaign_state.get("tone") or "").strip()
+                summary = str(campaign.summary or "").strip()
+                campaign_name = str(campaign.name or "")
+                characters = parse_json_dict(campaign.characters_json)
+                existing_names = [
+                    str(c.get("name", s)).strip()
+                    for s, c in characters.items()
+                    if isinstance(c, dict)
+                ]
+
+            system_prompt, user_prompt = self._build_character_enrichment_prompt(
+                campaign_name=campaign_name,
+                setting=setting,
+                tone=tone,
+                summary=summary,
+                existing_character_names=existing_names,
+                character_seed=character_seed_dict,
+            )
+
+            if self._completion_port is None:
+                self._logger.warning("No completion port for character enrichment")
+                return False
+            response = await self._completion_port.complete(
+                system_prompt, user_prompt,
+                temperature=0.7, max_tokens=3000,
+            )
+            if not response:
+                self._logger.warning(
+                    "Character enrichment returned empty for %s", character_slug,
+                )
+                return False
+
+            json_text = self._extract_json(response)
+            enrichment = self._parse_json_lenient(json_text) if json_text else None
+            if not isinstance(enrichment, dict):
+                self._logger.warning(
+                    "Character enrichment parse failed for %s", character_slug,
+                )
+                return False
+
+            profile = enrichment.get("profile")
+            rulebook_lines = enrichment.get("rulebook_lines")
+            if not isinstance(profile, dict):
+                self._logger.warning(
+                    "Character enrichment missing profile for %s", character_slug,
+                )
+                return False
+            if not isinstance(rulebook_lines, list):
+                rulebook_lines = []
+
+            # Validate rulebook lines
+            valid_lines = []
+            for line in rulebook_lines:
+                if isinstance(line, str) and re.match(r"^[A-Z][A-Z0-9-]{1,80}:\s+\S", line):
+                    valid_lines.append(line)
+
+            self._apply_character_enrichment(
+                campaign_id=campaign_id,
+                character_slug=character_slug,
+                profile=profile,
+                rulebook_lines=valid_lines,
+            )
+            self._logger.info(
+                "CHARACTER ENRICHMENT COMPLETE slug=%s campaign=%s profile_keys=%s rulebook_lines=%d",
+                character_slug, campaign_id, list(profile.keys()), len(valid_lines),
+            )
+
+            # Generate founding autobiography from enriched profile.
+            await self._generate_character_constitution(
+                campaign_id, character_slug, profile,
+            )
+
+            return True
+        except Exception as e:
+            self._logger.warning(
+                "Character enrichment failed for %s: %s", character_slug, e,
+            )
+            return False
+
+    def _apply_character_enrichment(
+        self,
+        campaign_id: str,
+        character_slug: str,
+        profile: dict,
+        rulebook_lines: list,
+    ) -> bool:
+        """Write enriched profile back to characters_json and store rulebook entries."""
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, str(campaign_id))
+            if campaign is None:
+                return False
+            characters = parse_json_dict(campaign.characters_json)
+            if character_slug not in characters:
+                return False
+            char = characters[character_slug]
+            if not isinstance(char, dict):
+                return False
+
+            # Merge ONLY enrichment fields — never touch mutable narrator fields
+            for field in self.ENRICHMENT_FIELDS:
+                if field in profile:
+                    val = profile[field]
+                    if not isinstance(val, str):
+                        val = str(val) if val is not None else ""
+                    char[field] = val
+            char["_enriched"] = True
+
+            campaign.characters_json = self._dump_json(characters)
+            campaign.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+
+        # Store rulebook entries
+        for line in rulebook_lines:
+            colon_idx = line.index(":")
+            rule_key = line[:colon_idx].strip()
+            rule_text = line[colon_idx + 1:].strip()
+            try:
+                self.put_campaign_rule(
+                    str(campaign_id),
+                    rule_key=rule_key,
+                    rule_text=rule_text,
+                    upsert=True,
+                )
+            except Exception as e:
+                self._logger.warning("Failed to store rulebook entry %s: %s", rule_key, e)
+        return True
+
+    async def _generate_character_constitution(
+        self,
+        campaign_id: str,
+        character_slug: str,
+        enriched_profile: dict,
+    ) -> bool:
+        """Generate the founding autobiography from an enriched character brief."""
+        if self._completion_port is None:
+            return False
+        try:
+            brief_fields = {
+                k: v for k, v in enriched_profile.items()
+                if isinstance(v, str) and v.strip()
+                and k in self.ENRICHMENT_FIELDS
+            }
+            if not brief_fields:
+                return False
+
+            user_prompt = json.dumps(brief_fields, indent=2)
+            response = await self._completion_port.complete(
+                self.CHARACTER_CONSTITUTION_WRITER_PROMPT,
+                user_prompt,
+                temperature=0.7,
+                max_tokens=1200,
+            )
+            if not response or not response.strip():
+                self._logger.warning(
+                    "Constitution generation returned empty for %s",
+                    character_slug,
+                )
+                return False
+
+            constitution = self._sanitize_autobiography_text(
+                response.strip(),
+                max_chars=self.MAX_AUTOBIOGRAPHY_TEXT_CHARS,
+            )
+            if not constitution:
+                return False
+
+            with self._session_factory() as session:
+                campaign = session.get(Campaign, str(campaign_id))
+                if campaign is None:
+                    return False
+                characters = parse_json_dict(campaign.characters_json)
+                if character_slug not in characters:
+                    return False
+                char = characters[character_slug]
+                if not isinstance(char, dict):
+                    return False
+                char[self.AUTOBIOGRAPHY_FIELD] = constitution
+                campaign.characters_json = self._dump_json(characters)
+                campaign.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                session.commit()
+
+            self._logger.info(
+                "CHARACTER CONSTITUTION COMPLETE slug=%s campaign=%s len=%d",
+                character_slug, campaign_id, len(constitution),
+            )
+            return True
+        except Exception as e:
+            self._logger.warning(
+                "Constitution generation failed for %s: %s",
+                character_slug, e,
+            )
+            return False
+
+    async def _enqueue_new_character_enrichments(
+        self,
+        *,
+        campaign_id: str,
+        pre_slugs: set[str],
+    ) -> None:
+        """Enqueue enrichment for all new unenriched characters (mirrors _enqueue_new_character_portraits)."""
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, str(campaign_id))
+            if campaign is None:
+                return
+            characters = parse_json_dict(campaign.characters_json)
+        if not isinstance(characters, dict):
+            return
+        for slug, value in characters.items():
+            if slug in pre_slugs or not isinstance(value, dict):
+                continue
+            if value.get("_enriched"):
+                continue
+            await self._enqueue_character_enrichment(
+                campaign_id=campaign_id,
+                character_slug=slug,
+                character_seed_dict=dict(value),
+            )
+
+    def set_attribute(self, player: Player, name: str, value: int) -> tuple[bool, str]:
+        if value < 0 or value > self.MAX_ATTRIBUTE_VALUE:
+            return False, f"Value must be between 0 and {self.MAX_ATTRIBUTE_VALUE}."
+        attrs = self.get_player_attributes(player)
+        attrs[name] = value
+        total_points = self.total_points_for_level(player.level)
+        if self.points_spent(attrs) > total_points:
+            return False, f"Not enough points. You have {total_points} total points."
+        with self._session_factory() as session:
+            row = session.get(Player, player.id)
+            row.attributes_json = self._dump_json(attrs)
+            row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+        return True, "Attribute updated."
+
+    def level_up(self, player: Player) -> tuple[bool, str]:
+        needed = self.xp_needed_for_level(player.level)
+        if player.xp < needed:
+            return False, f"Need {needed} XP to level up."
+        with self._session_factory() as session:
+            row = session.get(Player, player.id)
+            row.xp -= needed
+            row.level += 1
+            row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+            return True, f"Leveled up to {row.level}."
+
+    def get_recent_turns(self, campaign_id: str, limit: int | None = None) -> list[Turn]:
+        if limit is None:
+            limit = self.MAX_RECENT_TURNS
+        with self._session_factory() as session:
+            query = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == campaign_id)
+                .order_by(Turn.id.desc())
+            )
+            if int(limit or 0) > 0:
+                query = query.limit(limit)
+            rows = query.all()
+            rows.reverse()
+            return rows
+
+    def _create_snapshot(self, narrator_turn: Turn, campaign: Campaign) -> Snapshot | None:
+        if narrator_turn is None or campaign is None:
+            return None
+        with self._session_factory() as session:
+            existing = session.query(Snapshot).filter(Snapshot.turn_id == narrator_turn.id).first()
+            if existing is not None:
+                return existing
+            players = session.query(Player).filter(Player.campaign_id == campaign.id).all()
+            players_data = [
+                {
+                    "player_id": row.id,
+                    "actor_id": row.actor_id,
+                    "level": row.level,
+                    "xp": row.xp,
+                    "attributes_json": row.attributes_json,
+                    "state_json": row.state_json,
+                }
+                for row in players
+            ]
+            snapshot = Snapshot(
+                turn_id=narrator_turn.id,
+                campaign_id=campaign.id,
+                campaign_state_json=campaign.state_json,
+                campaign_characters_json=campaign.characters_json,
+                campaign_summary=campaign.summary or "",
+                campaign_last_narration=campaign.last_narration,
+                players_json=self._dump_json({"players": players_data}),
+            )
+            session.add(snapshot)
+            session.commit()
+            return snapshot
+
+    # ------------------------------------------------------------------
+    # Turn lifecycle (compat signatures)
+    # ------------------------------------------------------------------
+
+    async def begin_turn(
+        self,
+        campaign_id: str | Any,
+        actor_id: str | None = None,
+        *,
+        command_prefix: str = "!",
+    ) -> Tuple[Optional[str], Optional[str]]:
+        # Legacy compatibility: begin_turn(ctx, command_prefix="!")
+        if self._is_context_like(campaign_id):
+            ctx = campaign_id
+            resolved_campaign_id, error_text = self._resolve_campaign_for_context(
+                ctx,
+                command_prefix=command_prefix,
+            )
+            if error_text is not None:
+                return None, error_text
+            if resolved_campaign_id is None:
+                return None, None
+            campaign_id = resolved_campaign_id
+            actor_id = str(getattr(getattr(ctx, "author", None), "id", ""))
+
+        campaign_id = str(campaign_id)
+        actor_id = str(actor_id or "")
+        if not actor_id:
+            return None, "Actor not found."
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                return None, "Campaign not found."
+        key = (campaign_id, actor_id)
+        with self._inflight_turns_lock:
+            if key in self._inflight_turns:
+                return None, None
+            self._inflight_turns.add(key)
+            # Claim is ultimately enforced by DB lease in resolve_turn; this keeps
+            # classic begin_turn/end_turn call shape for callers.
+            self._claims[key] = TurnClaim(campaign_id=campaign_id, actor_id=actor_id)
+        return campaign_id, None
+
+    def end_turn(self, campaign_id: str, actor_id: str):
+        key = (campaign_id, actor_id)
