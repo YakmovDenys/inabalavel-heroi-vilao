@@ -8799,3 +8799,549 @@ class GameEmulator:
                 return None
             return target_turn.id
 
+    def _execute_rewind_channel_scoped(
+        self,
+        campaign_id: str,
+        target_turn_id: int,
+        channel_id: str,
+    ) -> Optional[Tuple[int, int]]:
+        with self._session_factory() as session:
+            snapshot = (
+                session.query(Snapshot)
+                .filter(Snapshot.campaign_id == campaign_id)
+                .filter(Snapshot.turn_id == target_turn_id)
+                .first()
+            )
+            if snapshot is None:
+                return None
+
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                return None
+
+            campaign.state_json = snapshot.campaign_state_json
+            campaign.characters_json = snapshot.campaign_characters_json
+            campaign.summary = snapshot.campaign_summary
+            campaign.last_narration = snapshot.campaign_last_narration
+            campaign.memory_visible_max_turn_id = target_turn_id
+            campaign.row_version = max(int(campaign.row_version), 0) + 1
+            campaign.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+
+            players_data = self._load_json(snapshot.players_json, [])
+            if isinstance(players_data, dict):
+                players_data = players_data.get("players", [])
+            if not isinstance(players_data, list):
+                players_data = []
+            for pdata in players_data:
+                actor_id = pdata.get("actor_id")
+                if not actor_id:
+                    continue
+                player = (
+                    session.query(Player)
+                    .filter(Player.campaign_id == campaign_id)
+                    .filter(Player.actor_id == actor_id)
+                    .first()
+                )
+                if player is None:
+                    continue
+                player.level = int(pdata.get("level", player.level))
+                player.xp = int(pdata.get("xp", player.xp))
+                player.attributes_json = str(pdata.get("attributes_json", player.attributes_json))
+                player.state_json = str(pdata.get("state_json", player.state_json))
+                player.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+
+            scoped_session_ids = [
+                row.id
+                for row in (
+                    session.query(GameSession.id)
+                    .filter(GameSession.campaign_id == campaign_id)
+                    .filter(
+                        or_(
+                            GameSession.surface_channel_id == channel_id,
+                            GameSession.surface_thread_id == channel_id,
+                            GameSession.surface_key == channel_id,
+                        )
+                    )
+                    .all()
+                )
+            ]
+
+            turn_ids_to_delete: list[int] = []
+            if scoped_session_ids:
+                turn_ids_to_delete = [
+                    row.id
+                    for row in (
+                        session.query(Turn.id)
+                        .filter(Turn.campaign_id == campaign_id)
+                        .filter(Turn.id > target_turn_id)
+                        .filter(
+                            or_(
+                                Turn.session_id.in_(scoped_session_ids),
+                                and_(
+                                    Turn.session_id.is_(None),
+                                    Turn.kind == "narrator",
+                                    Turn.meta_json.like('%"system_event": "timed"%'),
+                                ),
+                            )
+                        )
+                        .all()
+                    )
+                ]
+
+            if turn_ids_to_delete:
+                session.query(Snapshot).filter(Snapshot.turn_id.in_(turn_ids_to_delete)).delete(synchronize_session=False)
+                session.query(Embedding).filter(Embedding.turn_id.in_(turn_ids_to_delete)).delete(
+                    synchronize_session=False
+                )
+                deleted_count = (
+                    session.query(Turn)
+                    .filter(Turn.id.in_(turn_ids_to_delete))
+                    .delete(synchronize_session=False)
+                )
+            else:
+                deleted_count = 0
+
+            session.commit()
+            return (target_turn_id, int(deleted_count))
+
+    def _cleanup_embeddings_after_rewind(
+        self,
+        campaign_id: str,
+        *,
+        after_turn_id: int,
+    ) -> None:
+        try:
+            with self._session_factory() as session:
+                session.query(Embedding).filter(Embedding.campaign_id == campaign_id).filter(
+                    Embedding.turn_id > after_turn_id
+                ).delete(synchronize_session=False)
+                session.commit()
+        except Exception:
+            self._logger.debug(
+                "Game rewind: embedding cleanup failed for campaign %s",
+                campaign_id,
+                exc_info=True,
+            )
+
+    def record_turn_message_ids(
+        self,
+        campaign_id: str,
+        user_message_id: str | int,
+        bot_message_id: str | int,
+    ) -> None:
+        user_id = str(user_message_id)
+        bot_id = str(bot_message_id)
+        with self._session_factory() as session:
+            narrator_turn = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == campaign_id)
+                .filter(Turn.kind == "narrator")
+                .order_by(Turn.id.desc())
+                .first()
+            )
+            if narrator_turn is not None:
+                narrator_turn.external_message_id = bot_id
+                narrator_turn.external_user_message_id = user_id
+
+            player_turn = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == campaign_id)
+                .filter(Turn.kind == "player")
+                .order_by(Turn.id.desc())
+                .first()
+            )
+            if player_turn is not None:
+                player_turn.external_user_message_id = user_id
+
+            session.commit()
+
+    def bind_latest_narrator_message(
+        self,
+        campaign_id: str,
+        bot_message_id: str | int,
+    ) -> bool:
+        bot_id = str(bot_message_id or "").strip()
+        if not bot_id:
+            return False
+        with self._session_factory() as session:
+            narrator_turn = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == campaign_id)
+                .filter(Turn.kind == "narrator")
+                .order_by(Turn.id.desc())
+                .first()
+            )
+            if narrator_turn is None:
+                return False
+            narrator_turn.external_message_id = bot_id
+            session.commit()
+            return True
+
+    # ------------------------------------------------------------------
+    # Timer integration compatibility
+    # ------------------------------------------------------------------
+
+    def get_pending_timer_notice(
+        self,
+        campaign_id: str,
+    ) -> str | None:
+        with self._session_factory() as session:
+            timer = (
+                session.query(Timer)
+                .filter_by(campaign_id=campaign_id)
+                .filter(Timer.status.in_(["scheduled_unbound", "scheduled_bound"]))
+                .order_by(Timer.created_at.desc())
+                .first()
+            )
+            if timer is None:
+                return None
+            due_at = getattr(timer, "due_at", None)
+            if due_at is None:
+                return None
+            try:
+                import calendar as _calendar
+
+                due_ts = int(_calendar.timegm(due_at.utctimetuple()))
+            except Exception:
+                return None
+            event_text = str(getattr(timer, "event_text", "") or "").strip() or "Something happens."
+            if bool(getattr(timer, "interruptible", True)):
+                interrupt_action = str(getattr(timer, "interrupt_action", "") or "").strip()
+                interrupt_hint = interrupt_action or "Act before it fires to avert it."
+            else:
+                interrupt_hint = "Unavoidable."
+            return (
+                f"⏰ *Timed event:* {event_text}\n"
+                f"Fires <t:{due_ts}:F> (<t:{due_ts}:R>)\n"
+                f"{interrupt_hint}"
+            )
+
+    @classmethod
+    def _render_inline_timer_line(
+        cls,
+        *,
+        due_at: datetime,
+        event_text: str,
+        interruptible: bool,
+        interrupt_scope: str = "global",
+    ) -> str | None:
+        if due_at is None:
+            return None
+        try:
+            import calendar as _calendar
+
+            expiry_ts = int(_calendar.timegm(due_at.utctimetuple()))
+        except Exception:
+            return None
+        scope = cls._normalize_timer_interrupt_scope(interrupt_scope)
+        if interruptible:
+            interrupt_hint = (
+                "acting player can prevent"
+                if scope == "local"
+                else "act to prevent!"
+            )
+        else:
+            interrupt_hint = "unavoidable"
+        return f"⏰ *Timed event:* <t:{expiry_ts}:R> - {event_text} ({interrupt_hint})"
+
+    def has_active_timer_for_message(self, message_id: str | int) -> bool:
+        try:
+            mid = str(int(message_id))
+        except (TypeError, ValueError):
+            return False
+        with self._session_factory() as session:
+            timer = (
+                session.query(Timer)
+                .filter(Timer.external_message_id == mid)
+                .filter(Timer.status.in_(["scheduled_unbound", "scheduled_bound"]))
+                .order_by(Timer.updated_at.desc(), Timer.created_at.desc())
+                .first()
+            )
+            return timer is not None
+
+    def extend_pending_timer_for_message(
+        self,
+        message_id: str | int,
+        *,
+        extra_seconds: int = 60,
+    ) -> dict[str, Any] | None:
+        try:
+            mid = str(int(message_id))
+        except (TypeError, ValueError):
+            return None
+        try:
+            extra = max(1, int(extra_seconds))
+        except (TypeError, ValueError):
+            extra = 60
+
+        with self._session_factory() as session:
+            timer = (
+                session.query(Timer)
+                .filter(Timer.external_message_id == mid)
+                .filter(Timer.status.in_(["scheduled_unbound", "scheduled_bound"]))
+                .order_by(Timer.updated_at.desc(), Timer.created_at.desc())
+                .first()
+            )
+            if timer is None:
+                return None
+            campaign_id = str(getattr(timer, "campaign_id", "") or "").strip()
+            if not campaign_id:
+                return None
+            pending = self._pending_timers.get(campaign_id)
+            if not isinstance(pending, dict):
+                return None
+            if str(pending.get("message_id") or "").strip() != mid:
+                return None
+
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            current_due_at = getattr(timer, "due_at", None) or now
+            remaining = max(0, int((current_due_at - now).total_seconds()))
+            new_delay = remaining + extra
+            new_due_at = now + timedelta(seconds=new_delay)
+
+            timer.due_at = new_due_at
+            timer.updated_at = now
+            session.commit()
+
+            task = pending.get("task")
+            if task is not None and not task.done():
+                task.cancel()
+            channel_id = str(
+                pending.get("channel_id")
+                or getattr(timer, "external_thread_id", None)
+                or getattr(timer, "external_channel_id", None)
+                or ""
+            ).strip()
+            if not channel_id:
+                return None
+            pending["task"] = asyncio.create_task(
+                self._timer_task(
+                    campaign_id,
+                    channel_id,
+                    new_delay,
+                    str(getattr(timer, "event_text", "") or pending.get("event") or "Something happens."),
+                )
+            )
+            pending["delay"] = new_delay
+            pending["channel_id"] = channel_id
+            pending["message_id"] = mid
+            self._pending_timers[campaign_id] = pending
+
+            replacement = self._render_inline_timer_line(
+                due_at=new_due_at,
+                event_text=str(getattr(timer, "event_text", "") or pending.get("event") or "Something happens."),
+                interruptible=bool(getattr(timer, "interruptible", True)),
+                interrupt_scope=self._normalize_timer_interrupt_scope(
+                    pending.get("interrupt_scope", "global")
+                ),
+            )
+            if replacement:
+                asyncio.create_task(self._edit_timer_line(channel_id, mid, replacement))
+            return {
+                "campaign_id": campaign_id,
+                "message_id": mid,
+                "channel_id": channel_id,
+                "delay": new_delay,
+                "due_at": new_due_at,
+                "replacement": replacement,
+            }
+
+    def register_timer_message(
+        self,
+        campaign_id: str,
+        message_id: str,
+        channel_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> bool:
+        with self._session_factory() as session:
+            timer = (
+                session.query(Timer)
+                .filter_by(campaign_id=campaign_id)
+                .filter(Timer.status.in_(["scheduled_unbound", "scheduled_bound"]))
+                .order_by(Timer.created_at.desc())
+                .first()
+            )
+            if timer is None:
+                return False
+            if timer.status not in ("scheduled_unbound", "scheduled_bound"):
+                return False
+            timer.status = "scheduled_bound"
+            timer.external_message_id = str(message_id)
+            timer.external_channel_id = str(channel_id) if channel_id is not None else None
+            timer.external_thread_id = str(thread_id) if thread_id is not None else None
+            timer.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+            pending = self._pending_timers.get(campaign_id)
+            if pending is not None:
+                pending["message_id"] = str(message_id)
+                if channel_id is not None:
+                    pending["channel_id"] = str(channel_id)
+            return True
+
+    def _get_lock(self, campaign_id: str) -> asyncio.Lock:
+        lock = self._locks.get(campaign_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[campaign_id] = lock
+        return lock
+
+    def is_guardrails_enabled(self, campaign: Campaign | None) -> bool:
+        if campaign is None:
+            return False
+        campaign_state = self.get_campaign_state(campaign)
+        return bool(campaign_state.get("guardrails_enabled", False))
+
+    def set_guardrails_enabled(self, campaign: Campaign | None, enabled: bool) -> bool:
+        if campaign is None:
+            return False
+        campaign_state = self.get_campaign_state(campaign)
+        campaign_state["guardrails_enabled"] = bool(enabled)
+        with self._session_factory() as session:
+            row = session.get(Campaign, campaign.id)
+            if row is None:
+                return False
+            row.state_json = self._dump_json(campaign_state)
+            row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+            campaign.state_json = row.state_json
+            campaign.updated_at = row.updated_at
+        return True
+
+    def is_on_rails(self, campaign: Campaign | None) -> bool:
+        if campaign is None:
+            return False
+        campaign_state = self.get_campaign_state(campaign)
+        return bool(campaign_state.get("on_rails", False))
+
+    def set_on_rails(self, campaign: Campaign | None, enabled: bool) -> bool:
+        if campaign is None:
+            return False
+        campaign_state = self.get_campaign_state(campaign)
+        campaign_state["on_rails"] = bool(enabled)
+        with self._session_factory() as session:
+            row = session.get(Campaign, campaign.id)
+            if row is None:
+                return False
+            row.state_json = self._dump_json(campaign_state)
+            row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+            campaign.state_json = row.state_json
+            campaign.updated_at = row.updated_at
+        return True
+
+    def is_timed_events_enabled(self, campaign: Campaign | None) -> bool:
+        if campaign is None:
+            return False
+        campaign_state = self.get_campaign_state(campaign)
+        return bool(campaign_state.get("timed_events_enabled", True))
+
+    def set_timed_events_enabled(self, campaign: Campaign | None, enabled: bool) -> bool:
+        if campaign is None:
+            return False
+        campaign_state = self.get_campaign_state(campaign)
+        campaign_state["timed_events_enabled"] = bool(enabled)
+        with self._session_factory() as session:
+            row = session.get(Campaign, campaign.id)
+            if row is None:
+                return False
+            row.state_json = self._dump_json(campaign_state)
+            row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+            campaign.state_json = row.state_json
+            campaign.updated_at = row.updated_at
+        if not enabled:
+            self.cancel_pending_timer(campaign.id)
+        return True
+
+    def get_speed_multiplier(self, campaign: Campaign | None) -> float:
+        if campaign is None:
+            return 1.0
+        campaign_state = self.get_campaign_state(campaign)
+        raw = campaign_state.get("speed_multiplier", 1.0)
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return 1.0
+
+    def get_timed_events_speed_multiplier(self, campaign: Campaign | None) -> float:
+        if campaign is None:
+            return 1.0
+        campaign_state = self.get_campaign_state(campaign)
+        raw = campaign_state.get("timed_events_speed_multiplier", 1.0)
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return 1.0
+
+    @classmethod
+    def _compress_realtime_timer_delay(cls, delay_seconds: object) -> int:
+        try:
+            raw = int(delay_seconds)
+        except (TypeError, ValueError):
+            raw = 60
+        raw = max(1, raw)
+        compressed = int(round(raw * float(cls.TIMER_REALTIME_SCALE)))
+        return max(
+            int(cls.TIMER_REALTIME_MIN_SECONDS),
+            min(int(cls.TIMER_REALTIME_MAX_SECONDS), compressed),
+        )
+
+    def set_speed_multiplier(self, campaign: Campaign | None, multiplier: float) -> bool:
+        if campaign is None:
+            return False
+        multiplier = max(0.1, min(10.0, float(multiplier)))
+        campaign_state = self.get_campaign_state(campaign)
+        campaign_state["speed_multiplier"] = multiplier
+        with self._session_factory() as session:
+            row = session.get(Campaign, campaign.id)
+            if row is None:
+                return False
+            row.state_json = self._dump_json(campaign_state)
+            row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+            campaign.state_json = row.state_json
+            campaign.updated_at = row.updated_at
+        return True
+
+    def set_timed_events_speed_multiplier(self, campaign: Campaign | None, multiplier: float) -> bool:
+        if campaign is None:
+            return False
+        multiplier = max(0.1, min(10.0, float(multiplier)))
+        campaign_state = self.get_campaign_state(campaign)
+        campaign_state["timed_events_speed_multiplier"] = multiplier
+        with self._session_factory() as session:
+            row = session.get(Campaign, campaign.id)
+            if row is None:
+                return False
+            row.state_json = self._dump_json(campaign_state)
+            row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+            campaign.state_json = row.state_json
+            campaign.updated_at = row.updated_at
+        return True
+
+    def get_campaign_clock(self, campaign: Campaign | None) -> Dict[str, object]:
+        if campaign is None:
+            return {}
+        campaign_state = self.get_campaign_state(campaign)
+        snapshot = self._extract_game_time_snapshot(campaign_state)
+        start_day_of_week = self._campaign_start_day_of_week(campaign_state)
+        return self._game_time_from_total_minutes(
+            self._game_time_to_total_minutes(snapshot),
+            start_day_of_week=start_day_of_week,
+        )
+
+    def set_campaign_clock(
+        self,
+        campaign: Campaign | None,
+        *,
+        day: int,
+        hour: int,
+        minute: int = 0,
+        day_of_week: object | None = None,
+    ) -> Dict[str, object] | None:
+        if campaign is None:
+            return None
+        resolved_day = max(1, self._coerce_non_negative_int(day, default=1) or 1)
+        resolved_hour = min(23, max(0, self._coerce_non_negative_int(hour, default=0)))
+        resolved_minute = min(59, max(0, self._coerce_non_negative_int(minute, default=0)))
