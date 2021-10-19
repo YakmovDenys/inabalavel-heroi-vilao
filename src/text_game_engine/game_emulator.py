@@ -10435,3 +10435,548 @@ class GameEmulator:
                 continue
             if any(stripped.startswith(prefix) for prefix in self._UNREAD_SMS_LINE_PREFIXES):
                 continue
+            if stripped.startswith("\u23f0"):
+                continue
+            kept_lines.append(line)
+        return "\n".join(kept_lines).strip()
+
+    def _format_inventory(self, player_state: Dict[str, object]) -> Optional[str]:
+        if not isinstance(player_state, dict):
+            return None
+        items = self._get_inventory_rich(player_state)
+        if not items:
+            return None
+        return f"Inventory: {', '.join([entry['name'] for entry in items])}"
+
+    def _item_to_text(self, item) -> str:
+        if isinstance(item, dict):
+            if "name" in item and item.get("name") is not None:
+                return str(item.get("name")).strip()
+            if "item" in item and item.get("item") is not None:
+                return str(item.get("item")).strip()
+            if "title" in item and item.get("title") is not None:
+                return str(item.get("title")).strip()
+            return ""
+        return str(item).strip()
+
+    def _normalize_inventory_items(self, value) -> List[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [part.strip() for part in value.split(",")]
+        if not isinstance(value, list):
+            return []
+        cleaned: List[str] = []
+        seen: set[str] = set()
+        for item in value:
+            item_text = self._item_to_text(item)
+            if not item_text:
+                continue
+            normalized = item_text.lower()
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            cleaned.append(item_text)
+        return cleaned
+
+    def _normalize_inventory_entries(self, value) -> List[Dict[str, str]]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            value = [part.strip() for part in value.split(",")]
+        if not isinstance(value, list):
+            return []
+        cleaned: List[Dict[str, str]] = []
+        seen: set[str] = set()
+        for item in value:
+            name = self._item_to_text(item)
+            if not name:
+                continue
+            normalized = name.lower()
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            origin = ""
+            if isinstance(item, dict):
+                origin = " ".join(str(item.get("origin") or "").strip().split())[:160]
+            cleaned.append({"name": name, "origin": origin})
+        return cleaned
+
+    def _get_inventory_rich(self, player_state: Dict[str, object]) -> List[Dict[str, str]]:
+        raw = player_state.get("inventory") if isinstance(player_state, dict) else None
+        if not raw or not isinstance(raw, list):
+            return []
+        result: List[Dict[str, str]] = []
+        seen: set[str] = set()
+        for item in raw:
+            if isinstance(item, dict):
+                name = str(item.get("name") or item.get("item") or item.get("title") or "").strip()
+                origin = str(item.get("origin") or "").strip()
+            else:
+                name = str(item).strip()
+                origin = ""
+            if not name:
+                continue
+            norm = name.lower()
+            if norm in seen:
+                continue
+            seen.add(norm)
+            result.append({"name": name, "origin": origin})
+        return result
+
+    def _apply_inventory_delta(
+        self,
+        current: List[Dict[str, str]],
+        adds: List[Dict[str, str] | str],
+        removes: List[str],
+        origin_hint: str = "",
+        game_time: Dict[str, object] | None = None,
+    ) -> List[Dict[str, str]]:
+        remove_norm = {item.lower() for item in removes}
+        out: List[Dict[str, str]] = []
+        for entry in current:
+            if entry["name"].lower() in remove_norm:
+                continue
+            out.append(entry)
+        out_norm = {entry["name"].lower() for entry in out}
+        for item in adds:
+            if isinstance(item, dict):
+                item_name = str(item.get("name") or "").strip()
+                explicit_origin = str(item.get("origin") or "").strip()
+            else:
+                item_name = str(item or "").strip()
+                explicit_origin = ""
+            if not item_name:
+                continue
+            if item_name.lower() in out_norm:
+                continue
+            out.append(
+                {
+                    "name": item_name,
+                    "origin": self._inventory_origin_with_receipt(
+                        explicit_origin or origin_hint,
+                        game_time,
+                    ),
+                }
+            )
+            out_norm.add(item_name.lower())
+        return out
+
+    def _inventory_receipt_stamp(self, game_time: object) -> str:
+        if not isinstance(game_time, dict) or not game_time:
+            return ""
+        snapshot = self._extract_game_time_snapshot({"game_time": game_time})
+        try:
+            day = max(1, int(snapshot.get("day", 1) or 1))
+            hour = min(23, max(0, int(snapshot.get("hour", 0) or 0)))
+            minute = min(59, max(0, int(snapshot.get("minute", 0) or 0)))
+        except (TypeError, ValueError):
+            return ""
+        return f"Day {day}, {hour:02d}:{minute:02d}"
+
+    def _inventory_origin_with_receipt(
+        self,
+        origin_text: object,
+        game_time: object,
+    ) -> str:
+        base = " ".join(str(origin_text or "").strip().split())
+        receipt = self._inventory_receipt_stamp(game_time)
+        if not receipt:
+            return base
+        if not base:
+            return f"Received {receipt}"
+        if re.search(r"\breceived\s+day\s+\d+\s*,\s*\d{2}:\d{2}\b", base, re.IGNORECASE):
+            return base
+        return f"{base} (received {receipt})"
+
+    def _build_origin_hint(self, narration_text: str, action_text: str) -> str:
+        # Default fallback provenance should be the in-world receipt timestamp,
+        # not a raw fragment of action/narration text. Deliberate origins come
+        # from explicit inventory_add objects or system-authored transfer hints.
+        return ""
+
+    def _item_mentioned(self, item_name: str, text_lower: str) -> bool:
+        item_l = item_name.lower()
+        if item_l in text_lower:
+            return True
+        words = [
+            word
+            for word in re.findall(r"[a-z0-9]+", item_l)
+            if len(word) > 2 and word not in self._ITEM_STOPWORDS
+        ]
+        if not words:
+            return False
+        return all(word in text_lower for word in words)
+
+    def _sanitize_player_state_update(
+        self,
+        previous_state: Dict[str, object],
+        update: Dict[str, object],
+        action_text: str = "",
+        narration_text: str = "",
+    ) -> Dict[str, object]:
+        if not isinstance(update, dict):
+            return {}
+        cleaned = dict(update)
+        previous_inventory_rich = self._get_inventory_rich(previous_state)
+
+        inventory_add = self._normalize_inventory_entries(cleaned.pop("inventory_add", []))
+        inventory_remove = self._normalize_inventory_items(cleaned.pop("inventory_remove", []))
+
+        if "inventory" in cleaned:
+            model_inventory = self._normalize_inventory_entries(cleaned.pop("inventory", []))
+            model_set = {entry["name"].lower() for entry in model_inventory}
+            current_names = [entry["name"] for entry in previous_inventory_rich]
+            current_set = {name.lower() for name in current_names}
+            for name in current_names:
+                if name.lower() not in model_set and name.lower() not in {r.lower() for r in inventory_remove}:
+                    inventory_remove.append(name)
+            existing_add_names = {
+                (
+                    str(entry.get("name") or "").strip().lower()
+                    if isinstance(entry, dict)
+                    else str(entry or "").strip().lower()
+                )
+                for entry in inventory_add
+            }
+            for entry in model_inventory:
+                name = entry["name"]
+                if name.lower() not in current_set and name.lower() not in existing_add_names:
+                    inventory_add.append(entry)
+                    existing_add_names.add(name.lower())
+
+        current_norm = {entry["name"].lower() for entry in previous_inventory_rich}
+        inventory_remove = [item for item in inventory_remove if item.lower() in current_norm]
+
+        if len(inventory_add) > self.MAX_INVENTORY_CHANGES_PER_TURN:
+            inventory_add = inventory_add[: self.MAX_INVENTORY_CHANGES_PER_TURN]
+        if len(inventory_remove) > self.MAX_INVENTORY_CHANGES_PER_TURN:
+            inventory_remove = inventory_remove[: self.MAX_INVENTORY_CHANGES_PER_TURN]
+
+        origin_hint = self._build_origin_hint(narration_text, action_text)
+        effective_game_time = cleaned.get("game_time")
+        if not isinstance(effective_game_time, dict) or not effective_game_time:
+            effective_game_time = previous_state.get("game_time")
+        if inventory_add or inventory_remove:
+            cleaned["inventory"] = self._apply_inventory_delta(
+                previous_inventory_rich,
+                inventory_add,
+                inventory_remove,
+                origin_hint=origin_hint,
+                game_time=effective_game_time if isinstance(effective_game_time, dict) else None,
+            )
+        else:
+            cleaned["inventory"] = previous_inventory_rich
+
+        for key in list(cleaned.keys()):
+            if key != "inventory" and "inventory" in str(key).lower():
+                cleaned.pop(key, None)
+
+        new_location = cleaned.get("location")
+        if new_location is not None:
+            old_location = previous_state.get("location")
+            if str(new_location).strip().lower() != str(old_location or "").strip().lower():
+                if "room_description" not in cleaned:
+                    cleaned["room_description"] = None
+                if "room_title" not in cleaned:
+                    cleaned["room_title"] = None
+                if "room_summary" not in cleaned:
+                    cleaned["room_summary"] = None
+        return cleaned
+
+    def _strip_inventory_from_narration(self, narration: str) -> str:
+        if not narration:
+            return ""
+        kept_lines: List[str] = []
+        for line in narration.splitlines():
+            stripped = line.strip().lower()
+            if any(stripped.startswith(prefix) for prefix in self._INVENTORY_LINE_PREFIXES):
+                continue
+            if any(stripped.startswith(prefix) for prefix in self._UNREAD_SMS_LINE_PREFIXES):
+                continue
+            if stripped.startswith("\u23f0"):
+                continue
+            kept_lines.append(line)
+        return "\n".join(kept_lines).strip()
+
+    def _strip_inventory_mentions(self, text: str) -> str:
+        if not text:
+            return ""
+        return self._strip_inventory_from_narration(text)
+
+    def _set_turn_ephemeral_notices(
+        self,
+        campaign_id: str,
+        actor_id: str,
+        session_id: str | None,
+        notices: list[str],
+    ) -> None:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in notices or []:
+            text = " ".join(str(item or "").split()).strip()
+            if not text or text in seen:
+                continue
+            seen.add(text)
+            cleaned.append(text[:500])
+        key = (str(campaign_id), str(actor_id), str(session_id or "") or None)
+        if cleaned:
+            self._turn_ephemeral_notices[key] = cleaned
+        else:
+            self._turn_ephemeral_notices.pop(key, None)
+
+    def pop_turn_ephemeral_notices(
+        self,
+        campaign_id: str,
+        actor_id: str,
+        session_id: str | None = None,
+    ) -> list[str]:
+        return list(
+            self._turn_ephemeral_notices.pop(
+                (str(campaign_id), str(actor_id), str(session_id or "") or None),
+                [],
+            )
+        )
+
+    @staticmethod
+    def _is_private_engagement_setup_action(action: str) -> bool:
+        text = " ".join(str(action or "").strip().lower().split())
+        if not text:
+            return False
+        return bool(
+            re.search(
+                r"\b(?:whisper|murmur|lean in|lower my voice|lower your voice|quietly to|under my breath|private word|pull .* aside|take .* aside|step aside with)\b",
+                text,
+                re.IGNORECASE,
+            )
+        )
+
+    def _private_setup_warning_needed(self, action: str) -> bool:
+        if not self._is_private_engagement_setup_action(action):
+            return False
+        text = str(action or "").strip()
+        sentence_count = len(
+            [seg for seg in re.split(r"(?<=[.!?])\s+", text) if seg.strip()]
+        )
+        if sentence_count > 1:
+            return True
+        if text.count('"') >= 2 or text.count("'") >= 2:
+            return True
+        return len(text) > 180
+
+    def _scrub_inventory_from_state(self, value):
+        if isinstance(value, dict):
+            cleaned = {}
+            for key, item in value.items():
+                key_str = str(key).lower()
+                if key_str == "inventory" or "inventory" in key_str:
+                    continue
+                cleaned[key] = self._scrub_inventory_from_state(item)
+            return cleaned
+        if isinstance(value, list):
+            return [self._scrub_inventory_from_state(item) for item in value]
+        return value
+
+    def _copy_identity_fields(
+        self,
+        source_state: Dict[str, object],
+        target_state: Dict[str, object],
+    ) -> Dict[str, object]:
+        if not isinstance(target_state, dict):
+            target_state = {}
+        if not isinstance(source_state, dict):
+            return target_state
+        for key in ("character_name", "persona"):
+            value = source_state.get(key)
+            if value:
+                target_state[key] = value
+        return target_state
+
+    def _sanitize_campaign_name_text(self, text: str) -> str:
+        if not text:
+            return ""
+        text = text.strip()
+        text = re.sub(r"\s+", " ", text)
+        text = re.sub(r"[^a-zA-Z0-9 _-]", "", text)
+        return text[:48]
+
+    def _build_campaign_suggestion_text(self, namespace: str) -> str:
+        if not self.PRESET_CAMPAIGNS:
+            return "No in-repo campaigns are configured."
+        sample = ", ".join(self.PRESET_CAMPAIGNS.keys())
+        return f"Available campaigns: {sample}"
+
+    def _apply_character_updates(
+        self,
+        existing: Dict[str, dict],
+        updates: Dict[str, object],
+        on_rails: bool = False,
+        game_time: Dict[str, object] | None = None,
+    ) -> Dict[str, dict]:
+        if not isinstance(updates, dict):
+            return existing
+        location_stamp = None
+        if isinstance(game_time, dict) and game_time:
+            location_stamp = self._extract_game_time_snapshot({"game_time": game_time})
+        for raw_slug, fields in updates.items():
+            slug = str(raw_slug).strip()
+            if not slug:
+                continue
+
+            target_slug = self._resolve_existing_character_slug(existing, slug)
+
+            delete_requested = (
+                fields is None
+                or (
+                    isinstance(fields, str)
+                    and fields.strip().lower() in {"delete", "remove", "null"}
+                )
+                or (
+                    isinstance(fields, dict)
+                    and bool(
+                        fields.get("remove")
+                        or fields.get("delete")
+                        or fields.get("_delete")
+                        or fields.get("deleted")
+                    )
+                )
+            )
+            if delete_requested:
+                existing.pop(target_slug or slug, None)
+                continue
+            if not isinstance(fields, dict):
+                continue
+            if target_slug in existing:
+                old_location = str(existing[target_slug].get("location") or "").strip().lower()
+                for key, value in fields.items():
+                    if key not in self.IMMUTABLE_CHARACTER_FIELDS:
+                        existing[target_slug][key] = value
+                new_location_raw = str(existing[target_slug].get("location") or "").strip()
+                new_location = new_location_raw.lower()
+                if location_stamp and new_location_raw and old_location != new_location:
+                    existing[target_slug]["location_last_updated"] = {
+                        **location_stamp,
+                        "loc": new_location_raw,
+                    }
+            else:
+                if on_rails:
+                    continue
+                new_entry = dict(fields)
+                new_entry.pop("location_last_updated", None)
+                new_location_raw = str(new_entry.get("location") or "").strip()
+                if location_stamp and new_location_raw:
+                    new_entry["location_last_updated"] = {
+                        **location_stamp,
+                        "loc": new_location_raw,
+                    }
+                existing[slug] = new_entry
+        return existing
+
+    def _resolve_existing_character_slug(
+        self,
+        existing: Dict[str, dict],
+        raw_slug: object,
+    ) -> Optional[str]:
+        slug = str(raw_slug or "").strip()
+        if not slug:
+            return None
+        canonical = re.sub(r"[^a-z0-9]+", "-", slug.lower()).strip("-")
+        if slug in existing:
+            return slug
+        if canonical and canonical in existing:
+            return canonical
+        partial_matches: List[str] = []
+        for existing_slug, existing_fields in existing.items():
+            existing_canonical = re.sub(
+                r"[^a-z0-9]+", "-", str(existing_slug).lower()
+            ).strip("-")
+            if canonical and canonical == existing_canonical:
+                return existing_slug
+            if canonical and (
+                existing_canonical.startswith(canonical)
+                or canonical in existing_canonical
+            ):
+                partial_matches.append(existing_slug)
+            if isinstance(existing_fields, dict):
+                name_canonical = re.sub(
+                    r"[^a-z0-9]+", "-",
+                    str(existing_fields.get("name") or "").lower(),
+                ).strip("-")
+                if canonical and canonical == name_canonical:
+                    return existing_slug
+                if canonical and (
+                    name_canonical.startswith(canonical)
+                    or canonical in name_canonical
+                ):
+                    partial_matches.append(existing_slug)
+        if canonical:
+            unique_matches = list(dict.fromkeys(partial_matches))
+            if len(unique_matches) == 1:
+                return unique_matches[0]
+        return None
+
+    @staticmethod
+    def _memory_search_term_key(raw_term: object) -> str:
+        return re.sub(r"[^a-z0-9]+", "-", str(raw_term or "").lower()).strip("-")[:80]
+
+    @classmethod
+    def _memory_search_usage_from_state(cls, campaign_state: Dict[str, object]) -> Dict[str, dict]:
+        raw = campaign_state.get(cls.MEMORY_SEARCH_USAGE_KEY) if isinstance(campaign_state, dict) else {}
+        if not isinstance(raw, dict):
+            raw = {}
+        out: Dict[str, dict] = {}
+        for raw_key, raw_value in raw.items():
+            key = cls._memory_search_term_key(raw_key)
+            if not key or not isinstance(raw_value, dict):
+                continue
+            count = cls._coerce_non_negative_int(raw_value.get("count", 0), default=0)
+            if count <= 0:
+                continue
+            label = str(raw_value.get("label") or raw_key).strip()[:120] or key
+            out[key] = {"count": count, "label": label}
+        return out
+
+    @staticmethod
+    def _memory_search_term_looks_character_like(term_key: str) -> bool:
+        if not term_key:
+            return False
+        parts = [part for part in term_key.split("-") if part]
+        if not parts or len(parts) > 4:
+            return False
+        if len(term_key) < 3 or len(term_key) > 48:
+            return False
+        blocked = {
+            "where",
+            "what",
+            "when",
+            "why",
+            "how",
+            "room",
+            "scene",
+            "inventory",
+            "calendar",
+            "event",
+            "events",
+            "map",
+            "summary",
+            "story",
+            "chapter",
+            "turn",
+        }
+        return not any(part in blocked for part in parts)
+
+    def _record_memory_search_usage_for_campaign(
+        self,
+        campaign: Campaign,
+        queries: List[str],
+    ) -> List[Dict[str, object]]:
+        campaign_state = self.get_campaign_state(campaign)
+        usage = self._memory_search_usage_from_state(campaign_state)
+        updated_keys: List[str] = []
+
+        for query in queries[:8]:
+            query_text = str(query or "").strip()
+            if not query_text:
+                continue
+            term_key = self._memory_search_term_key(query_text)
+            if not term_key:
