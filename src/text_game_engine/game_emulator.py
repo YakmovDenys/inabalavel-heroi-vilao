@@ -11525,3 +11525,548 @@ class GameEmulator:
                             msg.get("owner_actor_id") or owner_actor_id or ""
                         ).strip()
                         or None,
+                    }
+                )
+            if messages:
+                threads[key] = {
+                    "label": label,
+                    "messages": messages,
+                    "owner_actor_id": owner_actor_id,
+                }
+        return threads
+
+    @classmethod
+    def _sms_storage_thread_key(
+        cls,
+        thread: object,
+        *,
+        owner_actor_id: object = None,
+    ) -> str:
+        base_key = cls._sms_normalize_thread_key(thread)
+        if not base_key:
+            base_key = "unknown"
+        owner_text = str(owner_actor_id or "").strip()
+        if not owner_text:
+            return base_key
+        owner_key = cls._sms_normalize_thread_key(f"actor-{owner_text}") or "actor-unknown"
+        return f"{base_key}-{owner_key}"[:80]
+
+    @classmethod
+    def _sms_visible_messages_for_viewer(
+        cls,
+        row: Dict[str, object],
+        *,
+        viewer_actor_id: object = None,
+        player_state: Dict[str, object] | None = None,
+    ) -> List[Dict[str, object]]:
+        raw_messages = row.get("messages")
+        if not isinstance(raw_messages, list):
+            return []
+        if viewer_actor_id is None:
+            return [dict(msg) for msg in raw_messages if isinstance(msg, dict)]
+
+        owner_actor_id = str(row.get("owner_actor_id") or "").strip()
+        viewer_actor_text = str(viewer_actor_id or "").strip()
+        if owner_actor_id:
+            if owner_actor_id != viewer_actor_text:
+                return []
+            return [dict(msg) for msg in raw_messages if isinstance(msg, dict)]
+
+        aliases = cls._sms_player_aliases(
+            actor_id=viewer_actor_id,
+            player_state=player_state,
+        )
+        if not aliases:
+            return []
+        visible: List[Dict[str, object]] = []
+        for raw_msg in raw_messages:
+            if not isinstance(raw_msg, dict):
+                continue
+            from_norm = cls._sms_normalize_thread_key(raw_msg.get("from"))
+            to_norm = cls._sms_normalize_thread_key(raw_msg.get("to"))
+            if (from_norm and from_norm in aliases) or (to_norm and to_norm in aliases):
+                visible.append(dict(raw_msg))
+        return visible
+
+    @classmethod
+    def _sms_list_threads(
+        cls,
+        campaign_state: Dict[str, object],
+        wildcard: str = "*",
+        limit: int = 20,
+        *,
+        viewer_actor_id: object = None,
+        player_state: Dict[str, object] | None = None,
+        contact_roster: Dict[str, Dict[str, str]] | None = None,
+    ) -> list[dict[str, object]]:
+        threads = cls._sms_threads_from_state(campaign_state)
+        pattern = str(wildcard or "*").strip().lower() or "*"
+        merged: dict[str, dict[str, object]] = {}
+        for key in reversed(list(threads.keys())):
+            row = threads.get(key) or {}
+            label = str(row.get("label") or key)
+            messages = cls._sms_visible_messages_for_viewer(
+                row,
+                viewer_actor_id=viewer_actor_id,
+                player_state=player_state,
+            )
+            if not messages:
+                continue
+            resolved_contact = cls._sms_resolved_contact(
+                key,
+                row,
+                viewer_actor_id=viewer_actor_id,
+                player_state=player_state,
+                contact_roster=contact_roster,
+                visible_messages=messages,
+            )
+            resolved_thread = str(resolved_contact.get("thread") or key).strip() or key
+            resolved_label = str(resolved_contact.get("label") or label).strip() or label
+            if pattern != "*":
+                if (
+                    not fnmatch.fnmatch(key, pattern)
+                    and not fnmatch.fnmatch(label.lower(), pattern)
+                    and not fnmatch.fnmatch(resolved_thread, pattern)
+                    and not fnmatch.fnmatch(resolved_label.lower(), pattern)
+                ):
+                    continue
+            last = messages[-1] if messages else {}
+            preview = str(last.get("message") or "").strip()
+            if len(preview) > cls.SMS_MAX_PREVIEW_CHARS:
+                preview = preview[: cls.SMS_MAX_PREVIEW_CHARS - 1].rstrip() + "…"
+            day = cls._coerce_non_negative_int(last.get("day", 0), default=0)
+            hour = cls._coerce_non_negative_int(last.get("hour", 0), default=0)
+            minute = cls._coerce_non_negative_int(last.get("minute", 0), default=0)
+            turn_id = cls._coerce_non_negative_int(last.get("turn_id", 0), default=0)
+            seq = cls._coerce_non_negative_int(last.get("seq", 0), default=0)
+            sort_key = (day, hour, minute, turn_id, seq)
+
+            existing = merged.get(resolved_thread)
+            if existing is None:
+                merged[resolved_thread] = {
+                    "thread": resolved_thread,
+                    "label": resolved_label,
+                    "count": len(messages),
+                    "last_from": str(last.get("from") or ""),
+                    "last_preview": preview,
+                    "day": day,
+                    "hour": hour,
+                    "minute": minute,
+                    "_sort_key": sort_key,
+                }
+                continue
+
+            existing["count"] = int(existing.get("count") or 0) + len(messages)
+            existing_sort_key = existing.get("_sort_key")
+            if not isinstance(existing_sort_key, tuple) or sort_key >= existing_sort_key:
+                existing["label"] = resolved_label
+                existing["last_from"] = str(last.get("from") or "")
+                existing["last_preview"] = preview
+                existing["day"] = day
+                existing["hour"] = hour
+                existing["minute"] = minute
+                existing["_sort_key"] = sort_key
+
+        out = sorted(
+            merged.values(),
+            key=lambda item: item.get("_sort_key", (0, 0, 0, 0, 0)),
+            reverse=True,
+        )[: max(1, int(limit or 20))]
+        for row in out:
+            row.pop("_sort_key", None)
+        return out
+
+    @classmethod
+    def _sms_read_thread(
+        cls,
+        campaign_state: Dict[str, object],
+        thread: str,
+        limit: int = 20,
+        *,
+        viewer_actor_id: object = None,
+        player_state: Dict[str, object] | None = None,
+        contact_roster: Dict[str, Dict[str, str]] | None = None,
+    ) -> tuple[str | None, str | None, list[dict[str, object]]]:
+        threads = cls._sms_threads_from_state(campaign_state)
+        if not threads:
+            return None, None, []
+        query_key = cls._sms_normalize_thread_key(thread)
+        selected_key = query_key if query_key in threads else None
+        if selected_key is None and query_key:
+            for key in threads.keys():
+                key_norm = cls._sms_normalize_thread_key(key)
+                if query_key in key_norm:
+                    selected_key = key
+                    break
+        if selected_key is None and not query_key:
+            return None, None, []
+
+        def _thread_matches(key: str, row: dict) -> bool:
+            if not query_key:
+                return False
+            visible_messages = cls._sms_visible_messages_for_viewer(
+                row,
+                viewer_actor_id=viewer_actor_id,
+                player_state=player_state,
+            )
+            if viewer_actor_id is not None and not visible_messages:
+                return False
+            key_norm = cls._sms_normalize_thread_key(key)
+            label_norm = cls._sms_normalize_thread_key(row.get("label"))
+            resolved_contact = cls._sms_resolved_contact(
+                key,
+                row,
+                viewer_actor_id=viewer_actor_id,
+                player_state=player_state,
+                contact_roster=contact_roster,
+                visible_messages=visible_messages,
+            )
+            resolved_thread = cls._sms_normalize_thread_key(
+                resolved_contact.get("thread")
+            )
+            resolved_label = cls._sms_normalize_thread_key(
+                resolved_contact.get("label")
+            )
+            if query_key and (
+                query_key == key_norm
+                or query_key in key_norm
+                or query_key == label_norm
+                or query_key in label_norm
+                or (resolved_thread and (query_key == resolved_thread or query_key in resolved_thread))
+                or (resolved_label and (query_key == resolved_label or query_key in resolved_label))
+            ):
+                return True
+            for msg in visible_messages:
+                if not isinstance(msg, dict):
+                    continue
+                from_norm = cls._sms_normalize_thread_key(msg.get("from"))
+                to_norm = cls._sms_normalize_thread_key(msg.get("to"))
+                if (from_norm and query_key in from_norm) or (to_norm and query_key in to_norm):
+                    return True
+            return False
+
+        matched_keys: list[str] = []
+        if selected_key is not None:
+            matched_keys.append(selected_key)
+        for key, row in threads.items():
+            if key in matched_keys or not isinstance(row, dict):
+                continue
+            if _thread_matches(key, row):
+                matched_keys.append(key)
+        if not matched_keys:
+            return None, None, []
+
+        merged_messages: list[dict[str, object]] = []
+        for key in matched_keys:
+            row = threads.get(key) or {}
+            messages = cls._sms_visible_messages_for_viewer(
+                row,
+                viewer_actor_id=viewer_actor_id,
+                player_state=player_state,
+            )
+            for msg in messages:
+                if not isinstance(msg, dict):
+                    continue
+                enriched = dict(msg)
+                enriched["thread"] = key
+                merged_messages.append(enriched)
+
+        merged_messages.sort(
+            key=lambda msg: (
+                cls._coerce_non_negative_int(msg.get("day", 0), default=0),
+                cls._coerce_non_negative_int(msg.get("hour", 0), default=0),
+                cls._coerce_non_negative_int(msg.get("minute", 0), default=0),
+                cls._coerce_non_negative_int(msg.get("turn_id", 0), default=0),
+            )
+        )
+        capped = merged_messages[-max(1, min(40, int(limit or 20))) :]
+
+        canonical_key = selected_key or query_key or matched_keys[0]
+        first_row = threads.get(matched_keys[0]) or {}
+        resolved_contact = cls._sms_resolved_contact(
+            matched_keys[0],
+            first_row,
+            viewer_actor_id=viewer_actor_id,
+            player_state=player_state,
+            contact_roster=contact_roster,
+        )
+        base_label = str(
+            resolved_contact.get("label") or first_row.get("label") or matched_keys[0]
+        )
+        if len(matched_keys) <= 1:
+            resolved_label = base_label
+        else:
+            resolved_label = f"{base_label} (+{len(matched_keys) - 1} related thread(s))"
+        canonical_contact = str(resolved_contact.get("thread") or "").strip()
+        return (
+            cls._sms_normalize_thread_key(canonical_contact or base_label) or canonical_key,
+            resolved_label,
+            list(capped),
+        )
+
+    @classmethod
+    def _sms_actor_key(cls, actor_id: object) -> str:
+        key = cls._sms_normalize_thread_key(f"actor-{actor_id}")
+        return key or "actor-unknown"
+
+    @classmethod
+    def _sms_relative_player_aliases(cls) -> set[str]:
+        return {
+            alias
+            for alias in (
+                cls._sms_normalize_thread_key("player"),
+                cls._sms_normalize_thread_key("the player"),
+                cls._sms_normalize_thread_key("me"),
+                cls._sms_normalize_thread_key("myself"),
+                cls._sms_normalize_thread_key("you"),
+                cls._sms_normalize_thread_key("yourself"),
+                cls._sms_normalize_thread_key("pc"),
+                cls._sms_normalize_thread_key("protagonist"),
+                cls._sms_normalize_thread_key("main character"),
+            )
+            if alias
+        }
+
+    @classmethod
+    def _sms_is_relative_player_target(cls, value: object) -> bool:
+        return cls._sms_normalize_thread_key(value) in cls._sms_relative_player_aliases()
+
+    @classmethod
+    def _sms_owner_display_target(
+        cls,
+        *,
+        actor_id: object,
+        player_state: Dict[str, object] | None,
+    ) -> str:
+        if isinstance(player_state, dict):
+            character_name = str(player_state.get("character_name") or "").strip()
+            if character_name:
+                return character_name[:80]
+        visibility_slug = cls._player_visibility_slug(actor_id)
+        return visibility_slug[:80] if visibility_slug else str(actor_id or "Player")[:80]
+
+    @classmethod
+    def _sms_normalize_owned_participants(
+        cls,
+        *,
+        thread: str,
+        sender: str,
+        recipient: str,
+        owner_actor_id: object,
+        owner_player_state: Dict[str, object] | None,
+    ) -> tuple[str, str, str]:
+        if not str(owner_actor_id or "").strip():
+            return thread, sender, recipient
+        owner_display = cls._sms_owner_display_target(
+            actor_id=owner_actor_id,
+            player_state=owner_player_state,
+        )
+        sender_is_owner = cls._sms_is_relative_player_target(sender)
+        recipient_is_owner = cls._sms_is_relative_player_target(recipient)
+        thread_is_owner = cls._sms_is_relative_player_target(thread)
+        if sender_is_owner and owner_display:
+            sender = owner_display
+        if recipient_is_owner and owner_display:
+            recipient = owner_display
+        if thread_is_owner:
+            if recipient_is_owner and not sender_is_owner and sender:
+                thread = sender
+            elif sender_is_owner and not recipient_is_owner and recipient:
+                thread = recipient
+            elif owner_display:
+                thread = owner_display
+        return thread, sender, recipient
+
+    @classmethod
+    def _sms_player_aliases(
+        cls,
+        *,
+        actor_id: object,
+        player_state: Dict[str, object] | None,
+    ) -> set[str]:
+        aliases: set[str] = set()
+
+        def _add(raw: object) -> None:
+            text = str(raw or "").strip()
+            if not text:
+                return
+            norm = cls._sms_normalize_thread_key(text)
+            if norm:
+                aliases.add(norm)
+
+        actor_text = str(actor_id or "").strip()
+        _add(actor_text)
+        if actor_text:
+            _add(f"<@{actor_text}>")
+            _add(f"<@!{actor_text}>")
+            _add(f"player {actor_text}")
+        if isinstance(player_state, dict):
+            char_name = str(player_state.get("character_name") or "").strip()
+            _add(char_name)
+            for token in re.split(r"[\s\-]+", char_name):
+                if len(token) >= 3:
+                    _add(token)
+        return aliases
+
+    @classmethod
+    def _sms_viewer_display_label(
+        cls,
+        *,
+        actor_id: object,
+        player_state: Dict[str, object] | None,
+    ) -> str:
+        if isinstance(player_state, dict):
+            char_name = cls._sms_normalize_thread_key(player_state.get("character_name"))
+            if char_name:
+                return char_name
+        actor_key = cls._sms_actor_key(actor_id)
+        return actor_key or "player"
+
+    @classmethod
+    def _sms_counterpart_display_label(
+        cls,
+        row: Dict[str, object],
+        *,
+        actor_id: object,
+        player_state: Dict[str, object] | None,
+    ) -> str:
+        aliases = cls._sms_player_aliases(
+            actor_id=actor_id,
+            player_state=player_state,
+        )
+        if str(row.get("owner_actor_id") or "").strip() == str(actor_id or "").strip():
+            aliases = set(aliases) | cls._sms_relative_player_aliases()
+        messages = cls._sms_visible_messages_for_viewer(
+            row,
+            viewer_actor_id=actor_id,
+            player_state=player_state,
+        )
+        seen: set[str] = set()
+        candidates: list[str] = []
+
+        def _push(raw_value: object) -> None:
+            norm = cls._sms_normalize_thread_key(raw_value)
+            if not norm or norm in aliases or norm in seen:
+                return
+            seen.add(norm)
+            candidates.append(norm)
+
+        for msg in reversed(messages):
+            if not isinstance(msg, dict):
+                continue
+            _push(msg.get("from"))
+            _push(msg.get("to"))
+            if len(candidates) > 1:
+                break
+        if len(candidates) == 1:
+            return candidates[0]
+
+        for raw_value in (row.get("label"), row.get("thread"), row.get("key")):
+            norm = cls._sms_normalize_thread_key(raw_value)
+            if norm and norm not in aliases:
+                return norm
+        return ""
+
+    @classmethod
+    def _sms_unread_thread_display_label(
+        cls,
+        key: str,
+        row: Dict[str, object],
+        *,
+        actor_id: object,
+        player_state: Dict[str, object] | None,
+        contact_roster: Dict[str, Dict[str, str]] | None = None,
+    ) -> str:
+        viewer = cls._sms_viewer_display_label(
+            actor_id=actor_id,
+            player_state=player_state,
+        )
+        viewer_aliases = cls._sms_player_aliases(
+            actor_id=actor_id,
+            player_state=player_state,
+        )
+        resolved = cls._sms_resolved_contact(
+            key,
+            row,
+            viewer_actor_id=actor_id,
+            player_state=player_state,
+            contact_roster=contact_roster,
+        )
+        resolved_counterpart = cls._sms_normalize_thread_key(
+            resolved.get("label") or resolved.get("thread")
+        )
+        if (
+            viewer
+            and resolved_counterpart
+            and resolved_counterpart not in viewer_aliases
+            and resolved_counterpart != viewer
+        ):
+            return f"{viewer}↔{resolved_counterpart}"
+        counterpart = cls._sms_counterpart_display_label(
+            row,
+            actor_id=actor_id,
+            player_state=player_state,
+        )
+        if (
+            viewer
+            and counterpart
+            and counterpart not in viewer_aliases
+            and counterpart != viewer
+        ):
+            return f"{viewer}↔{counterpart}"
+        if counterpart and counterpart not in viewer_aliases and counterpart != viewer:
+            return counterpart
+        return ""
+
+    @classmethod
+    def _sms_roster_contact_for_alias(
+        cls,
+        contact_roster: Dict[str, Dict[str, str]] | None,
+        alias: object,
+    ) -> dict[str, str]:
+        alias_key = cls._sms_normalize_thread_key(alias)
+        if not alias_key or not isinstance(contact_roster, dict):
+            return {}
+        exact = dict(contact_roster.get(alias_key) or {})
+        if exact:
+            return exact
+
+        matched_threads: dict[str, dict[str, str]] = {}
+        prefix = f"{alias_key}-"
+        for roster_key, roster_entry in contact_roster.items():
+            if not isinstance(roster_entry, dict):
+                continue
+            roster_key_norm = cls._sms_normalize_thread_key(roster_key)
+            if not roster_key_norm:
+                continue
+            if roster_key_norm != alias_key and not roster_key_norm.startswith(prefix):
+                continue
+            thread_text = cls._sms_normalize_thread_key(
+                roster_entry.get("thread") or roster_key_norm
+            )
+            if not thread_text:
+                continue
+            label_text = str(roster_entry.get("label") or alias_key).strip()
+            matched_threads[thread_text] = {
+                "thread": thread_text,
+                "label": label_text or thread_text,
+            }
+        if len(matched_threads) == 1:
+            return next(iter(matched_threads.values()))
+        return {}
+
+    @classmethod
+    def _sms_resolved_contact(
+        cls,
+        key: str,
+        row: Dict[str, object],
+        *,
+        viewer_actor_id: object = None,
+        player_state: Dict[str, object] | None = None,
+        contact_roster: Dict[str, Dict[str, str]] | None = None,
+        visible_messages: List[Dict[str, object]] | None = None,
+    ) -> dict[str, str]:
+        aliases = cls._sms_player_aliases(
+            actor_id=viewer_actor_id,
+            player_state=player_state,
+        )
