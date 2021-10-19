@@ -9890,3 +9890,548 @@ class GameEmulator:
                         campaign_id=campaign_id,
                         channel_id=channel_id,
                         actor_id=active_actor_id,
+                        narration=narration,
+                    )
+                except Exception:
+                    return
+            if fired_timer_id:
+                with self._session_factory() as session:
+                    timer = session.get(Timer, fired_timer_id)
+                    if timer is not None and timer.status == "expired":
+                        now = datetime.now(timezone.utc).replace(tzinfo=None)
+                        timer.status = "consumed"
+                        timer.updated_at = now
+                        session.commit()
+        finally:
+            self._clear_timed_event_inflight(campaign_id, active_actor_id)
+
+    def _trim_text(self, text: str, max_chars: int, *, keep_end: bool = False) -> str:
+        if text is None:
+            return ""
+        if len(text) <= max_chars:
+            return text
+        if keep_end:
+            # Drop whole lines from the front to stay under budget.
+            lines = text.splitlines()
+            while lines and sum(len(ln) + 1 for ln in lines) - 1 > max_chars:
+                lines.pop(0)
+            return "\n".join(lines)
+        return text[:max_chars]
+
+    def _append_summary(self, existing: str, update: str) -> str:
+        if not update:
+            return existing or ""
+        update = update.strip()
+        if not existing:
+            return self._trim_text(update, self.MAX_SUMMARY_CHARS)
+        existing_lower = existing.lower()
+        new_lines: list[str] = []
+        for line in update.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            if line.lower() in existing_lower:
+                continue
+            new_lines.append(line)
+        if not new_lines:
+            return self._trim_text(existing, self.MAX_SUMMARY_CHARS)
+        merged = (existing + "\n" + "\n".join(new_lines)).strip()
+        return self._trim_text(merged, self.MAX_SUMMARY_CHARS)
+
+    def _compose_world_summary(
+        self,
+        campaign: Campaign,
+        campaign_state: Dict[str, object],
+        *,
+        turns: list[Turn] | None = None,
+        viewer_actor_id: str | None = None,
+        viewer_slug: str = "",
+        viewer_location_key: str = "",
+        viewer_private_context_key: str = "",
+        scene_npc_slugs: set[str] | None = None,
+        recent_turn_window: int = 24,
+        max_chars: int = 1600,
+    ) -> str:
+        summary = self._strip_inventory_mentions(campaign.summary or "")
+        seen: set[str] = set()
+        persisted_lines: list[str] = []
+        recent_lines: list[str] = []
+
+        def _append_if_relevant(target: list[str], raw_text: object) -> None:
+            line = " ".join(str(raw_text or "").strip().split())
+            if not line:
+                return
+            line_l = line.lower()
+            if line_l in {"none", "n/a", "na", "lel without elaboration."}:
+                return
+            if any(
+                token in line_l
+                for token in (
+                    "inventory:",
+                    "📨 unread sms:",
+                    "calendar_update",
+                    "[timer interrupted]",
+                )
+            ):
+                return
+            if line_l in seen:
+                return
+            seen.add(line_l)
+            target.append(line)
+
+        for raw_line in str(summary or "").splitlines():
+            _append_if_relevant(persisted_lines, raw_line)
+
+        summary_turn_window = int(recent_turn_window or 0)
+        if summary_turn_window <= 0:
+            summary_turn_window = len(turns or []) if isinstance(turns, list) else 24
+        summary_turn_window = max(1, summary_turn_window)
+        if isinstance(turns, list) and viewer_actor_id and turns:
+            for turn in turns[-summary_turn_window:]:
+                if not isinstance(turn, Turn):
+                    continue
+                meta = self._safe_turn_meta(turn)
+                summary_candidate = meta.get("summary_update")
+                has_summary_update = bool(str(summary_candidate or "").strip())
+                if turn.kind != "narrator" and not has_summary_update:
+                    continue
+                if not self._turn_visible_in_recent_turns_context(
+                    turn,
+                    viewer_actor_id=viewer_actor_id,
+                    viewer_slug=viewer_slug,
+                    viewer_location_key=viewer_location_key,
+                    viewer_private_context_key=viewer_private_context_key,
+                ):
+                    continue
+                if scene_npc_slugs and not self._turn_visible_to_all_scene_npcs(
+                    turn,
+                    scene_npc_slugs,
+                ):
+                    continue
+                if bool(meta.get("suppress_context")):
+                    continue
+                if not has_summary_update:
+                    summary_candidate = (
+                        meta.get("scene_output_rendered")
+                        or turn.content
+                        or ""
+                    )
+                _append_if_relevant(recent_lines, summary_candidate)
+
+        # The persisted campaign.summary blob predates visibility-aware
+        # composition and may contain global/stale lines from scenes the current
+        # viewer should not see. Once we have usable recent narrator history for
+        # this viewer, prefer that scoped history and treat the persisted blob as
+        # fallback only.
+        lines = recent_lines if recent_lines else persisted_lines
+        text = "\n".join(lines).strip()
+        if text:
+            return self._trim_text(text, max_chars, keep_end=True)
+
+        story_context = self._build_story_context(campaign_state)
+        if story_context:
+            return self._trim_text(story_context.splitlines()[0], max_chars)
+        return ""
+
+    @classmethod
+    def _strip_recent_turns_prompt_sections(cls, text: object) -> str:
+        value = str(text or "")
+        if not value:
+            return ""
+        lines = value.splitlines()
+        kept: list[str] = []
+        skipping_recent_body = False
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("RECENT_TURNS_LOADED:"):
+                skipping_recent_body = False
+                continue
+            if stripped.startswith("RECENT_TURNS_NOTE:"):
+                continue
+            if stripped.startswith("RECENT_TURNS_LOCATIONS:"):
+                continue
+            if stripped.startswith("RECENT_TURNS_RECEIVERS:"):
+                continue
+            if stripped == "RECENT_TURNS:":
+                skipping_recent_body = True
+                continue
+            if skipping_recent_body:
+                if (
+                    re.match(r"^[A-Z][A-Z0-9_ ]*:", stripped)
+                    or stripped.startswith("PLAYER_ACTION ")
+                ):
+                    skipping_recent_body = False
+                else:
+                    continue
+            kept.append(line)
+        return "\n".join(kept).strip()
+
+    @classmethod
+    def _strip_reasoning_from_recent_turn_jsonl(cls, text: object) -> str:
+        lines: list[str] = []
+        for raw_line in str(text or "").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                payload = json.loads(line)
+            except Exception:
+                lines.append(line)
+                continue
+            if not isinstance(payload, dict):
+                lines.append(line)
+                continue
+            payload.pop("reasoning", None)
+            lines.append(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        return "\n".join(lines).strip()
+
+    @classmethod
+    def _context_reasoning_value(cls, value: object) -> str:
+        text = str(value or "").strip()
+        if text.startswith("Compatibility fallback"):
+            return ""
+        return text
+
+    @classmethod
+    def _reasoning_history_enabled(cls, campaign_state: object) -> bool:
+        if not isinstance(campaign_state, dict):
+            return cls.DEFAULT_REASONING_HISTORY_ENABLED
+        raw = campaign_state.get(cls.REASONING_HISTORY_STATE_KEY)
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str):
+            normalized = raw.strip().lower()
+            if normalized in {"1", "true", "yes", "on", "enable", "enabled"}:
+                return True
+            if normalized in {"0", "false", "no", "off", "disable", "disabled"}:
+                return False
+        return cls.DEFAULT_REASONING_HISTORY_ENABLED
+
+    _EMOTIVE_TAG_RE = re.compile(
+        r"<(?:giggle|laughter|guffaw|sigh|cry|gasp|groan"
+        r"|inhale|exhale|whisper|mumble|uh|um"
+        r"|singing|humming|cough|sneeze|sniff|clear_throat"
+        r"|shhh|quiet)>",
+        re.IGNORECASE,
+    )
+    _EMOTIVE_MARKER_RE = re.compile(
+        r"\[emotive:[^\]\r\n]{1,80}\]",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _strip_tts_markers_from_text(cls, text: object) -> str:
+        cleaned = str(text or "")
+        cleaned = cls._EMOTIVE_TAG_RE.sub("", cleaned)
+        cleaned = cls._EMOTIVE_MARKER_RE.sub("", cleaned)
+        cleaned = strip_invalid_tts_closing_tags(cleaned)
+        return re.sub(r"\[/\s*emotive\s*\]", "", cleaned, flags=re.IGNORECASE)
+
+    @classmethod
+    def _strip_emotives_from_recent_turn_jsonl(cls, text: object) -> str:
+        lines: list[str] = []
+        for raw_line in str(text or "").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                payload = json.loads(line)
+            except Exception:
+                lines.append(cls._strip_tts_markers_from_text(line))
+                continue
+            if not isinstance(payload, dict):
+                lines.append(cls._strip_tts_markers_from_text(line))
+                continue
+            text_val = payload.get("text")
+            if isinstance(text_val, str):
+                cleaned = cls._strip_tts_markers_from_text(text_val)
+                cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+                payload["text"] = cleaned
+            lines.append(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        return "\n".join(lines).strip()
+
+    @classmethod
+    def _split_prompt_tail(cls, prompt: object) -> tuple[str, str]:
+        value = str(prompt or "")
+        if not value:
+            return "", ""
+        marker_index = value.rfind("\nPLAYER_ACTION ")
+        if marker_index == -1 and value.startswith("PLAYER_ACTION "):
+            marker_index = 0
+        if marker_index == -1:
+            return value.strip(), ""
+        return value[:marker_index].rstrip(), value[marker_index:].strip()
+
+    def _fit_state_to_budget(self, state: Dict[str, object], max_chars: int) -> Dict[str, object]:
+        text = self._dump_json(state)
+        if len(text) <= max_chars:
+            return state
+        state = dict(state)
+        ranked = sorted(state.keys(), key=lambda key: len(self._dump_json(state[key])), reverse=True)
+        for key in ranked:
+            del state[key]
+            if len(self._dump_json(state)) <= max_chars:
+                break
+        return state
+
+    def _prune_stale_state(self, state: Dict[str, object]) -> Dict[str, object]:
+        pruned: Dict[str, object] = {}
+        for key, value in state.items():
+            if isinstance(value, str) and value.strip().lower() in self._STALE_VALUE_PATTERNS:
+                continue
+            if value is True and any(
+                key.endswith(suffix)
+                for suffix in (
+                    "_complete",
+                    "_arrived",
+                    "_announced",
+                    "_revealed",
+                    "_concluded",
+                    "_departed",
+                    "_dispatched",
+                    "_offered",
+                    "_introduced",
+                    "_unlocked",
+                )
+            ):
+                continue
+            if isinstance(value, (int, float)) and any(
+                key.endswith(suffix)
+                for suffix in (
+                    "_eta_minutes",
+                    "_eta",
+                    "_countdown_minutes",
+                    "_countdown_hours",
+                    "_countdown",
+                    "_deadline_seconds",
+                    "_time_elapsed",
+                )
+            ):
+                continue
+            if isinstance(value, str) and any(key.endswith(suffix) for suffix in ("_eta", "_eta_minutes")):
+                continue
+            pruned[key] = value
+        return pruned
+
+    def _build_model_state(self, campaign_state: Dict[str, object]) -> Dict[str, object]:
+        if not isinstance(campaign_state, dict):
+            return {}
+        campaign_state = strip_reserved_campaign_state(campaign_state)
+        model_state: Dict[str, object] = {}
+        for key, value in campaign_state.items():
+            if key in self.MODEL_STATE_EXCLUDE_KEYS:
+                continue
+            model_state[key] = value
+        return self._prune_stale_state(model_state)
+
+    def _active_plot_threads_for_viewer(
+        self,
+        campaign_state: Dict[str, object],
+        *,
+        viewer_actor_id: str | None = None,
+        viewer_slug: str | None = None,
+        viewer_location_key: str | None = None,
+        limit: int = 8,
+    ) -> list[dict[str, object]]:
+        ranked_threads: list[dict[str, object]] = []
+        for thread in self._plot_threads_from_state(campaign_state).values():
+            if not isinstance(thread, dict):
+                continue
+            if str(thread.get("status") or "").strip().lower() != "active":
+                continue
+            if not self._plot_thread_visible_to_viewer(
+                thread,
+                viewer_actor_id=viewer_actor_id,
+                viewer_slug=viewer_slug,
+                viewer_location_key=viewer_location_key,
+            ):
+                continue
+            ranked_threads.append(thread)
+        ranked_threads.sort(
+            key=lambda row: (
+                -self._coerce_non_negative_int(row.get("updated_turn", 0), default=0),
+                str(row.get("thread") or ""),
+            )
+        )
+        out: list[dict[str, object]] = []
+        for thread in ranked_threads[: max(1, int(limit or 8))]:
+            out.append(
+                {
+                    "thread": thread.get("thread"),
+                    "setup": thread.get("setup"),
+                    "intended_payoff": thread.get("intended_payoff"),
+                    "target_turns": thread.get("target_turns"),
+                    "dependencies": list(thread.get("dependencies") or []),
+                    "hint": thread.get("hint"),
+                    "status": thread.get("status"),
+                    "resolution": thread.get("resolution"),
+                }
+            )
+        return out
+
+    def _build_story_context(
+        self,
+        campaign_state: Dict[str, object],
+        *,
+        viewer_actor_id: str | None = None,
+        viewer_slug: str | None = None,
+        viewer_location_key: str | None = None,
+    ) -> Optional[str]:
+        if not bool(campaign_state.get("on_rails", False)):
+            active_threads = self._active_plot_threads_for_viewer(
+                campaign_state,
+                viewer_actor_id=viewer_actor_id,
+                viewer_slug=viewer_slug,
+                viewer_location_key=viewer_location_key,
+                limit=6,
+            )
+            if active_threads:
+                lines: List[str] = ["ACTIVE SUBPLOTS:"]
+                for row in active_threads[:6]:
+                    thread = str(row.get("thread") or "untitled-thread").strip()
+                    setup = str(row.get("setup") or "").strip()
+                    payoff = str(row.get("intended_payoff") or "").strip()
+                    hint = str(row.get("hint") or "").strip()
+                    lines.append(f"- {thread}")
+                    if setup:
+                        lines.append(f"  Setup: {setup[:240]}")
+                    if payoff:
+                        lines.append(f"  Payoff: {payoff[:240]}")
+                    if hint:
+                        lines.append(f"  Hint: {hint[:220]}")
+                return "\n".join(lines)
+            return None
+
+        outline = campaign_state.get("story_outline")
+        if not isinstance(outline, dict):
+            return None
+        chapters = outline.get("chapters")
+        if not isinstance(chapters, list) or not chapters:
+            return None
+
+        current_chapter = self._coerce_non_negative_int(
+            campaign_state.get("current_chapter", 0), default=0
+        )
+        current_scene = self._coerce_non_negative_int(
+            campaign_state.get("current_scene", 0), default=0
+        )
+        current_chapter = min(current_chapter, max(len(chapters) - 1, 0))
+
+        def _preview(value: object, max_chars: int = 320) -> str:
+            text = str(value or "").strip()
+            if len(text) <= max_chars:
+                return text
+            clipped = text[:max_chars].rsplit(" ", 1)[0].strip()
+            if not clipped:
+                clipped = text[:max_chars].strip()
+            return f"{clipped}..."
+
+        lines: List[str] = []
+        if current_chapter > 0 and current_chapter - 1 < len(chapters):
+            prev = chapters[current_chapter - 1]
+            lines.append(f"PREVIOUS CHAPTER: {prev.get('title', 'Untitled')}")
+            lines.append(f"  Summary: {prev.get('summary', '')}")
+            lines.append("")
+
+        if current_chapter < len(chapters):
+            cur = chapters[current_chapter]
+            lines.append(f"CURRENT CHAPTER: {cur.get('title', 'Untitled')}")
+            lines.append(f"  Summary: {cur.get('summary', '')}")
+            scenes = cur.get("scenes")
+            if isinstance(scenes, list):
+                for idx, scene in enumerate(scenes):
+                    marker = " >>> CURRENT SCENE <<<" if idx == current_scene else ""
+                    lines.append(f"  Scene {idx + 1}: {scene.get('title', 'Untitled')}{marker}")
+                    lines.append(f"    Summary: {scene.get('summary', '')}")
+                    setting = scene.get("setting")
+                    if setting:
+                        lines.append(f"    Setting: {setting}")
+                    key_characters = scene.get("key_characters")
+                    if key_characters:
+                        lines.append(f"    Key characters: {', '.join(key_characters)}")
+            lines.append("")
+
+        for offset in range(1, 4):
+            idx = current_chapter + offset
+            if idx >= len(chapters):
+                break
+            nxt = chapters[idx]
+            label = "NEXT CHAPTER" if offset == 1 else f"UPCOMING CHAPTER {offset}"
+            lines.append(f"{label}: {nxt.get('title', 'Untitled')}")
+            preview = _preview(nxt.get("summary", ""))
+            if preview:
+                lines.append(f"  Preview: {preview}")
+            nxt_scenes = nxt.get("scenes")
+            if isinstance(nxt_scenes, list):
+                titles = []
+                for scene in nxt_scenes[:3]:
+                    if not isinstance(scene, dict):
+                        continue
+                    title = str(scene.get("title", "Untitled")).strip() or "Untitled"
+                    titles.append(title)
+                if titles:
+                    lines.append(f"  Early scenes: {', '.join(titles)}")
+            lines.append("")
+
+        while lines and not lines[-1]:
+            lines.pop()
+        return "\n".join(lines) if lines else None
+
+    def _split_room_state(
+        self,
+        state_update: Dict[str, object],
+        player_state_update: Dict[str, object],
+    ) -> Tuple[Dict[str, object], Dict[str, object]]:
+        if not isinstance(state_update, dict):
+            state_update = {}
+        if not isinstance(player_state_update, dict):
+            player_state_update = {}
+        for key in self.ROOM_STATE_KEYS:
+            if key in state_update and key not in player_state_update:
+                player_state_update[key] = state_update.pop(key)
+        return state_update, player_state_update
+
+    def _build_player_state_for_prompt(self, player_state: Dict[str, object]) -> Dict[str, object]:
+        if not isinstance(player_state, dict):
+            return {}
+        model_state: Dict[str, object] = {}
+        for key, value in player_state.items():
+            if key in self.PLAYER_STATE_EXCLUDE_KEYS:
+                continue
+            model_state[key] = value
+        return model_state
+
+    def _assign_player_markers(self, players: List[Player], exclude_actor_id: str) -> List[dict]:
+        markers: List[dict] = []
+        letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        index = 0
+        for player in players:
+            if player.actor_id == exclude_actor_id:
+                continue
+            if index >= len(letters):
+                break
+            markers.append({"marker": letters[index], "player": player})
+            index += 1
+        return markers
+
+    def _strip_narration_footer(self, text: str) -> str:
+        if not text:
+            return text
+        idx = text.rfind("---")
+        if idx == -1:
+            return text
+        tail = text[idx:]
+        if "xp" in tail.lower():
+            return text[:idx].rstrip()
+        return text
+
+    def _strip_ephemeral_context_lines(self, text: str) -> str:
+        if not text:
+            return ""
+        kept_lines: list[str] = []
+        for line in str(text).splitlines():
+            stripped = line.strip().lower()
+            if any(stripped.startswith(prefix) for prefix in self._INVENTORY_LINE_PREFIXES):
+                continue
+            if any(stripped.startswith(prefix) for prefix in self._UNREAD_SMS_LINE_PREFIXES):
+                continue
