@@ -10980,3 +10980,548 @@ class GameEmulator:
                 continue
             term_key = self._memory_search_term_key(query_text)
             if not term_key:
+                continue
+            row = usage.get(term_key, {"count": 0, "label": query_text[:120]})
+            row["count"] = self._coerce_non_negative_int(row.get("count", 0), default=0) + 1
+            if not str(row.get("label") or "").strip():
+                row["label"] = query_text[:120]
+            usage[term_key] = row
+            updated_keys.append(term_key)
+
+        if len(usage) > self.MEMORY_SEARCH_USAGE_MAX_TERMS:
+            ranked = sorted(
+                usage.items(),
+                key=lambda kv: (self._coerce_non_negative_int(kv[1].get("count", 0), default=0), kv[0]),
+                reverse=True,
+            )
+            usage = dict(ranked[: self.MEMORY_SEARCH_USAGE_MAX_TERMS])
+
+        campaign_state[self.MEMORY_SEARCH_USAGE_KEY] = usage
+        campaign.state_json = self._dump_json(campaign_state)
+
+        characters = self.get_campaign_characters(campaign)
+        hints: List[Dict[str, object]] = []
+        seen_hint_keys: set[str] = set()
+        for term_key in updated_keys:
+            if term_key in seen_hint_keys:
+                continue
+            seen_hint_keys.add(term_key)
+            row = usage.get(term_key) or {}
+            count = self._coerce_non_negative_int(row.get("count", 0), default=0)
+            if count < self.MEMORY_SEARCH_ROSTER_HINT_THRESHOLD:
+                continue
+            if not self._memory_search_term_looks_character_like(term_key):
+                continue
+            if isinstance(characters, dict) and self._resolve_existing_character_slug(characters, term_key):
+                continue
+            hints.append(
+                {
+                    "term": str(row.get("label") or term_key),
+                    "slug": term_key,
+                    "count": count,
+                }
+            )
+        return hints
+
+    def _character_updates_from_state_nulls(
+        self,
+        state_update: object,
+        existing_chars: Dict[str, dict],
+    ) -> Dict[str, object]:
+        out: Dict[str, object] = {}
+        if not isinstance(state_update, dict) or not isinstance(existing_chars, dict):
+            return out
+        for key, value in state_update.items():
+            if value is not None:
+                continue
+            resolved = self._resolve_existing_character_slug(existing_chars, key)
+            if resolved:
+                out[resolved] = None
+        return out
+
+    @staticmethod
+    def _calendar_resolve_fire_point(
+        current_day: int,
+        current_hour: int,
+        time_remaining: object,
+        time_unit: object,
+    ) -> tuple[int, int]:
+        try:
+            day = int(current_day)
+        except (TypeError, ValueError):
+            day = 1
+        try:
+            hour = int(current_hour)
+        except (TypeError, ValueError):
+            hour = 8
+        day = max(1, day)
+        hour = min(23, max(0, hour))
+        try:
+            remaining = int(time_remaining)
+        except (TypeError, ValueError):
+            remaining = 1
+        unit = str(time_unit or "days").strip().lower()
+        base_hours = (day - 1) * 24 + hour
+        if unit.startswith("hour"):
+            fire_abs_hours = base_hours + remaining
+        else:
+            fire_abs_hours = base_hours + (remaining * 24)
+        fire_abs_hours = max(0, int(fire_abs_hours))
+        fire_day = (fire_abs_hours // 24) + 1
+        fire_hour = fire_abs_hours % 24
+        return max(1, int(fire_day)), min(23, max(0, int(fire_hour)))
+
+    @staticmethod
+    def _calendar_resolve_fire_day(
+        current_day: int,
+        current_hour: int,
+        time_remaining: object,
+        time_unit: object,
+    ) -> int:
+        fire_day, _ = GameEmulator._calendar_resolve_fire_point(
+            current_day=current_day,
+            current_hour=current_hour,
+            time_remaining=time_remaining,
+            time_unit=time_unit,
+        )
+        return fire_day
+
+    @classmethod
+    def _calendar_normalize_event(
+        cls,
+        event: object,
+        *,
+        current_day: int,
+        current_hour: int,
+    ) -> dict[str, object] | None:
+        if not isinstance(event, dict):
+            return None
+        name = str(event.get("name") or "").strip()
+        if not name:
+            return None
+        fire_day_raw = event.get("fire_day")
+        fire_hour_raw = event.get("fire_hour")
+        if (
+            isinstance(fire_day_raw, (int, float))
+            and not isinstance(fire_day_raw, bool)
+            and isinstance(fire_hour_raw, (int, float))
+            and not isinstance(fire_hour_raw, bool)
+        ):
+            fire_day = max(1, int(fire_day_raw))
+            fire_hour = min(23, max(0, int(fire_hour_raw)))
+        elif isinstance(fire_day_raw, (int, float)) and not isinstance(
+            fire_day_raw, bool
+        ):
+            fire_day = max(1, int(fire_day_raw))
+            # Backward compatibility for legacy day-only events.
+            fire_hour = 23
+        else:
+            fire_day, fire_hour = cls._calendar_resolve_fire_point(
+                current_day=current_day,
+                current_hour=current_hour,
+                time_remaining=event.get("time_remaining", 1),
+                time_unit=event.get("time_unit", "days"),
+            )
+        if cls._calendar_event_is_recurring(event):
+            fire_day = max(1, int(current_day))
+        normalized: dict[str, object] = {
+            "name": name,
+            "fire_day": fire_day,
+            "fire_hour": fire_hour,
+            "description": str(event.get("description") or "")[:200],
+            "known_by": cls._calendar_known_by_from_event(event),
+        }
+        if cls._calendar_event_is_recurring(event):
+            normalized["recurring"] = True
+        target_players = cls._calendar_target_tokens_from_event(event)
+        if target_players:
+            normalized["target_players"] = target_players
+        for key in ("created_day", "created_hour"):
+            raw = event.get(key)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                normalized[key] = int(raw)
+        for key in ("fired_notice_key", "fired_notice_day", "fired_notice_hour"):
+            raw = event.get(key)
+            if raw is None:
+                continue
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                normalized[key] = int(raw)
+            elif isinstance(raw, str):
+                normalized[key] = raw[:160]
+        return normalized
+
+    @staticmethod
+    def _calendar_event_is_recurring(event: object) -> bool:
+        if not isinstance(event, dict):
+            return False
+        recurring = event.get("recurring")
+        if isinstance(recurring, bool):
+            return recurring
+        recurring_text = " ".join(str(recurring or "").strip().lower().split())
+        if recurring_text in {"1", "true", "yes", "y", "daily", "recurring", "rolling"}:
+            return True
+        for key in ("status", "_status", "recurrence", "repeat"):
+            value_text = " ".join(str(event.get(key) or "").strip().lower().split())
+            if value_text in {"daily", "recurring", "rolling"}:
+                return True
+        return False
+
+    @classmethod
+    def _calendar_for_prompt(
+        cls,
+        campaign_state: Dict[str, object],
+        *,
+        player_state: dict[str, object] | None = None,
+        viewer_actor_id: object = None,
+    ) -> list[dict[str, object]]:
+        game_time = campaign_state.get("game_time") if isinstance(campaign_state, dict) else {}
+        if not isinstance(game_time, dict):
+            game_time = {}
+        time_model = cls._time_model_from_state(campaign_state)
+        calendar_policy = cls._calendar_policy_from_state(campaign_state)
+        global_day = cls._coerce_non_negative_int(game_time.get("day", 1), default=1) or 1
+        global_hour = cls._coerce_non_negative_int(game_time.get("hour", 8), default=8)
+        global_hour = min(23, max(0, global_hour))
+        current_day = global_day
+        current_hour = global_hour
+        if isinstance(player_state, dict):
+            player_game_time = player_state.get("game_time")
+            if isinstance(player_game_time, dict) and player_game_time and (
+                time_model == cls.TIME_MODEL_INDIVIDUAL_CLOCKS
+                or (
+                    time_model == cls.TIME_MODEL_SHARED_CLOCK
+                    and calendar_policy == cls.CALENDAR_POLICY_LOOSE
+                )
+            ):
+                current_day = cls._coerce_non_negative_int(
+                    player_game_time.get("day", global_day),
+                    default=global_day,
+                ) or global_day
+                current_hour = cls._coerce_non_negative_int(
+                    player_game_time.get("hour", global_hour),
+                    default=global_hour,
+                )
+                current_hour = min(23, max(0, current_hour))
+        calendar = campaign_state.get("calendar") if isinstance(campaign_state, dict) else []
+        if not isinstance(calendar, list):
+            calendar = []
+        entries: list[dict[str, object]] = []
+        calendar_changed = False
+        for raw in calendar:
+            normalized = cls._calendar_normalize_event(
+                raw,
+                current_day=current_day,
+                current_hour=current_hour,
+            )
+            if normalized is None:
+                continue
+            if viewer_actor_id and not cls._calendar_event_known_to_player(
+                normalized,
+                actor_id=viewer_actor_id,
+                player_state=player_state,
+            ):
+                continue
+            fire_day = int(normalized.get("fire_day", current_day))
+            fire_hour = cls._coerce_non_negative_int(
+                normalized.get("fire_hour", 23), default=23
+            )
+            fire_hour = min(23, max(0, fire_hour))
+            recurring = bool(normalized.get("recurring"))
+            if recurring:
+                fire_day = current_day
+            if isinstance(raw, dict):
+                raw_fire_day = raw.get("fire_day")
+                raw_fire_hour = raw.get("fire_hour")
+                has_fire_day = isinstance(raw_fire_day, (int, float)) and not isinstance(
+                    raw_fire_day, bool
+                )
+                has_fire_hour = isinstance(raw_fire_hour, (int, float)) and not isinstance(
+                    raw_fire_hour, bool
+                )
+                if recurring and raw.get("recurring") is not True:
+                    raw["recurring"] = True
+                    calendar_changed = True
+                if (not recurring) and ((not has_fire_day) or int(raw_fire_day) != fire_day):
+                    raw["fire_day"] = fire_day
+                    calendar_changed = True
+                if (not has_fire_hour) or int(raw_fire_hour) != fire_hour:
+                    raw["fire_hour"] = fire_hour
+                    calendar_changed = True
+                if "time_remaining" in raw:
+                    raw.pop("time_remaining", None)
+                    calendar_changed = True
+                if "time_unit" in raw:
+                    raw.pop("time_unit", None)
+                    calendar_changed = True
+            event_targets_viewer = cls._calendar_event_targets_player(
+                normalized,
+                actor_id=viewer_actor_id,
+                player_state=player_state,
+            )
+            if (
+                not recurring
+                and
+                time_model == cls.TIME_MODEL_SHARED_CLOCK
+                and calendar_policy == cls.CALENDAR_POLICY_LOOSE
+                and event_targets_viewer
+            ):
+                hours_remaining_before_roll = ((fire_day - current_day) * 24) + (
+                    fire_hour - current_hour
+                )
+                if hours_remaining_before_roll < 0:
+                    day_jump = max(1, ((-hours_remaining_before_roll) + 23) // 24)
+                    fire_day += day_jump
+                    calendar_changed = True
+                if isinstance(raw, dict):
+                    raw["fire_day"] = fire_day
+                    raw["fire_hour"] = fire_hour
+            hours_remaining = ((fire_day - current_day) * 24) + (fire_hour - current_hour)
+            days_remaining = fire_day - current_day
+            if recurring:
+                status = "recurring"
+            elif (
+                hours_remaining < 0
+                and event_targets_viewer
+                and calendar_policy == cls.CALENDAR_POLICY_CONSEQUENTIAL
+            ):
+                status = "missed"
+            elif hours_remaining < 0:
+                status = "overdue"
+            elif days_remaining == 0:
+                status = "today"
+            elif hours_remaining <= 24:
+                status = "imminent"
+            else:
+                status = "upcoming"
+            view = dict(normalized)
+            view["fire_day"] = fire_day
+            view["fire_hour"] = fire_hour
+            view["days_remaining"] = days_remaining
+            view["hours_remaining"] = hours_remaining
+            view["status"] = status
+            if recurring:
+                view["recurring"] = True
+            if event_targets_viewer:
+                view["targeted_to_active_player"] = True
+            entries.append(view)
+        entries.sort(
+            key=lambda item: (
+                int(item.get("fire_day", current_day)),
+                int(item.get("fire_hour", 23)),
+                str(item.get("name", "")).lower(),
+            )
+        )
+        if calendar_changed and isinstance(campaign_state, dict):
+            campaign_state["calendar"] = calendar
+        return entries
+
+    @classmethod
+    def _player_calendar_events_for_display(
+        cls,
+        player_state: dict[str, object] | None,
+    ) -> list[str]:
+        if not isinstance(player_state, dict):
+            return []
+        raw_events = player_state.get("calendar_events")
+        if not isinstance(raw_events, list):
+            return []
+
+        lines: list[str] = []
+        for raw in raw_events:
+            if isinstance(raw, dict):
+                title = str(
+                    raw.get("title")
+                    or raw.get("name")
+                    or raw.get("event")
+                    or "Untitled Event"
+                ).strip()
+                time_label = str(raw.get("time") or raw.get("when") or "").strip()
+                location = str(raw.get("location") or raw.get("where") or "").strip()
+                description = str(raw.get("description") or raw.get("summary") or "").strip()
+                line = f"- **{title}**"
+                details = [part for part in (time_label, location) if part]
+                if details:
+                    line += f" - {' | '.join(details)}"
+                if description:
+                    line += f" ({description})"
+                lines.append(line)
+                continue
+            text = str(raw or "").strip()
+            if text:
+                lines.append(f"- **{text}**")
+        return lines
+
+    @classmethod
+    def _calendar_reminder_text(
+        cls,
+        calendar_entries: list[dict[str, object]],
+        active_scene_names: list[str] | None = None,
+        campaign_state: dict[str, object] | None = None,
+    ) -> str:
+        if not calendar_entries:
+            return "None"
+
+        def _event_key(event: dict[str, object]) -> str:
+            name = str(event.get("name", "")).strip().lower()
+            slug = re.sub(r"[^a-z0-9]+", "-", name).strip("-")[:80] or "event"
+            created_day = event.get("created_day")
+            created_hour = event.get("created_hour")
+            if isinstance(created_day, (int, float)) and not isinstance(
+                created_day, bool
+            ) and isinstance(created_hour, (int, float)) and not isinstance(
+                created_hour, bool
+            ):
+                return (
+                    f"{slug}:"
+                    f"{max(1, int(created_day))}:"
+                    f"{min(23, max(0, int(created_hour)))}"
+                )
+            desc = str(event.get("description", "")).strip().lower()
+            desc_slug = re.sub(r"[^a-z0-9]+", "-", desc).strip("-")[:40] or "na"
+            return f"{slug}:{desc_slug}"
+
+        def _reminder_bucket(hours: int) -> str | None:
+            if hours == 0:
+                return "now"
+            if hours < 0:
+                overdue = abs(hours)
+                if overdue <= 3:
+                    return f"overdue_1h_{overdue}"
+                return f"overdue_6h_{overdue // 6}"
+            if hours > 24:
+                return f"future_12h_{hours // 12}"
+            if hours > 6:
+                return f"future_6h_{hours // 6}"
+            if hours > 1:
+                return f"future_2h_{hours // 2}"
+            return "future_1h_1"
+
+        alerts = []
+        active_keys = {
+            cls._calendar_name_key(name)
+            for name in (active_scene_names or [])
+            if cls._calendar_name_key(name)
+        }
+        global_tokens = {"all", "any", "everyone", "global", "scene", "party"}
+        reminder_state: dict[str, object] = {}
+        if isinstance(campaign_state, dict):
+            raw_state = campaign_state.get(cls.CALENDAR_REMINDER_STATE_KEY)
+            if isinstance(raw_state, dict):
+                reminder_state = dict(raw_state)
+        current_event_keys: set[str] = set()
+        reminder_state_changed = False
+        for event in calendar_entries:
+            known_by = cls._calendar_known_by_from_event(event)
+            if known_by:
+                known_keys = {
+                    cls._calendar_name_key(name)
+                    for name in known_by
+                    if cls._calendar_name_key(name)
+                }
+                if not (known_keys & global_tokens):
+                    if not active_keys or not (known_keys & active_keys):
+                        continue
+            hours = int(event.get("hours_remaining", 0))
+            name = str(event.get("name", "Unknown"))
+            fire_day = int(event.get("fire_day", 1))
+            fire_hour = max(0, min(23, int(event.get("fire_hour", 23))))
+            recurring = bool(event.get("recurring"))
+            status = str(event.get("status") or "").strip().lower()
+            if recurring and hours < 0:
+                current_event_keys.add(_event_key(event))
+                continue
+            bucket = _reminder_bucket(hours)
+            if not bucket:
+                continue
+            event_key = _event_key(event)
+            current_event_keys.add(event_key)
+            if reminder_state.get(event_key) == bucket:
+                continue
+            if recurring:
+                if hours == 0:
+                    alerts.append(
+                        f"- NOW: {name} (recurs today at Day {fire_day}, {fire_hour:02d}:00)"
+                    )
+                else:
+                    alerts.append(
+                        f"- SOON: {name} (recurs today in {hours} hour(s) at Day {fire_day}, {fire_hour:02d}:00)"
+                    )
+            elif hours < 0:
+                if status == "missed":
+                    alerts.append(
+                        f"- MISSED: {name} (was Day {fire_day}, {fire_hour:02d}:00; still unresolved)"
+                    )
+                else:
+                    alerts.append(
+                        f"- OVERDUE: {name} (was Day {fire_day}, {fire_hour:02d}:00; {abs(hours)} hour(s) overdue)"
+                    )
+            elif hours == 0:
+                alerts.append(
+                    f"- NOW: {name} (fires at Day {fire_day}, {fire_hour:02d}:00)"
+                )
+            else:
+                alerts.append(
+                    f"- SOON: {name} (fires in {hours} hour(s) at Day {fire_day}, {fire_hour:02d}:00)"
+                )
+            reminder_state[event_key] = bucket
+            reminder_state_changed = True
+        if isinstance(campaign_state, dict):
+            stale_keys = [key for key in list(reminder_state.keys()) if key not in current_event_keys]
+            if stale_keys:
+                for key in stale_keys:
+                    reminder_state.pop(key, None)
+                reminder_state_changed = True
+            if reminder_state_changed:
+                campaign_state[cls.CALENDAR_REMINDER_STATE_KEY] = reminder_state
+        alerts = alerts[:2]
+        return "\n".join(alerts) if alerts else "None"
+
+    @classmethod
+    def _sms_normalize_thread_key(cls, value: object) -> str:
+        text = re.sub(r"\s+", " ", str(value or "").strip().lower())
+        if not text:
+            return ""
+        return re.sub(r"[^a-z0-9]+", "-", text).strip("-")[:80]
+
+    @classmethod
+    def _sms_threads_from_state(cls, campaign_state: Dict[str, object]) -> Dict[str, dict]:
+        raw = campaign_state.get(cls.SMS_STATE_KEY) if isinstance(campaign_state, dict) else {}
+        if not isinstance(raw, dict):
+            raw = {}
+        threads: Dict[str, dict] = {}
+        for raw_key, raw_value in raw.items():
+            key = cls._sms_normalize_thread_key(raw_key)
+            if not key or not isinstance(raw_value, dict):
+                continue
+            label = str(raw_value.get("label") or raw_key).strip()[:80] or key
+            owner_actor_id = str(raw_value.get("owner_actor_id") or "").strip() or None
+            raw_messages = raw_value.get("messages")
+            if not isinstance(raw_messages, list):
+                raw_messages = []
+            messages = []
+            for msg in raw_messages[-cls.SMS_MAX_MESSAGES_PER_THREAD :]:
+                if not isinstance(msg, dict):
+                    continue
+                text = str(msg.get("message") or "").strip()
+                if not text:
+                    continue
+                messages.append(
+                    {
+                        "from": str(msg.get("from") or "Unknown")[:80],
+                        "to": str(msg.get("to") or "")[:80],
+                        "message": text[:500],
+                        "day": cls._coerce_non_negative_int(msg.get("day", 1), default=1) or 1,
+                        "hour": min(
+                            23,
+                            max(0, cls._coerce_non_negative_int(msg.get("hour", 0), default=0)),
+                        ),
+                        "minute": min(
+                            59,
+                            max(0, cls._coerce_non_negative_int(msg.get("minute", 0), default=0)),
+                        ),
+                        "turn_id": cls._coerce_non_negative_int(msg.get("turn_id", 0), default=0),
+                        "seq": cls._coerce_non_negative_int(msg.get("seq", 0), default=0),
+                        "owner_actor_id": str(
+                            msg.get("owner_actor_id") or owner_actor_id or ""
+                        ).strip()
+                        or None,
