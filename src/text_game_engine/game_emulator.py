@@ -12070,3 +12070,548 @@ class GameEmulator:
             actor_id=viewer_actor_id,
             player_state=player_state,
         )
+        if str(row.get("owner_actor_id") or "").strip() == str(viewer_actor_id or "").strip():
+            aliases = set(aliases) | cls._sms_relative_player_aliases()
+        messages = (
+            list(visible_messages)
+            if isinstance(visible_messages, list)
+            else cls._sms_visible_messages_for_viewer(
+                row,
+                viewer_actor_id=viewer_actor_id,
+                player_state=player_state,
+            )
+        )
+
+        resolved_candidates: list[dict[str, str]] = []
+        resolved_seen: set[str] = set()
+        fallback_candidates: list[dict[str, str]] = []
+        fallback_seen: set[str] = set()
+
+        def _push(raw_value: object) -> None:
+            raw_text = str(raw_value or "").strip()
+            norm = cls._sms_normalize_thread_key(raw_text)
+            if not norm or norm in aliases:
+                return
+            roster_entry = cls._sms_roster_contact_for_alias(contact_roster, norm)
+            if roster_entry:
+                thread_text = cls._sms_normalize_thread_key(
+                    roster_entry.get("thread") or norm
+                )
+                label_text = str(roster_entry.get("label") or raw_text).strip()
+                if thread_text and thread_text not in resolved_seen:
+                    resolved_seen.add(thread_text)
+                    resolved_candidates.append(
+                        {"thread": thread_text, "label": label_text or thread_text}
+                    )
+                return
+            if norm not in fallback_seen:
+                fallback_seen.add(norm)
+                fallback_candidates.append({"thread": norm, "label": raw_text or norm})
+
+        for msg in reversed(messages):
+            if not isinstance(msg, dict):
+                continue
+            _push(msg.get("from"))
+            _push(msg.get("to"))
+
+        if len(resolved_candidates) == 1:
+            return resolved_candidates[0]
+        if len(fallback_candidates) == 1:
+            return fallback_candidates[0]
+
+        for raw in (row.get("label"), key):
+            raw_text = str(raw or "").strip()
+            norm = cls._sms_normalize_thread_key(raw_text)
+            if not norm or norm in aliases:
+                continue
+            roster_entry = cls._sms_roster_contact_for_alias(contact_roster, norm)
+            if roster_entry:
+                thread_text = cls._sms_normalize_thread_key(
+                    roster_entry.get("thread") or norm
+                )
+                label_text = str(roster_entry.get("label") or raw_text).strip()
+                if thread_text:
+                    return {"thread": thread_text, "label": label_text or thread_text}
+
+        label = str(row.get("label") or key).strip()
+        return {
+            "thread": cls._sms_normalize_thread_key(label) or key,
+            "label": label or key,
+        }
+
+    @classmethod
+    def _sms_read_state_from_campaign_state(
+        cls,
+        campaign_state: Dict[str, object],
+    ) -> Dict[str, Dict[str, object]]:
+        raw = campaign_state.get(cls.SMS_READ_STATE_KEY) if isinstance(campaign_state, dict) else {}
+        if not isinstance(raw, dict):
+            return {}
+        out: Dict[str, Dict[str, object]] = {}
+        for raw_actor_key, raw_row in raw.items():
+            actor_key = cls._sms_normalize_thread_key(raw_actor_key)
+            if not actor_key or not isinstance(raw_row, dict):
+                continue
+            row_threads = raw_row.get("threads")
+            if not isinstance(row_threads, dict):
+                row_threads = {}
+            cleaned_threads: Dict[str, int] = {}
+            for raw_thread_key, raw_marker in row_threads.items():
+                thread_key = cls._sms_normalize_thread_key(raw_thread_key)
+                if not thread_key:
+                    continue
+                marker = cls._coerce_non_negative_int(raw_marker, default=0)
+                cleaned_threads[thread_key] = marker
+            out[actor_key] = {
+                "threads": cleaned_threads,
+                "last_notified_abs_hour": cls._coerce_non_negative_int(
+                    raw_row.get("last_notified_abs_hour", -1),
+                    default=-1,
+                ),
+            }
+        return out
+
+    @classmethod
+    def _sms_mark_threads_read(
+        cls,
+        campaign_state: Dict[str, object],
+        *,
+        actor_id: object,
+        player_state: Dict[str, object] | None,
+        thread_markers: Dict[str, int],
+    ) -> bool:
+        if not isinstance(campaign_state, dict):
+            return False
+        if not isinstance(thread_markers, dict) or not thread_markers:
+            return False
+        actor_key = cls._sms_actor_key(actor_id)
+        state = cls._sms_read_state_from_campaign_state(campaign_state)
+        row = dict(state.get(actor_key) or {})
+        threads = row.get("threads")
+        if not isinstance(threads, dict):
+            threads = {}
+        changed = False
+        for raw_thread_key, raw_marker in thread_markers.items():
+            thread_key = cls._sms_normalize_thread_key(raw_thread_key)
+            if not thread_key:
+                continue
+            marker = cls._coerce_non_negative_int(raw_marker, default=0)
+            if marker <= 0:
+                continue
+            current = cls._coerce_non_negative_int(threads.get(thread_key, 0), default=0)
+            if marker > current:
+                threads[thread_key] = marker
+                changed = True
+        if not changed:
+            return False
+        row["threads"] = threads
+        state[actor_key] = row
+        campaign_state[cls.SMS_READ_STATE_KEY] = state
+        return True
+
+    @classmethod
+    def _sms_unread_summary_for_player(
+        cls,
+        campaign_state: Dict[str, object],
+        *,
+        actor_id: object,
+        player_state: Dict[str, object] | None,
+        contact_roster: Dict[str, Dict[str, str]] | None = None,
+    ) -> Dict[str, object]:
+        aliases = cls._sms_player_aliases(actor_id=actor_id, player_state=player_state)
+        if not aliases:
+            return {"messages": 0, "threads": 0, "labels": []}
+        actor_key = cls._sms_actor_key(actor_id)
+        read_state = cls._sms_read_state_from_campaign_state(campaign_state)
+        actor_row = read_state.get(actor_key) or {}
+        read_threads = actor_row.get("threads")
+        if not isinstance(read_threads, dict):
+            read_threads = {}
+        threads = cls._sms_threads_from_state(campaign_state)
+        unread_messages = 0
+        unread_threads = 0
+        labels: list[str] = []
+        for thread_key, row in threads.items():
+            if not isinstance(row, dict):
+                continue
+            messages = row.get("messages")
+            if not isinstance(messages, list):
+                continue
+            row_owner_actor_id = str(row.get("owner_actor_id") or "").strip()
+            effective_aliases = aliases
+            if row_owner_actor_id and row_owner_actor_id == str(actor_id or "").strip():
+                effective_aliases = set(aliases) | cls._sms_relative_player_aliases()
+            seen_marker = cls._coerce_non_negative_int(read_threads.get(thread_key, 0), default=0)
+            thread_unread = 0
+            for msg in messages:
+                if not isinstance(msg, dict):
+                    continue
+                to_norm = cls._sms_normalize_thread_key(msg.get("to"))
+                if not to_norm or to_norm not in effective_aliases:
+                    continue
+                seq = cls._coerce_non_negative_int(msg.get("seq", 0), default=0)
+                turn_id = cls._coerce_non_negative_int(msg.get("turn_id", 0), default=0)
+                marker = seq if seq > 0 else turn_id
+                if marker > seen_marker:
+                    thread_unread += 1
+            if thread_unread <= 0:
+                continue
+            unread_messages += thread_unread
+            unread_threads += 1
+            label = cls._sms_unread_thread_display_label(
+                thread_key,
+                row,
+                actor_id=actor_id,
+                player_state=player_state,
+                contact_roster=contact_roster,
+            )
+            if label:
+                labels.append(label[:40])
+        deduped_labels: list[str] = []
+        seen_labels: set[str] = set()
+        for label in labels:
+            key = cls._sms_normalize_thread_key(label)
+            if not key or key in seen_labels:
+                continue
+            seen_labels.add(key)
+            deduped_labels.append(label)
+            if len(deduped_labels) >= 3:
+                break
+        return {
+            "messages": unread_messages,
+            "threads": unread_threads,
+            "labels": deduped_labels,
+            "last_notified_abs_hour": cls._coerce_non_negative_int(
+                actor_row.get("last_notified_abs_hour", -1),
+                default=-1,
+            ),
+        }
+
+    @classmethod
+    def _sms_unread_hourly_notification(
+        cls,
+        campaign_state: Dict[str, object],
+        *,
+        actor_id: object,
+        player_state: Dict[str, object] | None,
+        game_time: Dict[str, int] | None,
+        contact_roster: Dict[str, Dict[str, str]] | None = None,
+    ) -> str | None:
+        if not isinstance(campaign_state, dict):
+            return None
+        summary = cls._sms_unread_summary_for_player(
+            campaign_state,
+            actor_id=actor_id,
+            player_state=player_state,
+            contact_roster=contact_roster,
+        )
+        unread_messages = cls._coerce_non_negative_int(summary.get("messages", 0), default=0)
+        unread_threads = cls._coerce_non_negative_int(summary.get("threads", 0), default=0)
+        if unread_messages <= 0 or unread_threads <= 0:
+            return None
+        game_time_obj = game_time if isinstance(game_time, dict) else {}
+        day = max(1, cls._coerce_non_negative_int(game_time_obj.get("day", 1), default=1))
+        hour = min(
+            23,
+            max(0, cls._coerce_non_negative_int(game_time_obj.get("hour", 0), default=0)),
+        )
+        abs_hour = ((day - 1) * 24) + hour
+        actor_key = cls._sms_actor_key(actor_id)
+        read_state = cls._sms_read_state_from_campaign_state(campaign_state)
+        row = dict(read_state.get(actor_key) or {})
+        last_notified = cls._coerce_non_negative_int(
+            row.get("last_notified_abs_hour", -1),
+            default=-1,
+        )
+        if last_notified == abs_hour:
+            return None
+        row["last_notified_abs_hour"] = abs_hour
+        read_state[actor_key] = row
+        campaign_state[cls.SMS_READ_STATE_KEY] = read_state
+        labels = summary.get("labels") if isinstance(summary.get("labels"), list) else []
+        labels = [str(label).strip()[:40] for label in labels if str(label).strip()]
+        suffix = f" ({', '.join(labels[:2])})" if labels else ""
+        return (
+            f"📨 Unread SMS: {unread_messages} message(s) in "
+            f"{unread_threads} thread(s){suffix}."
+        )
+
+    _SMS_ARTICLES = frozenset({"the", "a", "an", "my", "back"})
+
+    @classmethod
+    def _extract_inline_sms_intent(
+        cls,
+        action: str,
+    ) -> tuple[str, str] | None:
+        text = str(action or "").strip()
+        if not text:
+            return None
+        # Pattern 1: Colon-delimited — "text the Doc: hello"
+        m = re.match(
+            r"^\s*(?:i\s+)?(?:send\s+)?(?:sms|text|message)\s+(?:back\s+)?(?:to\s+)?([^:\n]{1,120})\s*:\s*(.+?)\s*$",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if m:
+            recipient = str(m.group(1) or "").strip().strip("\"'` ")
+            message = str(m.group(2) or "").strip()
+        else:
+            # Pattern 2: Space-delimited — "text Doc hello"
+            # Allow leading articles to be part of the captured recipient:
+            # "sms the Doc the words" → recipient="the Doc", message="the words"
+            m = re.match(
+                r"^\s*(?:i\s+)?(?:send\s+)?(?:sms|text|message)\s+(?:to\s+)?"
+                r"((?:the|a|an|my)\s+[^\s:\n]{1,80}|[^\s:\n]{1,80})\s+(.+?)\s*$",
+                text,
+                flags=re.IGNORECASE,
+            )
+            if not m:
+                return None
+            recipient = str(m.group(1) or "").strip().strip("\"'` ")
+            message = str(m.group(2) or "").strip()
+            # If recipient is still a bare article, something went wrong — bail
+            if recipient.lower() in cls._SMS_ARTICLES:
+                return None
+        if (
+            len(message) >= 2
+            and message[0] == message[-1]
+            and message[0] in {'"', "'"}
+        ):
+            message = message[1:-1].strip()
+        if not recipient or not message:
+            return None
+        return recipient[:80], message[:500]
+
+    @classmethod
+    def _sms_write(
+        cls,
+        campaign_state: Dict[str, object],
+        *,
+        thread: str,
+        sender: str,
+        recipient: str,
+        message: str,
+        game_time: Dict[str, int],
+        turn_id: int = 0,
+        owner_actor_id: object = None,
+    ) -> tuple[str, str, dict[str, object]]:
+        threads = cls._sms_threads_from_state(campaign_state)
+        owner_actor_text = str(owner_actor_id or "").strip() or None
+        thread_key = cls._sms_storage_thread_key(
+            thread or recipient or sender or "unknown",
+            owner_actor_id=owner_actor_text,
+        )
+        existing = threads.pop(
+            thread_key,
+            {
+                "label": thread or recipient or sender or thread_key,
+                "messages": [],
+                "owner_actor_id": owner_actor_text,
+            },
+        )
+        label = str(existing.get("label") or thread or recipient or sender or thread_key).strip()[:80] or thread_key
+        thread_owner_actor_id = (
+            str(existing.get("owner_actor_id") or owner_actor_text or "").strip() or None
+        )
+        messages = existing.get("messages")
+        if not isinstance(messages, list):
+            messages = []
+        entry = {
+            "from": str(sender or "Unknown")[:80],
+            "to": str(recipient or "")[:80],
+            "message": str(message or "").strip()[:500],
+            "day": cls._coerce_non_negative_int(game_time.get("day", 1), default=1) or 1,
+            "hour": min(23, max(0, cls._coerce_non_negative_int(game_time.get("hour", 0), default=0))),
+            "minute": min(59, max(0, cls._coerce_non_negative_int(game_time.get("minute", 0), default=0))),
+            "turn_id": max(0, int(turn_id or 0)),
+            "seq": 0,
+            "owner_actor_id": thread_owner_actor_id,
+        }
+        if messages:
+            last = messages[-1]
+            if isinstance(last, dict):
+                if (
+                    str(last.get("from") or "") == str(entry.get("from") or "")
+                    and str(last.get("to") or "") == str(entry.get("to") or "")
+                    and str(last.get("message") or "") == str(entry.get("message") or "")
+                    and cls._coerce_non_negative_int(last.get("day", 0), default=0)
+                    == cls._coerce_non_negative_int(entry.get("day", 0), default=0)
+                    and cls._coerce_non_negative_int(last.get("hour", 0), default=0)
+                    == cls._coerce_non_negative_int(entry.get("hour", 0), default=0)
+                    and cls._coerce_non_negative_int(last.get("minute", 0), default=0)
+                    == cls._coerce_non_negative_int(entry.get("minute", 0), default=0)
+                ):
+                    threads[thread_key] = {
+                        "label": label,
+                        "messages": messages,
+                        "owner_actor_id": thread_owner_actor_id,
+                    }
+                    campaign_state[cls.SMS_STATE_KEY] = threads
+                    return thread_key, label, dict(last)
+        next_seq = cls._coerce_non_negative_int(
+            campaign_state.get(cls.SMS_MESSAGE_SEQ_KEY, 0), default=0
+        ) + 1
+        entry["seq"] = max(1, next_seq)
+        messages.append(entry)
+        messages = messages[-cls.SMS_MAX_MESSAGES_PER_THREAD :]
+        threads[thread_key] = {
+            "label": label,
+            "messages": messages,
+            "owner_actor_id": thread_owner_actor_id,
+        }
+        while len(threads) > cls.SMS_MAX_THREADS:
+            oldest_key = next(iter(threads))
+            threads.pop(oldest_key, None)
+        campaign_state[cls.SMS_STATE_KEY] = threads
+        campaign_state[cls.SMS_MESSAGE_SEQ_KEY] = int(entry.get("seq", next_seq))
+        return thread_key, label, entry
+
+    def _register_pending_sms_task(self, campaign_id: str, task: asyncio.Task) -> None:
+        bucket = self._pending_sms_tasks.setdefault(str(campaign_id), set())
+        bucket.add(task)
+
+        def _cleanup(done_task: asyncio.Task) -> None:
+            tasks = self._pending_sms_tasks.get(str(campaign_id))
+            if tasks is None:
+                return
+            tasks.discard(done_task)
+            if not tasks:
+                self._pending_sms_tasks.pop(str(campaign_id), None)
+
+        task.add_done_callback(_cleanup)
+
+    def cancel_pending_sms_deliveries(self, campaign_id: str) -> int:
+        tasks = self._pending_sms_tasks.pop(str(campaign_id), set())
+        cancelled = 0
+        for task in list(tasks):
+            if task is not None and not task.done():
+                task.cancel()
+                cancelled += 1
+        return cancelled
+
+    async def _sms_delivery_task(
+        self,
+        *,
+        campaign_id: str,
+        delay_seconds: int,
+        thread: str,
+        sender: str,
+        recipient: str,
+        message: str,
+        turn_id: int = 0,
+        owner_actor_id: str | None = None,
+    ) -> None:
+        try:
+            await asyncio.sleep(max(0, int(delay_seconds)))
+        except asyncio.CancelledError:
+            return
+
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, str(campaign_id))
+            if campaign is None:
+                return
+            campaign_state = self.get_campaign_state(campaign)
+            game_time = self._extract_game_time_snapshot(campaign_state)
+            effective_turn_id = max(0, int(turn_id or 0))
+            if effective_turn_id <= 0:
+                latest_turn = (
+                    session.query(Turn)
+                    .filter(Turn.campaign_id == str(campaign_id))
+                    .order_by(Turn.id.desc())
+                    .first()
+                )
+                effective_turn_id = int(latest_turn.id) if latest_turn is not None else 0
+            if owner_actor_id:
+                owner_player = (
+                    session.query(Player)
+                    .filter(Player.campaign_id == str(campaign_id))
+                    .filter(Player.actor_id == str(owner_actor_id))
+                    .first()
+                )
+                owner_player_state = (
+                    self.get_player_state(owner_player) if owner_player is not None else {}
+                )
+                thread, sender, recipient = self._sms_normalize_owned_participants(
+                    thread=thread,
+                    sender=sender,
+                    recipient=recipient,
+                    owner_actor_id=owner_actor_id,
+                    owner_player_state=owner_player_state,
+                )
+            self._sms_write(
+                campaign_state,
+                thread=thread,
+                sender=sender,
+                recipient=recipient,
+                message=message,
+                game_time=game_time,
+                turn_id=effective_turn_id,
+                owner_actor_id=owner_actor_id,
+            )
+            campaign.state_json = self._dump_json(campaign_state)
+            campaign.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+
+        # Notify the owning player that a scheduled SMS has arrived.
+        if owner_actor_id and self._notification_port is not None:
+            preview = message[:120] + "\u2026" if len(message) > 120 else message
+            try:
+                await self._notification_port.send_dm(
+                    actor_id=owner_actor_id,
+                    message=f"\U0001f4f1 SMS from {sender}: {preview}",
+                )
+            except Exception:
+                pass  # best-effort; don't break delivery
+
+    def schedule_sms_thread_delivery(
+        self,
+        campaign_id: str,
+        *,
+        thread: str,
+        sender: str,
+        recipient: str,
+        message: str,
+        delay_seconds: int,
+        turn_id: int = 0,
+        owner_actor_id: str | None = None,
+    ) -> tuple[bool, str, int]:
+        thread_clean = str(thread or "").strip()[:80]
+        sender_clean = str(sender or "").strip()[:80]
+        recipient_clean = str(recipient or "").strip()[:80]
+        message_clean = str(message or "").strip()[:500]
+        if not thread_clean or not sender_clean or not recipient_clean or not message_clean:
+            return False, "invalid_payload", 0
+        try:
+            delay = max(0, min(86_400, int(delay_seconds)))
+        except Exception:
+            return False, "invalid_delay", 0
+        try:
+            task = asyncio.create_task(
+                self._sms_delivery_task(
+                    campaign_id=str(campaign_id),
+                    delay_seconds=delay,
+                    thread=thread_clean,
+                    sender=sender_clean,
+                    recipient=recipient_clean,
+                    message=message_clean,
+                    turn_id=max(0, int(turn_id or 0)),
+                    owner_actor_id=str(owner_actor_id or "").strip() or None,
+                )
+            )
+        except RuntimeError:
+            return False, "event_loop_unavailable", 0
+        self._register_pending_sms_task(str(campaign_id), task)
+        return True, "scheduled", delay
+
+    @classmethod
+    def _normalize_calendar_update(cls, raw: object) -> Dict[str, object] | None:
+        if not isinstance(raw, dict) or not raw:
+            return None
+        has_add = "add" in raw
+        has_remove = "remove" in raw
+        if not has_add and not has_remove and raw.get("name"):
+            raw = {"add": [dict(raw)]}
+            has_add = True
+        result: Dict[str, object] = {}
+        if has_add:
+            add_val = raw.get("add")
