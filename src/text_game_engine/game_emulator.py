@@ -12615,3 +12615,548 @@ class GameEmulator:
         result: Dict[str, object] = {}
         if has_add:
             add_val = raw.get("add")
+            if isinstance(add_val, dict):
+                add_val = [add_val]
+            if isinstance(add_val, list):
+                normalized_add: list[dict[str, object]] = []
+                for entry in add_val:
+                    if not isinstance(entry, dict):
+                        continue
+                    row = dict(entry)
+                    if cls._calendar_event_is_recurring(row):
+                        row["recurring"] = True
+                    if "time_remaining" not in row:
+                        if "hours_remaining" in row:
+                            row["time_remaining"] = row.pop("hours_remaining")
+                            row.setdefault("time_unit", "hours")
+                        elif "days_remaining" in row:
+                            row["time_remaining"] = row.pop("days_remaining")
+                            row.setdefault("time_unit", "days")
+                    for echo_key in (
+                        "status",
+                        "_status",
+                        "_hours_until",
+                        "_days_until",
+                        "hours_remaining",
+                        "days_remaining",
+                        "created_day",
+                        "created_hour",
+                    ):
+                        row.pop(echo_key, None)
+                    normalized_add.append(row)
+                result["add"] = normalized_add
+        if has_remove:
+            remove_val = raw.get("remove")
+            if isinstance(remove_val, str):
+                remove_val = [remove_val]
+            if isinstance(remove_val, list):
+                result["remove"] = remove_val
+        return result if result else None
+
+    @classmethod
+    def _extract_calendar_update_from_state_update(
+        cls,
+        state_update: object,
+        calendar_update: object,
+    ) -> tuple[object, object]:
+        if not isinstance(state_update, dict):
+            return state_update, calendar_update
+        merged_calendar = (
+            dict(calendar_update) if isinstance(calendar_update, dict) else {}
+        )
+        merged_add = list(merged_calendar.get("add") or [])
+        changed = False
+        cleaned_state_update = dict(state_update)
+
+        def _consume_events(raw_entry: object) -> None:
+            nonlocal changed
+            if isinstance(raw_entry, dict) and isinstance(raw_entry.get("events"), list):
+                for item in raw_entry.get("events") or []:
+                    if isinstance(item, dict):
+                        merged_add.append(dict(item))
+                        changed = True
+            elif isinstance(raw_entry, list):
+                for item in raw_entry:
+                    if isinstance(item, dict):
+                        merged_add.append(dict(item))
+                        changed = True
+
+        for legacy_key in ("calendar", "cal", "events"):
+            raw_entry = cleaned_state_update.get(legacy_key)
+            if raw_entry is None:
+                continue
+            before_count = len(merged_add)
+            _consume_events(raw_entry)
+            if len(merged_add) != before_count:
+                cleaned_state_update.pop(legacy_key, None)
+
+        if not changed:
+            return state_update, calendar_update
+        merged_calendar["add"] = merged_add
+        return cleaned_state_update, merged_calendar
+
+    def _apply_calendar_update(
+        self,
+        campaign_state: Dict[str, object],
+        calendar_update: dict,
+        effective_game_time: dict | None = None,
+    ) -> Dict[str, object]:
+        """Process calendar add/remove ops and persist absolute fire_day entries.
+
+        When the time model is individual_clocks, callers should pass the
+        acting player's personal clock via effective_game_time so calendar
+        events are normalized against the right frame of reference.
+        """
+        if not isinstance(calendar_update, dict):
+            return campaign_state
+        calendar_update = self._normalize_calendar_update(calendar_update)
+        if calendar_update is None:
+            return campaign_state
+        calendar_raw = list(campaign_state.get("calendar") or [])
+        if isinstance(effective_game_time, dict) and effective_game_time:
+            game_time = effective_game_time
+        else:
+            game_time = campaign_state.get("game_time") or {}
+        current_day = game_time.get("day", 1)
+        current_hour = game_time.get("hour", 8)
+        calendar = []
+        for event in calendar_raw:
+            normalized = self._calendar_normalize_event(
+                event,
+                current_day=int(current_day) if isinstance(current_day, (int, float)) else 1,
+                current_hour=int(current_hour) if isinstance(current_hour, (int, float)) else 8,
+            )
+            if normalized is not None:
+                calendar.append(normalized)
+
+        to_remove = calendar_update.get("remove")
+        if isinstance(to_remove, list):
+            remove_set = {str(name).strip().lower() for name in to_remove if name}
+            context_text = " ".join(str(calendar_update.get("_context") or "").lower().split())
+            allowed_remove_set: set[str] = set()
+            for event in calendar:
+                name_raw = str(event.get("name", "")).strip()
+                if not name_raw:
+                    continue
+                name_key = name_raw.lower()
+                if name_key not in remove_set:
+                    continue
+                name_norm = re.sub(r"[^a-z0-9]+", " ", name_key).strip()
+                name_tokens = [token for token in name_norm.split() if len(token) > 2]
+                name_mentioned = (
+                    name_norm in context_text
+                    or any(token in context_text for token in name_tokens)
+                )
+                completion_cues = (
+                    "completed",
+                    "finished",
+                    "resolved",
+                    "result delivered",
+                    "results delivered",
+                    "outcome delivered",
+                    "concluded",
+                    "cancelled",
+                    "abandoned",
+                    "closed out",
+                    "already left",
+                    "already departed",
+                    "already en route",
+                    "cleared from your schedule",
+                    "off your schedule",
+                )
+                cleanup_cues = (
+                    "remove from calendar",
+                    "remove it from calendar",
+                    "take it off the calendar",
+                    "take it off calendar",
+                    "clear it from the calendar",
+                    "clear from your schedule",
+                    "overdue",
+                    "already",
+                    "done",
+                )
+                premature_cues = (
+                    "arrives",
+                    "arrived",
+                    "in progress",
+                    "processing",
+                    "pending",
+                    "awaiting",
+                    "sample",
+                    "blood drawn",
+                    "not back yet",
+                )
+                has_completion = any(cue in context_text for cue in completion_cues)
+                has_cleanup_intent = any(cue in context_text for cue in cleanup_cues)
+                has_premature = any(cue in context_text for cue in premature_cues)
+                fire_day = event.get("fire_day")
+                fire_hour = event.get("fire_hour")
+                event_is_past = False
+                if isinstance(fire_day, (int, float)) and isinstance(fire_hour, (int, float)):
+                    fire_day_int = int(fire_day)
+                    fire_hour_int = int(fire_hour)
+                    event_is_past = (
+                        fire_day_int < int(current_day)
+                        or (fire_day_int == int(current_day) and fire_hour_int <= int(current_hour))
+                    )
+                if self._calendar_event_is_recurring(event):
+                    event_is_past = False
+                if event_is_past or (
+                    name_mentioned and not has_premature and (has_completion or has_cleanup_intent)
+                ):
+                    allowed_remove_set.add(name_key)
+            calendar = [
+                event
+                for event in calendar
+                if str(event.get("name", "")).strip().lower() not in allowed_remove_set
+            ]
+
+        to_add = calendar_update.get("add")
+        if isinstance(to_add, list):
+            for entry in to_add:
+                if not isinstance(entry, dict):
+                    continue
+                name = str(
+                    entry.get("name")
+                    or entry.get("title")
+                    or entry.get("event_key")
+                    or ""
+                ).strip()
+                if not name:
+                    continue
+                fire_day = entry.get("fire_day")
+                fire_hour = entry.get("fire_hour")
+                if not isinstance(fire_day, (int, float)) or isinstance(fire_day, bool):
+                    day_alias = entry.get("day")
+                    if isinstance(day_alias, (int, float)) and not isinstance(day_alias, bool):
+                        fire_day = int(day_alias)
+                if not isinstance(fire_hour, (int, float)) or isinstance(fire_hour, bool):
+                    hour_alias = entry.get("hour")
+                    if isinstance(hour_alias, (int, float)) and not isinstance(hour_alias, bool):
+                        fire_hour = int(hour_alias)
+                if not isinstance(fire_hour, (int, float)) or isinstance(fire_hour, bool):
+                    time_alias = str(entry.get("time") or "").strip()
+                    if time_alias:
+                        match = re.search(
+                            r"(?:day\s*(?P<day>\d+)[,\s-]*)?(?P<hour>\d{1,2}):(?P<minute>\d{2})\s*(?P<ampm>[ap]m)?",
+                            time_alias,
+                            re.IGNORECASE,
+                        )
+                        if match:
+                            if not isinstance(fire_day, (int, float)) or isinstance(fire_day, bool):
+                                day_group = match.group("day")
+                                if day_group:
+                                    fire_day = int(day_group)
+                            parsed_hour = int(match.group("hour"))
+                            ampm = str(match.group("ampm") or "").strip().lower()
+                            if ampm == "pm" and parsed_hour < 12:
+                                parsed_hour += 12
+                            elif ampm == "am" and parsed_hour == 12:
+                                parsed_hour = 0
+                            fire_hour = parsed_hour
+                if (
+                    isinstance(fire_day, (int, float))
+                    and not isinstance(fire_day, bool)
+                    and isinstance(fire_hour, (int, float))
+                    and not isinstance(fire_hour, bool)
+                ):
+                    resolved_fire_day = max(1, int(fire_day))
+                    resolved_fire_hour = min(23, max(0, int(fire_hour)))
+                elif isinstance(fire_day, (int, float)) and not isinstance(
+                    fire_day, bool
+                ):
+                    resolved_fire_day = max(1, int(fire_day))
+                    resolved_fire_hour = 23
+                else:
+                    resolved_fire_day, resolved_fire_hour = self._calendar_resolve_fire_point(
+                        current_day=int(current_day) if isinstance(current_day, (int, float)) else 1,
+                        current_hour=int(current_hour) if isinstance(current_hour, (int, float)) else 8,
+                        time_remaining=entry.get("time_remaining", 1),
+                        time_unit=entry.get("time_unit", "days"),
+                    )
+                event = {
+                    "name": name,
+                    "fire_day": resolved_fire_day,
+                    "fire_hour": resolved_fire_hour,
+                    "created_day": current_day,
+                    "created_hour": current_hour,
+                    "description": str(
+                        entry.get("description")
+                        or entry.get("notes")
+                        or entry.get("details")
+                        or ""
+                    )[:200],
+                    "known_by": self._calendar_known_by_from_event(entry),
+                }
+                if self._calendar_event_is_recurring(entry):
+                    event["recurring"] = True
+                location_text = str(entry.get("location") or "").strip()
+                if location_text and not str(event.get("description") or "").strip():
+                    event["description"] = f"Location: {location_text}"[:200]
+                elif location_text:
+                    event["description"] = (
+                        f"{str(event.get('description') or '').strip()} Location: {location_text}"
+                    )[:200]
+                target_players = self._calendar_target_tokens_from_event(entry)
+                visibility = str(entry.get("visibility") or "").strip().lower()
+                if not target_players and visibility == "private":
+                    actor_id = str(entry.get("actor_id") or "").strip()
+                    if actor_id:
+                        target_players = [actor_id]
+                if target_players:
+                    event["target_players"] = target_players
+                calendar.append(event)
+
+        if isinstance(to_add, list):
+            seen_names: set[str] = set()
+            deduped = []
+            for event in reversed(calendar):
+                key = str(event.get("name", "")).strip().lower()
+                if key in seen_names:
+                    continue
+                seen_names.add(key)
+                deduped.append(event)
+            calendar = list(reversed(deduped))
+
+        if len(calendar) > 10:
+            calendar = calendar[-10:]
+
+        campaign_state["calendar"] = calendar
+        return campaign_state
+
+    @classmethod
+    def format_roster(cls, characters: Dict[str, dict]) -> str:
+        """Format the character roster for display. Shared by intercepted and cog paths."""
+        if not characters:
+            return "No characters in the roster yet."
+        lines = ["**Character Roster:**"]
+        for slug, char in characters.items():
+            name = char.get("name", slug)
+            loc = char.get("location", "unknown")
+            status = char.get("current_status", "")
+            bg = char.get("background", "")
+            origin = bg.split(".")[0].strip() if bg else ""
+            deceased = char.get("deceased_reason")
+            entry = f"- **{name}** ({slug})"
+            if deceased:
+                entry += f" [DECEASED: {deceased}]"
+            else:
+                entry += f" — {loc}"
+                if status:
+                    entry += f" | {status}"
+            if origin:
+                entry += f"\n  *{origin}.*"
+            lines.append(entry)
+        return "\n".join(lines)
+
+    def _sanitize_autobiography_text(
+        self,
+        value: object,
+        *,
+        max_chars: int | None = None,
+    ) -> str:
+        text = " ".join(str(value or "").strip().split())
+        if not text:
+            return ""
+        limit = max_chars if isinstance(max_chars, int) and max_chars > 0 else self.MAX_AUTOBIOGRAPHY_TEXT_CHARS
+        return text[:limit].strip()
+
+    def _normalize_autobiography_raw_entries(
+        self,
+        value: object,
+    ) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        if not isinstance(value, list):
+            return out
+        for raw in value[-self.MAX_AUTOBIOGRAPHY_RAW_ENTRIES :]:
+            if isinstance(raw, dict):
+                a_text = self._sanitize_autobiography_text(
+                    raw.get("a"),
+                    max_chars=self.MAX_AUTOBIOGRAPHY_ENTRY_CHARS,
+                )
+                b_text = self._sanitize_autobiography_text(
+                    raw.get("b"),
+                    max_chars=self.MAX_AUTOBIOGRAPHY_ENTRY_CHARS,
+                )
+                c_text = self._sanitize_autobiography_text(
+                    raw.get("c"),
+                    max_chars=self.MAX_AUTOBIOGRAPHY_ENTRY_CHARS,
+                )
+                legacy_text = self._sanitize_autobiography_text(
+                    raw.get("text"),
+                    max_chars=self.MAX_AUTOBIOGRAPHY_ENTRY_CHARS,
+                )
+                if not (a_text or b_text or c_text or legacy_text):
+                    continue
+                row: dict[str, object] = {}
+                if a_text:
+                    row["a"] = a_text
+                if b_text:
+                    row["b"] = b_text
+                if c_text:
+                    row["c"] = c_text
+                if legacy_text and not row:
+                    row["text"] = legacy_text
+                turn_id = self._coerce_int(raw.get("turn_id"), 0)
+                if turn_id > 0:
+                    row["turn_id"] = turn_id
+                importance = " ".join(str(raw.get("importance") or "").strip().split())[:40]
+                if importance:
+                    row["importance"] = importance
+                trigger = " ".join(str(raw.get("trigger") or "").strip().split())[:80]
+                if trigger:
+                    row["trigger"] = trigger
+                game_time = raw.get("game_time")
+                if isinstance(game_time, dict) and game_time:
+                    row["game_time"] = {
+                        "day": max(0, self._coerce_int(game_time.get("day"), 0)),
+                        "hour": min(23, max(0, self._coerce_int(game_time.get("hour"), 0))),
+                        "minute": min(59, max(0, self._coerce_int(game_time.get("minute"), 0))),
+                    }
+                out.append(row)
+            elif isinstance(raw, str):
+                text = self._sanitize_autobiography_text(
+                    raw,
+                    max_chars=self.MAX_AUTOBIOGRAPHY_ENTRY_CHARS,
+                )
+                if text:
+                    out.append({"text": text})
+        return out
+
+    def _normalize_autobiography_update_payload(
+        self,
+        payload: object,
+    ) -> list[dict[str, str]]:
+        if not isinstance(payload, dict):
+            return []
+        raw_entries = payload.get("entries")
+        if not isinstance(raw_entries, list):
+            raw_entries = [payload]
+        normalized: list[dict[str, str]] = []
+        for raw in raw_entries[:16]:
+            if not isinstance(raw, dict):
+                continue
+            slug = str(
+                raw.get("character")
+                or raw.get("slug")
+                or raw.get("npc")
+                or ""
+            ).strip()
+            a_text = self._sanitize_autobiography_text(
+                raw.get("a"),
+                max_chars=self.MAX_AUTOBIOGRAPHY_ENTRY_CHARS,
+            )
+            b_text = self._sanitize_autobiography_text(
+                raw.get("b"),
+                max_chars=self.MAX_AUTOBIOGRAPHY_ENTRY_CHARS,
+            )
+            c_text = self._sanitize_autobiography_text(
+                raw.get("c"),
+                max_chars=self.MAX_AUTOBIOGRAPHY_ENTRY_CHARS,
+            )
+            legacy_text = self._sanitize_autobiography_text(
+                raw.get("entry") or raw.get("text") or raw.get("autobiography"),
+                max_chars=self.MAX_AUTOBIOGRAPHY_ENTRY_CHARS,
+            )
+            importance = " ".join(
+                str(raw.get("importance") or "").strip().lower().split()
+            )[:40]
+            trigger = " ".join(
+                str(raw.get("trigger") or "").strip().lower().split()
+            )[:80]
+            if not slug or not (a_text or b_text or c_text or legacy_text):
+                continue
+            normalized.append(
+                {
+                    "character": slug,
+                    "a": a_text,
+                    "b": b_text,
+                    "c": c_text,
+                    "text": legacy_text,
+                    "importance": importance or "notable",
+                    "trigger": trigger or "identity-threshold",
+                }
+            )
+        return normalized
+
+    def _apply_autobiography_update_to_characters(
+        self,
+        existing: dict[str, dict],
+        payload: object,
+        *,
+        current_turn: int = 0,
+        game_time: dict[str, object] | None = None,
+    ) -> tuple[dict[str, dict], list[dict[str, object]]]:
+        if not isinstance(existing, dict):
+            existing = {}
+        applied: list[dict[str, object]] = []
+        for row in self._normalize_autobiography_update_payload(payload):
+            raw_slug = row.get("character") or ""
+            target_slug = self._resolve_existing_character_slug(existing, raw_slug) or raw_slug
+            if target_slug not in existing:
+                continue
+            char = dict(existing.get(target_slug) or {})
+            raw_entries = self._normalize_autobiography_raw_entries(
+                char.get(self.AUTOBIOGRAPHY_RAW_FIELD)
+            )
+            entry_row: dict[str, object] = {
+                "importance": row["importance"],
+                "trigger": row["trigger"],
+            }
+            if row.get("a"):
+                entry_row["a"] = row["a"]
+            if row.get("b"):
+                entry_row["b"] = row["b"]
+            if row.get("c"):
+                entry_row["c"] = row["c"]
+            if row.get("text") and not any(entry_row.get(key) for key in ("a", "b", "c")):
+                entry_row["text"] = row["text"]
+            if current_turn > 0:
+                entry_row["turn_id"] = int(current_turn)
+            if isinstance(game_time, dict) and game_time:
+                day = max(0, self._coerce_int(game_time.get("day"), 0))
+                hour = min(23, max(0, self._coerce_int(game_time.get("hour"), 0)))
+                minute = min(59, max(0, self._coerce_int(game_time.get("minute"), 0)))
+                if day > 0 or hour > 0 or minute > 0:
+                    entry_row["game_time"] = {"day": day, "hour": hour, "minute": minute}
+            raw_entries.append(entry_row)
+            raw_entries = raw_entries[-self.MAX_AUTOBIOGRAPHY_RAW_ENTRIES :]
+            char[self.AUTOBIOGRAPHY_RAW_FIELD] = raw_entries
+            existing[target_slug] = char
+            applied.append(
+                {
+                    "character": target_slug,
+                    "a": row.get("a") or "",
+                    "b": row.get("b") or "",
+                    "c": row.get("c") or "",
+                    "entry": row.get("text") or "",
+                    "trigger": row["trigger"],
+                    "importance": row["importance"],
+                    "raw_count": len(raw_entries),
+                }
+            )
+        return existing, applied
+
+    def _apply_autobiography_compress_to_characters(
+        self,
+        existing: dict[str, dict],
+        payload: object,
+        *,
+        current_turn: int = 0,
+    ) -> tuple[dict[str, dict], dict[str, object] | None]:
+        if not isinstance(existing, dict) or not isinstance(payload, dict):
+            return existing, None
+        raw_slug = str(
+            payload.get("character")
+            or payload.get("slug")
+            or payload.get("npc")
+            or ""
+        ).strip()
+        text = self._sanitize_autobiography_text(
+            payload.get("autobiography") or payload.get("text"),
+            max_chars=self.MAX_AUTOBIOGRAPHY_TEXT_CHARS,
+        )
+        if not raw_slug or not text:
+            return existing, None
+        target_slug = self._resolve_existing_character_slug(existing, raw_slug) or raw_slug
+        if target_slug not in existing:
