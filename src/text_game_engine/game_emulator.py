@@ -13160,3 +13160,549 @@ class GameEmulator:
             return existing, None
         target_slug = self._resolve_existing_character_slug(existing, raw_slug) or raw_slug
         if target_slug not in existing:
+            return existing, None
+        char = dict(existing.get(target_slug) or {})
+        char[self.AUTOBIOGRAPHY_FIELD] = text
+        if current_turn > 0:
+            char[self.AUTOBIOGRAPHY_LAST_COMPRESSED_TURN_FIELD] = int(current_turn)
+        raw_entries = self._normalize_autobiography_raw_entries(
+            char.get(self.AUTOBIOGRAPHY_RAW_FIELD)
+        )
+        if raw_entries:
+            char[self.AUTOBIOGRAPHY_RAW_FIELD] = raw_entries[-self.MAX_AUTOBIOGRAPHY_RAW_ENTRIES :]
+        existing[target_slug] = char
+        return existing, {
+            "character": target_slug,
+            "autobiography": text,
+            "raw_count": len(raw_entries),
+            "last_compressed_turn": int(current_turn) if current_turn > 0 else 0,
+        }
+
+    def _autobiographies_for_prompt(
+        self,
+        characters_for_prompt: list[dict[str, object]],
+        characters: Dict[str, dict] | None = None,
+    ) -> str | None:
+        rows: list[dict[str, str]] = []
+        budget = self.MAX_AUTOBIOGRAPHY_PROMPT_CHARS
+        characters = characters or {}
+        for entry in characters_for_prompt or []:
+            if not isinstance(entry, dict):
+                continue
+            slug = str(entry.get("_slug") or "").strip()
+            if not slug:
+                continue
+            # Read autobiography from the original characters dict
+            # (prompt entries have it stripped to keep WORLD_CHARACTERS lean).
+            source = characters.get(slug)
+            if not isinstance(source, dict):
+                continue
+            autobiography = self._sanitize_autobiography_text(
+                source.get(self.AUTOBIOGRAPHY_FIELD),
+                max_chars=self.MAX_AUTOBIOGRAPHY_TEXT_CHARS,
+            )
+            if not autobiography:
+                continue
+            row = {
+                "slug": slug,
+                "name": str(entry.get("name") or slug).strip(),
+                "autobiography": autobiography,
+            }
+            line = json.dumps(row, ensure_ascii=True)
+            if len(line) > budget:
+                break
+            rows.append(row)
+            budget -= len(line) + 1
+            if budget <= 0:
+                break
+        if not rows:
+            return None
+        return self._dump_json(rows)
+
+    def _build_characters_for_prompt(
+        self,
+        characters: Dict[str, dict],
+        player_state: Dict[str, object],
+        recent_text: str,
+        *,
+        excluded_character_keys: set[str] | None = None,
+        limit: int | None = None,
+    ) -> list:
+        if not characters:
+            return []
+        excluded_character_keys = {
+            self._player_slug_key(value)
+            for value in list(excluded_character_keys or set())
+            if self._player_slug_key(value)
+        }
+        player_location = str(player_state.get("location") or "").strip().lower()
+        recent_lower = recent_text.lower() if recent_text else ""
+        hidden_prompt_keys = {
+            self.AUTOBIOGRAPHY_FIELD,
+            self.AUTOBIOGRAPHY_RAW_FIELD,
+            self.AUTOBIOGRAPHY_LAST_COMPRESSED_TURN_FIELD,
+            "evolving_personality",
+        }
+
+        nearby = []
+        mentioned = []
+        distant = []
+        for slug, char in characters.items():
+            if not isinstance(char, dict):
+                continue
+            slug_key = self._player_slug_key(slug)
+            char_location = str(char.get("location") or "").strip().lower()
+            char_name = str(char.get("name") or slug).strip().lower()
+            char_name_key = self._player_slug_key(char.get("name") or slug)
+            is_deceased = bool(char.get("deceased_reason"))
+            if excluded_character_keys and (
+                slug_key in excluded_character_keys or char_name_key in excluded_character_keys
+            ):
+                continue
+
+            if not is_deceased and player_location and char_location == player_location:
+                entry = {
+                    key: value
+                    for key, value in dict(char).items()
+                    if key not in hidden_prompt_keys
+                }
+                entry["_slug"] = slug
+                nearby.append(entry)
+            elif char_name in recent_lower or slug in recent_lower:
+                entry = {
+                    "_slug": slug,
+                    "name": char.get("name", slug),
+                    "speech_style": char.get("speech_style"),
+                    "literary_style": char.get("literary_style"),
+                    "location": char.get("location"),
+                    "current_status": char.get("current_status"),
+                    "allegiance": char.get("allegiance"),
+                }
+                if is_deceased:
+                    entry["deceased_reason"] = char.get("deceased_reason")
+                mentioned.append(entry)
+            else:
+                entry = {"_slug": slug, "name": char.get("name", slug)}
+                if is_deceased:
+                    entry["deceased_reason"] = char.get("deceased_reason")
+                else:
+                    entry["location"] = char.get("location")
+                distant.append(entry)
+
+        result = nearby + mentioned + distant
+        if limit is None:
+            return result
+        return result[: limit]
+
+    def _fit_characters_to_budget(self, characters_list: list, max_chars: int) -> list:
+        while characters_list:
+            text = json.dumps(characters_list, ensure_ascii=True)
+            if len(text) <= max_chars:
+                return characters_list
+            characters_list = characters_list[:-1]
+        return []
+
+    def _fit_json_list_to_budget(self, rows: list[dict[str, object]], max_chars: int) -> list[dict[str, object]]:
+        trimmed = list(rows or [])
+        while trimmed:
+            text = json.dumps(trimmed, ensure_ascii=True)
+            if len(text) <= max_chars:
+                return trimmed
+            trimmed = trimmed[:-1]
+        return []
+
+    @staticmethod
+    def _compact_prompt_fact_value(value: object, *, max_chars: int = 140) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, str):
+            text = " ".join(value.strip().split())
+        else:
+            try:
+                text = json.dumps(value, ensure_ascii=True, sort_keys=True)
+            except Exception:
+                text = str(value)
+            text = " ".join(text.strip().split())
+        if len(text) > max_chars:
+            text = text[: max_chars - 3].rstrip() + "..."
+        return text
+
+    def _character_birthday_hint_for_prompt(
+        self,
+        current_day: int,
+        character_row: object,
+    ) -> str | None:
+        if not isinstance(character_row, dict):
+            return None
+        created = character_row.get("created")
+        if not isinstance(created, dict):
+            return None
+        created_day = self._coerce_non_negative_int(created.get("day"), default=0)
+        if created_day <= 0:
+            return None
+        if current_day < created_day:
+            return None
+        days_in_game = current_day - created_day
+        if days_in_game % self.DAYS_PER_GAME_YEAR != 0:
+            return None
+        return "It is this character's birthday today."
+
+    def _character_field_priority(self, field_name: str) -> str:
+        key = str(field_name or "").strip().lower()
+        if key in {
+            "name",
+            "age",
+            "gender",
+            "location",
+            "location_last_updated",
+            "current_status",
+            "speech_style",
+            "relationship",
+            "relationships",
+            "allegiance",
+            "birthday_hint",
+            "deceased_reason",
+        }:
+            return "critical"
+        if key in {"appearance", "personality", "background", "autobiography", "literary_style"}:
+            return "scene"
+        return "low"
+
+    def _character_scene_relevance(
+        self,
+        character_row: Dict[str, object] | None,
+        *,
+        player_state: Dict[str, object] | None = None,
+    ) -> bool:
+        if not isinstance(character_row, dict):
+            return False
+        if character_row.get("deceased_reason"):
+            return False
+        player_state = player_state or {}
+        char_state = {
+            "location": character_row.get("location"),
+            "room_title": character_row.get("room_title"),
+            "room_summary": character_row.get("room_summary"),
+            "room_id": character_row.get("room_id"),
+        }
+        return self._same_scene(player_state, char_state)
+
+    def _location_field_priority(self, field_name: str) -> str:
+        key = str(field_name or "").strip().lower()
+        if key in {"name", "summary", "security", "current_activity"}:
+            return "critical"
+        if key in {"layout", "notable_objects", "recent_change", "social_rules", "atmosphere", "exits"}:
+            return "scene"
+        return "low"
+
+    def _stored_location_field_priority(
+        self,
+        location_row: Dict[str, object] | None,
+        field_name: str,
+    ) -> str:
+        key = str(field_name or "").strip()
+        raw_map = (
+            location_row.get(self.LOCATION_FACT_PRIORITIES_KEY)
+            if isinstance(location_row, dict)
+            else None
+        )
+        if isinstance(raw_map, dict):
+            raw_value = raw_map.get(key)
+            text = re.sub(r"[^a-z]+", "-", str(raw_value or "").strip().lower()).strip("-")
+            if text in {"critical", "always", "sticky", "persistent"}:
+                return "critical"
+            if text in {"scene", "active", "local"}:
+                return "scene"
+            if text in {"low", "minor", "ephemeral", "temporary"}:
+                return "low"
+        return self._location_field_priority(field_name)
+
+    def _build_character_index_for_prompt(
+        self,
+        characters_for_prompt: list[dict[str, object]],
+        *,
+        characters: Dict[str, dict] | None = None,
+        campaign_state: Dict[str, object] | None = None,
+    ) -> list[dict[str, object]]:
+        grouped_rows: dict[str, dict[str, object]] = {}
+        characters = characters or {}
+        for entry in characters_for_prompt or []:
+            if not isinstance(entry, dict):
+                continue
+            slug = str(entry.get("_slug") or "").strip()
+            if not slug:
+                continue
+            source = characters.get(slug) if isinstance(characters.get(slug), dict) else entry
+            location = str(source.get("location") or "").strip()
+            bucket_key = location or "__unknown__"
+            bucket = grouped_rows.setdefault(
+                bucket_key,
+                {
+                    "location": location or None,
+                    "characters": [],
+                },
+            )
+            row = {
+                "slug": slug,
+                "name": str(entry.get("name") or slug).strip(),
+                "age": source.get("age"),
+            }
+            bucket["characters"].append(row)
+
+        rows: list[dict[str, object]] = []
+        for bucket_key in sorted(grouped_rows.keys(), key=lambda value: (value == "__unknown__", value)):
+            bucket = grouped_rows.get(bucket_key) or {}
+            characters_in_bucket = bucket.get("characters")
+            if not isinstance(characters_in_bucket, list) or not characters_in_bucket:
+                continue
+            characters_in_bucket.sort(
+                key=lambda row: (
+                    str(row.get("name") or "").lower(),
+                    str(row.get("slug") or "").lower(),
+                )
+            )
+            rows.append(
+                {
+                    "location": bucket.get("location"),
+                    "characters": characters_in_bucket,
+                }
+            )
+        return rows
+
+    def _character_index_common_keys_for_prompt(
+        self,
+        characters_for_prompt: list[dict[str, object]],
+        *,
+        characters: Dict[str, dict] | None = None,
+        campaign_state: Dict[str, object] | None = None,
+    ) -> list[str]:
+        characters = characters or {}
+        hidden_keys = {
+            self.AUTOBIOGRAPHY_FIELD,
+            self.AUTOBIOGRAPHY_RAW_FIELD,
+            self.AUTOBIOGRAPHY_LAST_COMPRESSED_TURN_FIELD,
+            "evolving_personality",
+            "created",
+            "compact",
+            "expanded",
+            "priority",
+        }
+        current_day = self._coerce_non_negative_int(
+            self._extract_game_time_snapshot(campaign_state or {}).get("day"),
+            default=0,
+        )
+        top_level_keys = {"name", "location", "location_last_updated", "current_status"}
+        common_keys: set[str] | None = None
+        for entry in characters_for_prompt or []:
+            if not isinstance(entry, dict):
+                continue
+            slug = str(entry.get("_slug") or "").strip()
+            if not slug:
+                continue
+            source = characters.get(slug) if isinstance(characters.get(slug), dict) else entry
+            birthday_hint = self._character_birthday_hint_for_prompt(
+                current_day,
+                source,
+            )
+            if birthday_hint:
+                source = dict(source)
+                source["birthday_hint"] = birthday_hint
+            available_keys = {
+                key
+                for key in (source or {}).keys()
+                if key not in hidden_keys
+                and key not in top_level_keys
+                and not str(key).startswith("_")
+                and source.get(key) not in (None, "", [], {})
+            }
+            if common_keys is None:
+                common_keys = set(available_keys)
+            else:
+                common_keys &= available_keys
+        return sorted(common_keys or set())
+
+    def _build_world_characters_for_prompt(
+        self,
+        characters_for_prompt: list[dict[str, object]],
+        *,
+        characters: Dict[str, dict] | None = None,
+    ) -> list[dict[str, object]]:
+        rows: list[dict[str, object]] = []
+        characters = characters or {}
+        for entry in characters_for_prompt or []:
+            if not isinstance(entry, dict):
+                continue
+            slug = str(entry.get("_slug") or "").strip()
+            if not slug:
+                continue
+            source = characters.get(slug) if isinstance(characters.get(slug), dict) else entry
+            row = {
+                "slug": slug,
+                "name": str((source or {}).get("name") or entry.get("name") or slug).strip(),
+                "location": (source or {}).get("location"),
+                "current_status": (source or {}).get("current_status"),
+            }
+            rows.append(row)
+        return rows
+
+    def _build_character_cards_for_prompt(
+        self,
+        characters_for_prompt: list[dict[str, object]],
+        *,
+        characters: Dict[str, dict] | None = None,
+        campaign_state: Dict[str, object] | None = None,
+        player_state: Dict[str, object] | None = None,
+        include_critical_fields: bool = False,
+        fully_expand: bool = False,
+    ) -> list[dict[str, object]]:
+        rows: list[dict[str, object]] = []
+        characters = characters or {}
+        player_location = str((player_state or {}).get("location") or "").strip().lower()
+        hidden_keys = {
+            self.AUTOBIOGRAPHY_FIELD,
+            self.AUTOBIOGRAPHY_RAW_FIELD,
+            self.AUTOBIOGRAPHY_LAST_COMPRESSED_TURN_FIELD,
+            "evolving_personality",
+            "created",
+            "relationship",
+            "compact",
+            "expanded",
+            "priority",
+        }
+        top_level_keys = {"name", "location", "location_last_updated", "current_status"}
+        current_day = self._coerce_non_negative_int(
+            self._extract_game_time_snapshot(campaign_state or {}).get("day"),
+            default=0,
+        )
+        for entry in characters_for_prompt or []:
+            if not isinstance(entry, dict):
+                continue
+            slug = str(entry.get("_slug") or "").strip()
+            if not slug:
+                continue
+            source = characters.get(slug)
+            if not isinstance(source, dict):
+                source = dict(entry)
+            birthday_hint = self._character_birthday_hint_for_prompt(
+                current_day,
+                source,
+            )
+            if birthday_hint:
+                source = dict(source)
+                source["birthday_hint"] = birthday_hint
+            available_keys = [
+                key
+                for key in source.keys()
+                if key not in hidden_keys and not str(key).startswith("_")
+            ]
+            priorities = {
+                key: self._character_field_priority(key)
+                for key in available_keys
+            }
+            compact: dict[str, object] = {}
+            for key in available_keys:
+                if key in top_level_keys:
+                    continue
+                priority = priorities.get(key, "low")
+                if priority == "critical" and not include_critical_fields:
+                    continue
+                compact_value = self._compact_prompt_fact_value(source.get(key))
+                if compact_value:
+                    compact[key] = compact_value
+            char_location = str(source.get("location") or "").strip().lower()
+            expand_scene_fields = bool(player_location and char_location and char_location == player_location)
+            expanded: dict[str, object] = {}
+            for key in available_keys:
+                if key in top_level_keys:
+                    continue
+                priority = priorities.get(key, "low")
+                if (
+                    fully_expand
+                    or
+                    (include_critical_fields and priority == "critical")
+                    or (priority == "scene" and expand_scene_fields)
+                ):
+                    value = source.get(key)
+                    if value in (None, "", [], {}):
+                        continue
+                    expanded[key] = value
+            for key in list(expanded.keys()):
+                compact.pop(key, None)
+            row: dict[str, object] = {
+                "slug": slug,
+                "name": str(source.get("name") or entry.get("name") or slug).strip(),
+                "location": source.get("location"),
+                "location_last_updated": source.get("location_last_updated"),
+                "current_status": source.get("current_status"),
+                "available_keys": sorted(available_keys),
+            }
+            for key, value in expanded.items():
+                row[key] = value
+            if compact and not fully_expand:
+                row["compact"] = compact
+            rows.append(row)
+        return rows
+
+    def _player_character_prompt_keys(
+        self,
+        party_snapshot: list[dict[str, object]] | None,
+        player_registry: dict[str, dict[str, dict[str, object]]] | None = None,
+    ) -> set[str]:
+        keys: set[str] = set()
+        for row in party_snapshot or []:
+            if not isinstance(row, dict):
+                continue
+            for value in (
+                row.get("player_slug"),
+                row.get("slug"),
+                row.get("name"),
+                row.get("character_name"),
+            ):
+                key = self._player_slug_key(value)
+                if key:
+                    keys.add(key)
+        if isinstance(player_registry, dict):
+            for info in (player_registry.get("by_actor_id", {}) or {}).values():
+                if not isinstance(info, dict):
+                    continue
+                for value in (info.get("slug"), info.get("name")):
+                    key = self._player_slug_key(value)
+                    if key:
+                        keys.add(key)
+        return keys
+
+    def _build_scene_characters_for_prompt(
+        self,
+        characters: Dict[str, dict],
+        player_state: Dict[str, object],
+        *,
+        excluded_character_keys: set[str] | None = None,
+    ) -> list[dict[str, object]]:
+        rows: list[dict[str, object]] = []
+        excluded_character_keys = {
+            self._player_slug_key(value)
+            for value in list(excluded_character_keys or set())
+            if self._player_slug_key(value)
+        }
+        hidden_prompt_keys = {
+            self.AUTOBIOGRAPHY_FIELD,
+            self.AUTOBIOGRAPHY_RAW_FIELD,
+            self.AUTOBIOGRAPHY_LAST_COMPRESSED_TURN_FIELD,
+            "evolving_personality",
+        }
+        for slug, char in characters.items():
+            if not isinstance(char, dict):
+                continue
+            slug_key = self._player_slug_key(slug)
+            name_key = self._player_slug_key(char.get("name") or slug)
+            if excluded_character_keys and (
+                slug_key in excluded_character_keys or name_key in excluded_character_keys
+            ):
+                continue
+            if not self._character_scene_relevance(char, player_state=player_state):
+                continue
+            entry = {
+                key: value
+                for key, value in dict(char).items()
+                if key not in hidden_prompt_keys
+            }
