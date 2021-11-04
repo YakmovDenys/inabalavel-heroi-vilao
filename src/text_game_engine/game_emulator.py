@@ -13706,3 +13706,548 @@ class GameEmulator:
                 for key, value in dict(char).items()
                 if key not in hidden_prompt_keys
             }
+            entry["_slug"] = slug
+            rows.append(entry)
+        return rows
+
+    def _location_cards_from_state(
+        self,
+        campaign_state: Dict[str, object],
+        player_state: Dict[str, object] | None = None,
+    ) -> Dict[str, dict]:
+        out: Dict[str, dict] = {}
+        if isinstance(campaign_state.get(self.LOCATION_CARDS_STATE_KEY), dict):
+            for slug, payload in (campaign_state.get(self.LOCATION_CARDS_STATE_KEY) or {}).items():
+                if isinstance(payload, dict):
+                    out[str(slug)] = dict(payload)
+        player_state = player_state or {}
+        player_location = str(player_state.get("location") or "").strip()
+        if player_location:
+            row = dict(out.get(player_location) or {})
+            row.setdefault("name", str(player_state.get("room_title") or player_location).strip())
+            row.setdefault("summary", str(player_state.get("room_summary") or "").strip())
+            if str(player_state.get("room_description") or "").strip():
+                row.setdefault("description", str(player_state.get("room_description") or "").strip())
+            if isinstance(player_state.get("exits"), list) and player_state.get("exits"):
+                row.setdefault("exits", list(player_state.get("exits") or []))
+            out[player_location] = row
+        return out
+
+    def _build_location_index_for_prompt(
+        self,
+        location_cards: Dict[str, dict],
+        *,
+        player_state: Dict[str, object] | None = None,
+    ) -> list[dict[str, object]]:
+        rows: list[dict[str, object]] = []
+        active_location = str((player_state or {}).get("location") or "").strip().lower()
+        for slug, payload in sorted(location_cards.items()):
+            if not isinstance(payload, dict):
+                continue
+            is_active_location = slug.lower() == active_location
+            location_name = str(payload.get("name") or "").strip()
+            row = {"slug": slug}
+            shown_keys: set[str] = set()
+            if location_name and location_name != slug:
+                row["name"] = location_name
+                shown_keys.add("name")
+            row = {
+                **row,
+            }
+            if not is_active_location:
+                summary = self._compact_prompt_fact_value(
+                    payload.get("summary") or payload.get("description"),
+                    max_chars=120,
+                )
+                if summary:
+                    row["summary"] = summary
+                    shown_keys.add("summary")
+                available_keys = sorted(
+                    key
+                    for key in payload.keys()
+                    if key != self.LOCATION_FACT_PRIORITIES_KEY
+                    and not str(key).startswith("_")
+                    and not (
+                        key == "name"
+                        and location_name
+                        and location_name == slug
+                    )
+                    and key not in shown_keys
+                )
+                if available_keys:
+                    row["available_keys"] = available_keys
+            rows.append(row)
+        return rows
+
+    def _build_location_cards_for_prompt(
+        self,
+        location_cards: Dict[str, dict],
+        *,
+        player_state: Dict[str, object] | None = None,
+        include_active_location: bool = False,
+    ) -> list[dict[str, object]]:
+        rows: list[dict[str, object]] = []
+        active_location = str((player_state or {}).get("location") or "").strip().lower()
+        top_level_keys = {"name", "summary"}
+        suppressed_card_keys = {"exits"}
+        for slug, payload in sorted(location_cards.items()):
+            if not isinstance(payload, dict):
+                continue
+            is_active_location = slug.lower() == active_location
+            if is_active_location and not include_active_location:
+                continue
+            payload_keys = [
+                key
+                for key in payload.keys()
+                if key != self.LOCATION_FACT_PRIORITIES_KEY and not str(key).startswith("_")
+            ]
+            location_name = str(payload.get("name") or "").strip()
+            summary = self._compact_prompt_fact_value(
+                payload.get("summary") or payload.get("description"),
+                max_chars=120,
+            )
+            compact: dict[str, object] = {}
+            displayed_keys: set[str] = set()
+            if location_name and location_name != slug:
+                displayed_keys.add("name")
+            if summary:
+                displayed_keys.add("summary")
+            for key in payload_keys:
+                if key in top_level_keys or key in suppressed_card_keys:
+                    continue
+                priority = self._stored_location_field_priority(payload, key)
+                if priority != "critical" and not is_active_location:
+                    continue
+                compact_value = self._compact_prompt_fact_value(payload.get(key))
+                if compact_value:
+                    compact[key] = compact_value
+                    displayed_keys.add(key)
+            expanded: dict[str, object] = {}
+            for key in payload_keys:
+                if key in top_level_keys or key in suppressed_card_keys:
+                    continue
+                priority = self._stored_location_field_priority(payload, key)
+                if priority != "critical" and not is_active_location:
+                    continue
+                value = payload.get(key)
+                if value in (None, "", [], {}):
+                    continue
+                expanded[key] = value
+                displayed_keys.add(key)
+            row = {"slug": slug}
+            if location_name and location_name != slug:
+                row["name"] = location_name
+            if summary:
+                row["summary"] = summary
+            for key in list(expanded.keys()):
+                compact.pop(key, None)
+            for key, value in expanded.items():
+                row[key] = value
+            if compact:
+                row["compact"] = compact
+            available_keys = sorted(
+                key
+                for key in payload_keys
+                if key not in displayed_keys
+                and not (
+                    key == "name"
+                    and location_name
+                    and location_name == slug
+                )
+            )
+            if available_keys:
+                row["available_keys"] = available_keys
+            rows.append(row)
+        return rows
+
+    def _derive_scene_active_tensions(
+        self,
+        present_characters: list[dict[str, object]],
+        *,
+        campaign_state: Dict[str, object] | None = None,
+        location_key: str = "",
+    ) -> list[dict[str, str]]:
+        tensions: list[dict[str, str]] = []
+        seen_keys: set[str] = set()
+
+        def _add(slug: str, tension_text: object, source: str) -> None:
+            tension = self._compact_prompt_fact_value(tension_text, max_chars=120)
+            clean_slug = str(slug or "").strip()
+            if not clean_slug or not tension:
+                return
+            dedupe_key = f"{clean_slug}|{tension}"
+            if dedupe_key in seen_keys:
+                return
+            seen_keys.add(dedupe_key)
+            tensions.append(
+                {
+                    "slug": clean_slug,
+                    "tension": tension,
+                    "source": source,
+                }
+            )
+
+        for row in present_characters:
+            if not isinstance(row, dict):
+                continue
+            slug = str(row.get("slug") or "").strip()
+            if not slug:
+                continue
+            source = str(row.get("relationship") or row.get("current_status") or "").strip()
+            if not source:
+                continue
+            _add(slug, source, "character")
+        if isinstance(campaign_state, dict) and present_characters:
+            present_slugs = {
+                str(row.get("slug") or "").strip().lower()
+                for row in present_characters
+                if isinstance(row, dict) and str(row.get("slug") or "").strip()
+            }
+            location_norm = str(location_key or "").strip().lower()
+            excluded = set(self.MODEL_STATE_EXCLUDE_KEYS) | {self.LOCATION_CARDS_STATE_KEY}
+            for state_key, payload in campaign_state.items():
+                if state_key in excluded or not isinstance(payload, dict):
+                    continue
+                raw_refs: list[str] = []
+                for ref_key in (
+                    "character_slug",
+                    "npc_slug",
+                    "target_slug",
+                    "source_slug",
+                    "location_slug",
+                ):
+                    value = payload.get(ref_key)
+                    if isinstance(value, str) and value.strip():
+                        raw_refs.append(value.strip().lower())
+                for ref_key in ("characters", "participants", "known_by", "npc_slugs"):
+                    value = payload.get(ref_key)
+                    if isinstance(value, list):
+                        for item in value:
+                            text = str(item or "").strip().lower()
+                            if text:
+                                raw_refs.append(text)
+                if not any(ref in present_slugs for ref in raw_refs) and (
+                    not location_norm or location_norm not in raw_refs
+                ):
+                    continue
+                detail = (
+                    payload.get("tension")
+                    or payload.get("dynamic")
+                    or payload.get("status")
+                    or payload.get("summary")
+                    or payload.get("description")
+                    or payload.get("reason")
+                    or payload.get("fact")
+                )
+                if not detail:
+                    detail = payload
+                matched_slug = next((ref for ref in raw_refs if ref in present_slugs), "")
+                if matched_slug:
+                    _add(matched_slug, detail, f"world_state:{state_key}")
+        return tensions[:6]
+
+    def _build_scene_state_for_prompt(
+        self,
+        *,
+        campaign_state: Dict[str, object],
+        player_state: Dict[str, object],
+        party_snapshot: list[dict[str, object]],
+        characters: Dict[str, dict],
+        location_cards: Dict[str, dict],
+        excluded_character_keys: set[str] | None = None,
+    ) -> dict[str, object]:
+        location_key = str(player_state.get("location") or "").strip()
+        excluded_character_keys = {
+            self._player_slug_key(value)
+            for value in list(excluded_character_keys or set())
+            if self._player_slug_key(value)
+        }
+        present_characters: list[dict[str, object]] = []
+        for slug, payload in (characters or {}).items():
+            if not isinstance(payload, dict):
+                continue
+            slug_key = self._player_slug_key(slug)
+            name_key = self._player_slug_key(payload.get("name") or slug)
+            if excluded_character_keys and (
+                slug_key in excluded_character_keys or name_key in excluded_character_keys
+            ):
+                continue
+            if str(payload.get("location") or "").strip().lower() != location_key.lower():
+                continue
+            if payload.get("deceased_reason"):
+                continue
+            present_characters.append(
+                {
+                    "slug": str(slug),
+                    "name": str(payload.get("name") or slug).strip(),
+                    "current_status": payload.get("current_status"),
+                    "relationship": payload.get("relationship"),
+                }
+            )
+        present_players: list[dict[str, object]] = []
+        for row in party_snapshot or []:
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("location") or "").strip().lower() != location_key.lower():
+                continue
+            present_players.append(
+                {
+                    "slug": str(row.get("slug") or row.get("player_slug") or "").strip(),
+                    "name": str(row.get("character_name") or row.get("name") or "").strip(),
+                    "game_time": row.get("game_time") if isinstance(row.get("game_time"), dict) else None,
+                }
+            )
+        location_row = location_cards.get(location_key) if isinstance(location_cards, dict) else {}
+        scene_location_facts = {}
+        if isinstance(location_row, dict):
+            for key in ("summary", "security", "current_activity", "atmosphere"):
+                value = location_row.get(key)
+                if value not in (None, "", [], {}):
+                    scene_location_facts[key] = value
+        atmosphere = (
+            str(location_row.get("atmosphere") or "").strip()
+            if isinstance(location_row, dict)
+            else ""
+        ) or str(player_state.get("room_summary") or "").strip()
+        return {
+            "location_key": location_key,
+            "context_key": str((self._active_private_context_from_state(player_state) or {}).get("context_key") or "").strip(),
+            "atmosphere": atmosphere,
+            "present_characters": present_characters,
+            "present_players": present_players,
+            "visible_objects": [],
+            "active_tensions": self._derive_scene_active_tensions(
+                present_characters,
+                campaign_state=campaign_state,
+                location_key=location_key,
+            ),
+            "scene_location_facts": scene_location_facts,
+        }
+
+    def _normalize_persisted_entity_state(
+        self,
+        campaign: Campaign,
+        campaign_state: Dict[str, object],
+        characters: Dict[str, dict],
+        player_state: Dict[str, object],
+    ) -> tuple[Dict[str, object], Dict[str, dict], int]:
+        normalized_state, character_updates, location_updates, consumed = (
+            self._engine._relocate_entity_state_updates(
+                campaign_state,
+                campaign_state=campaign_state,
+                existing_chars=characters,
+                player_state=player_state,
+            )
+        )
+        if not consumed:
+            return campaign_state, characters, 0
+        normalized_characters = self._engine._apply_character_updates(
+            characters,
+            character_updates,
+            on_rails=bool(campaign_state.get("on_rails")),
+            game_time=self._extract_game_time_snapshot(normalized_state),
+        )
+        existing_locations = {}
+        raw_locations = normalized_state.get(self.LOCATION_CARDS_STATE_KEY)
+        if isinstance(raw_locations, dict):
+            existing_locations = dict(raw_locations)
+        normalized_locations = self._engine._apply_location_updates(
+            existing_locations,
+            location_updates,
+            on_rails=bool(campaign_state.get("on_rails")),
+        )
+        if normalized_locations:
+            normalized_state[self.LOCATION_CARDS_STATE_KEY] = normalized_locations
+        else:
+            normalized_state.pop(self.LOCATION_CARDS_STATE_KEY, None)
+        self._persist_campaign_prompt_state(
+            campaign.id,
+            state=normalized_state,
+            characters=normalized_characters,
+            campaign=campaign,
+        )
+        self._game_log(
+            "PERSISTED ENTITY STATE NORMALIZED",
+            f"Relocated {consumed} character/location world-state key(s) before prompt build.",
+        )
+        return normalized_state, normalized_characters, consumed
+
+    def _persist_campaign_prompt_state(
+        self,
+        campaign_id: str,
+        *,
+        state: Dict[str, object] | None = None,
+        characters: Dict[str, dict] | None = None,
+        campaign: Campaign | None = None,
+    ) -> None:
+        if state is not None:
+            state = strip_reserved_campaign_state(state)
+        if campaign is not None:
+            if state is not None:
+                campaign.state_json = self._dump_json(state)
+            if characters is not None:
+                campaign.characters_json = self._dump_json(characters)
+        with self._session_factory() as session:
+            row = session.get(Campaign, str(campaign_id))
+            if row is None:
+                return
+            if state is not None:
+                row.state_json = self._dump_json(state)
+            if characters is not None:
+                row.characters_json = self._dump_json(characters)
+            session.commit()
+
+    def _literary_styles_for_prompt(
+        self,
+        campaign_state: dict[str, Any],
+        characters_for_prompt: list[dict[str, object]],
+    ) -> Optional[str]:
+        styles = campaign_state.get(self.LITERARY_STYLES_STATE_KEY)
+        if not isinstance(styles, dict) or not styles:
+            return None
+
+        active_refs: set[str] = set()
+        for char in characters_for_prompt or []:
+            if not isinstance(char, dict):
+                continue
+            ref = str(char.get("literary_style") or "").strip()
+            if ref:
+                active_refs.add(ref)
+
+        def _sort_key(key: str) -> tuple[int, str]:
+            return (0 if key in active_refs else 1, key)
+
+        lines: list[str] = []
+        budget = self.MAX_LITERARY_STYLES_PROMPT_CHARS
+        for key in sorted(styles.keys(), key=_sort_key):
+            entry = styles.get(key)
+            if not isinstance(entry, dict):
+                continue
+            profile = str(entry.get("profile") or "").strip()
+            if not profile:
+                continue
+            line = f"  {key}: {profile}"
+            if len(line) > budget:
+                break
+            lines.append(line)
+            budget -= len(line) + 1
+            if budget <= 0:
+                break
+        return "\n".join(lines) if lines else None
+
+    @staticmethod
+    def _puzzle_system_for_prompt(campaign_state: dict[str, Any]) -> str | None:
+        """Build prompt sections for active puzzles, minigames, and dice checks."""
+        parts: list[str] = []
+
+        puzzle_mode = campaign_state.get("puzzle_mode")
+        if puzzle_mode and puzzle_mode != "none":
+            parts.append(f"PUZZLE_CONFIG:\n  mode: {puzzle_mode}")
+
+        active_puzzle = campaign_state.get("_active_puzzle")
+        if isinstance(active_puzzle, dict):
+            from .core.puzzles import PuzzleState, PuzzleEngine
+            ps = PuzzleState.from_dict(active_puzzle)
+            parts.append(PuzzleEngine.render_prompt_section(ps))
+
+        puzzle_result = campaign_state.get("_puzzle_result")
+        if isinstance(puzzle_result, dict):
+            lines = ["PUZZLE_RESULT:"]
+            for k, v in puzzle_result.items():
+                lines.append(f"  {k}: {v}")
+            parts.append("\n".join(lines))
+
+        active_minigame = campaign_state.get("_active_minigame")
+        if isinstance(active_minigame, dict):
+            from .core.minigames import MinigameState, MinigameEngine
+            ms = MinigameState.from_dict(active_minigame)
+            parts.append(MinigameEngine.render_prompt_section(ms))
+
+        minigame_result = campaign_state.get("_minigame_result")
+        if isinstance(minigame_result, dict):
+            lines = ["MINIGAME_RESULT:"]
+            for k, v in minigame_result.items():
+                lines.append(f"  {k}: {v}")
+            parts.append("\n".join(lines))
+
+        last_dice = campaign_state.get("_last_dice_check")
+        if isinstance(last_dice, dict):
+            attr = last_dice.get("attribute", "skill")
+            roll_val = last_dice.get("roll", 0)
+            mod = last_dice.get("modifier", 0)
+            total = last_dice.get("total", 0)
+            dc = last_dice.get("dc", 0)
+            success = last_dice.get("success", False)
+            context = last_dice.get("context", "")
+            parts.append(
+                f"LAST_DICE_CHECK:\n"
+                f"  attribute: {attr}\n"
+                f"  roll: {roll_val} + {mod} = {total} vs DC {dc}\n"
+                f"  result: {'success' if success else 'failure'}\n"
+                f"  context: \"{context}\""
+            )
+
+        return "\n\n".join(parts) if parts else None
+
+    def _game_log(self, section: str, body: str = "") -> None:
+        try:
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            with open(_ZORK_LOG_PATH, "a", encoding="utf-8") as handle:
+                handle.write(f"\n{'=' * 72}\n[{ts}] {section}\n{'=' * 72}\n")
+                if body:
+                    handle.write(body)
+                    if not body.endswith("\n"):
+                        handle.write("\n")
+        except Exception:
+            if body:
+                self._logger.info("%s :: %s", section, body)
+            else:
+                self._logger.info("%s", section)
+
+    async def _delete_context_message(self, ctx):
+        try:
+            if hasattr(ctx, "delete"):
+                await ctx.delete()
+                return
+            if hasattr(ctx, "message") and hasattr(ctx.message, "delete"):
+                await ctx.message.delete()
+        except Exception:
+            return
+
+    def _get_context_message(self, ctx):
+        if hasattr(ctx, "message"):
+            return ctx.message
+        if hasattr(ctx, "add_reaction"):
+            return ctx
+        return None
+
+    async def _add_processing_reaction(self, ctx) -> bool:
+        message = self._get_context_message(ctx)
+        if message is None or not hasattr(message, "add_reaction"):
+            return False
+        try:
+            await message.add_reaction(self.PROCESSING_EMOJI)
+            return True
+        except Exception:
+            return False
+
+    async def _remove_processing_reaction(self, ctx) -> bool:
+        message = self._get_context_message(ctx)
+        if message is None:
+            return False
+        try:
+            if hasattr(message, "remove_reaction"):
+                me = getattr(getattr(message, "guild", None), "me", None)
+                if me is not None:
+                    await message.remove_reaction(self.PROCESSING_EMOJI, me)
+                    return True
+            if hasattr(message, "clear_reaction"):
+                await message.clear_reaction(self.PROCESSING_EMOJI)
+                return True
+        except Exception:
+            return False
+        return False
+
+    def _extract_json(self, text: str) -> str | None:
+        text = text.strip()
+        if "```" in text:
