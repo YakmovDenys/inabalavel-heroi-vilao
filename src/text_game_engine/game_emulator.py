@@ -14796,3 +14796,548 @@ class GameEmulator:
                     )
                 )
             elif turn.kind == "narrator":
+                if content.lower() in error_phrases:
+                    continue
+                clipped_lines = []
+                for line in content.splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("⏰"):
+                        continue
+                    if stripped.lower().startswith("inventory:"):
+                        continue
+                    clipped_lines.append(line)
+                clipped = "\n".join(clipped_lines).strip()
+                if not clipped:
+                    continue
+                recent_lines.extend(
+                    self._recent_turn_fallback_lines(
+                        turn,
+                        state,
+                        content_text=clipped,
+                        strip_time=_strip_time,
+                    )
+                )
+        recent_text = "\n".join(recent_lines) if recent_lines else "None"
+        if not self._reasoning_history_enabled(state):
+            recent_text = self._strip_reasoning_from_recent_turn_jsonl(recent_text)
+        recent_text = self._strip_emotives_from_recent_turn_jsonl(recent_text)
+
+        rails_context = self._build_rails_context(player_state, party_snapshot)
+        active_plot_threads = self._active_plot_threads_for_viewer(
+            state,
+            viewer_actor_id=player.actor_id,
+            viewer_slug=viewer_slug,
+            viewer_location_key=viewer_location_key,
+            limit=8,
+        )
+        active_plot_hints = self._plot_hints_for_viewer(
+            state,
+            viewer_actor_id=player.actor_id,
+            viewer_slug=viewer_slug,
+            viewer_location_key=viewer_location_key,
+            limit=6,
+        )
+        character_index_source = self._build_characters_for_prompt(
+            characters,
+            player_state,
+            recent_text,
+            excluded_character_keys=player_character_keys,
+            limit=None,
+        )
+        character_index_source = self._fit_json_list_to_budget(
+            character_index_source,
+            self.MAX_CHARACTER_INDEX_CHARS,
+        )
+        scene_characters_for_prompt = self._build_scene_characters_for_prompt(
+            characters,
+            player_state,
+            excluded_character_keys=player_character_keys,
+        )
+        scene_characters_for_prompt = scene_characters_for_prompt[: self.MAX_CHARACTERS_IN_PROMPT]
+        scene_characters_for_prompt = self._fit_characters_to_budget(
+            scene_characters_for_prompt,
+            self.MAX_CHARACTERS_CHARS,
+        )
+        character_index = self._build_character_index_for_prompt(
+            character_index_source,
+            characters=characters,
+            campaign_state=state,
+        )
+        character_index_common_keys = self._character_index_common_keys_for_prompt(
+            character_index_source,
+            characters=characters,
+            campaign_state=state,
+        )
+        world_characters = self._build_world_characters_for_prompt(
+            character_index_source,
+            characters=characters,
+        )
+        character_cards = self._build_character_cards_for_prompt(
+            scene_characters_for_prompt,
+            characters=characters,
+            campaign_state=state,
+            player_state=player_state,
+            include_critical_fields=False,
+        )
+        location_cards_map = self._location_cards_from_state(state, player_state)
+        location_index = self._build_location_index_for_prompt(
+            location_cards_map,
+            player_state=player_state,
+        )
+        location_index = self._fit_json_list_to_budget(
+            location_index,
+            self.MAX_LOCATION_INDEX_CHARS,
+        )
+        location_cards = self._build_location_cards_for_prompt(
+            location_cards_map,
+            player_state=player_state,
+        )
+        scene_state = self._build_scene_state_for_prompt(
+            campaign_state=state,
+            player_state=player_state,
+            party_snapshot=party_snapshot,
+            characters=characters,
+            location_cards=location_cards_map,
+            excluded_character_keys=player_character_keys,
+        )
+        on_rails = bool(state.get("on_rails", False))
+        story_context = self._build_story_context(
+            state,
+            viewer_actor_id=player.actor_id,
+            viewer_slug=viewer_slug,
+            viewer_location_key=viewer_location_key,
+        )
+        active_scene_names = self._active_scene_character_names(
+            player_state,
+            party_snapshot,
+            scene_characters_for_prompt,
+        )
+        game_time, global_game_time, time_model, calendar_policy = self._current_game_time_for_prompt(
+            state,
+            player_state,
+        )
+        speed_mult = state.get("speed_multiplier", 1.0)
+        effective_min_turn_advance = self._effective_min_turn_advance_minutes(speed_mult)
+        effective_standard_turn_advance = self._effective_standard_turn_advance_minutes(
+            speed_mult
+        )
+        time_skip_request = self._extract_time_skip_request(action)
+        time_skip_minutes = 0
+        if time_skip_request is not None:
+            skip_base = self._coerce_non_negative_int(
+                time_skip_request.get("minutes", 60), default=60
+            )
+            skip_scaled = int(round(skip_base * float(speed_mult or 1.0)))
+            time_skip_minutes = min(
+                7 * 24 * 60, max(effective_min_turn_advance, skip_scaled)
+            )
+        # An explicit time-skip drives the pacing guidance; otherwise the
+        # per-speed minimum span applies.
+        turn_time_beat_guidance = self._turn_time_beat_guidance(
+            max(effective_min_turn_advance, time_skip_minutes)
+        )
+        difficulty = self.normalize_difficulty(state.get("difficulty", "normal"))
+        style_direction = self._resolve_style_direction(campaign)
+        response_style_note = self._turn_stage_note(difficulty, stage, style_direction=style_direction)
+        calendar_state_before = json.dumps(
+            state.get("calendar") or [],
+            ensure_ascii=True,
+            sort_keys=True,
+        )
+        calendar_for_prompt = self._calendar_for_prompt(
+            state,
+            player_state=player_state,
+            viewer_actor_id=player.actor_id,
+        )
+        calendar_state_after = json.dumps(
+            state.get("calendar") or [],
+            ensure_ascii=True,
+            sort_keys=True,
+        )
+        calendar_reminder_state_before = json.dumps(
+            state.get(self.CALENDAR_REMINDER_STATE_KEY) or {},
+            ensure_ascii=True,
+            sort_keys=True,
+        )
+        calendar_reminders = self._calendar_reminder_text(
+            calendar_for_prompt,
+            active_scene_names=active_scene_names,
+            campaign_state=state,
+        )
+        calendar_reminder_state_after = json.dumps(
+            state.get(self.CALENDAR_REMINDER_STATE_KEY) or {},
+            ensure_ascii=True,
+            sort_keys=True,
+        )
+        if (
+            calendar_reminder_state_after != calendar_reminder_state_before
+            or calendar_state_after != calendar_state_before
+        ):
+            self._persist_campaign_prompt_state(
+                campaign.id,
+                state=state,
+                campaign=campaign,
+            )
+        source_payload = self._source_material_prompt_payload(campaign.id)
+        literary_styles_text = self._literary_styles_for_prompt(
+            state,
+            scene_characters_for_prompt,
+        )
+        autobiographies_text = self._autobiographies_for_prompt(
+            scene_characters_for_prompt,
+            characters=characters,
+        )
+        memory_lookup_enabled = self._memory_lookup_enabled_for_prompt(
+            campaign.summary or "",
+            source_material_available=bool(source_payload.get("available")),
+            action_text=action,
+        )
+
+        effective_turn_visibility_default = self._default_prompt_turn_visibility(
+            turn_visibility_default,
+            player_state,
+        )
+        user_prompt = (
+            f"CAMPAIGN: {campaign.name}\n"
+            f"PLAYER_ID: {player.actor_id}\n"
+            f"IS_NEW_PLAYER: {str(is_new_player).lower()}\n"
+            f"TURN_VISIBILITY_DEFAULT: {effective_turn_visibility_default}\n"
+            f"GUARDRAILS_ENABLED: {str(guardrails_enabled).lower()}\n"
+            f"RAILS_CONTEXT: {self._dump_json(rails_context)}\n"
+        )
+        if source_payload.get("available"):
+            user_prompt += (
+                f"SOURCE_MATERIAL_DOCS: {self._dump_json(source_payload.get('docs') or [])}\n"
+                f"SOURCE_MATERIAL_KEYS: {self._dump_json(source_payload.get('keys') or [])}\n"
+            )
+            source_digests = source_payload.get("digests") or {}
+            if source_digests:
+                for digest_key, digest_text in source_digests.items():
+                    user_prompt += (
+                        f"SOURCE_MATERIAL_DIGEST [{digest_key}]:\n{digest_text}\n"
+                    )
+        user_prompt += (
+            f"CURRENT_GAME_TIME: {self._dump_json(game_time)}\n"
+            + (
+                f"GLOBAL_GAME_TIME: {self._dump_json(global_game_time)}\n"
+                if time_model == self.TIME_MODEL_INDIVIDUAL_CLOCKS
+                else ""
+            )
+            + (
+                f"TIME_MODEL: {time_model}\n"
+                f"CALENDAR_POLICY: {calendar_policy}\n"
+            )
+            + f"SPEED_MULTIPLIER: {speed_mult}\n"
+            f"MIN_TURN_ADVANCE_MINUTES_EFFECTIVE: {effective_min_turn_advance}\n"
+            f"STANDARD_TURN_ADVANCE_MINUTES_EFFECTIVE: {effective_standard_turn_advance}\n"
+            f"TURN_TIME_BEAT_GUIDANCE: {turn_time_beat_guidance}\n"
+            f"DIFFICULTY: {difficulty}\n"
+            f"MEMORY_LOOKUP_ENABLED: {str(memory_lookup_enabled).lower()}\n"
+            f"RECENT_TURNS_LOADED: {str(not bootstrap_only).lower()}\n"
+        )
+        user_prompt += (
+            f"SCENE_STATE: {self._dump_json(scene_state)}\n"
+            f"CHARACTER_INDEX_COMMON_KEYS: {self._dump_json(character_index_common_keys)}\n"
+            f"CHARACTER_INDEX: {self._dump_json(character_index)}\n"
+            f"CHARACTER_CARDS: {self._dump_json(character_cards)}\n"
+            f"LOCATION_INDEX: {self._dump_json(location_index)}\n"
+            f"LOCATION_CARDS: {self._dump_json(location_cards)}\n"
+            f"WORLD_CHARACTERS: {self._dump_json(world_characters)}\n"
+            f"PLAYER_CARD: {self._dump_json(player_card)}\n"
+            f"PARTY_SNAPSHOT: {self._dump_json(party_snapshot)}\n"
+        )
+        if literary_styles_text:
+            user_prompt += f"LITERARY_STYLES:\n{literary_styles_text}\n"
+        if autobiographies_text:
+            user_prompt += f"AUTOBIOGRAPHIES: {autobiographies_text}\n"
+        if stage == self.PROMPT_STAGE_FINAL:
+            comm_lines = self._communication_rulebook_lines()
+            if comm_lines:
+                user_prompt += "GM_COMMUNICATION_RULES:\n" + "\n".join(comm_lines) + "\n"
+        _puzzle_text = self._puzzle_system_for_prompt(state)
+        if _puzzle_text:
+            user_prompt += f"{_puzzle_text}\n"
+        if not bootstrap_only:
+            if story_context:
+                user_prompt += f"STORY_CONTEXT:\n{story_context}\n"
+            user_prompt += (
+                f"WORLD_SUMMARY: {summary}\n"
+                f"WORLD_STATE: {self._dump_json(model_state)}\n"
+                f"ACTIVE_PLOT_THREADS: {self._dump_json(active_plot_threads)}\n"
+                f"ACTIVE_HINTS: {self._dump_json(active_plot_hints)}\n"
+            )
+            if not on_rails:
+                active_chapters = self._chapters_for_prompt(
+                    state, active_only=True, limit=8
+                )
+                user_prompt += (
+                    f"ACTIVE_CHAPTERS: {self._dump_json(active_chapters)}\n"
+                )
+            user_prompt += (
+                f"CALENDAR: {self._dump_json(calendar_for_prompt)}\n"
+                f"CALENDAR_REMINDERS:\n{calendar_reminders}\n"
+                f"RECENT_TURNS:\n{recent_text}\n"
+            )
+        merged_tail_extra_lines = list(tail_extra_lines or [])
+        merged_tail_extra_lines.extend(
+            self._ooc_prompt_extra_lines(
+                campaign,
+                state,
+                player,
+                player_state,
+                action,
+            )
+        )
+        merged_tail_extra_lines.extend(
+            self._time_skip_prompt_extra_lines(time_skip_request, time_skip_minutes)
+        )
+        merged_tail_extra_lines.extend(
+            self._passive_npc_sms_nudge_lines(
+                campaign,
+                state,
+                player,
+                player_state,
+            )
+        )
+        turn_prompt_tail = self._build_turn_prompt_tail(
+            player_state,
+            action,
+            response_style_note,
+            turn_attachment_context=turn_attachment_context,
+            extra_lines=merged_tail_extra_lines,
+        )
+        if turn_prompt_tail:
+            user_prompt += f"{turn_prompt_tail}\n"
+
+        if stage == self.PROMPT_STAGE_BOOTSTRAP:
+            system_prompt = self.BOOTSTRAP_SYSTEM_PROMPT
+            system_prompt = f"{system_prompt}{self.RECENT_TURNS_TOOL_PROMPT}"
+            system_prompt = f"{system_prompt}{self.MEMORY_BOOTSTRAP_TOOL_PROMPT}"
+        elif stage == self.PROMPT_STAGE_RESEARCH:
+            system_prompt = self.RESEARCH_SYSTEM_PROMPT
+            if guardrails_enabled:
+                system_prompt = f"{system_prompt}{self.GUARDRAILS_SYSTEM_PROMPT}"
+            if on_rails:
+                system_prompt = f"{system_prompt}{self.ON_RAILS_SYSTEM_PROMPT}"
+            system_prompt = f"{system_prompt}{self.MEMORY_TOOL_PROMPT}"
+            system_prompt = f"{system_prompt}{self.SMS_TOOL_PROMPT}"
+            system_prompt = f"{system_prompt}{self.SONG_SEARCH_TOOL_PROMPT}"
+            if state.get("timed_events_enabled", True):
+                system_prompt = f"{system_prompt}{self.TIMER_TOOL_PROMPT}"
+            if on_rails and story_context:
+                system_prompt = f"{system_prompt}{self.STORY_OUTLINE_TOOL_PROMPT}"
+            if not on_rails:
+                system_prompt = f"{system_prompt}{self.CHAPTER_PLAN_TOOL_PROMPT}"
+            system_prompt = f"{system_prompt}{self.PLOT_PLAN_TOOL_PROMPT}"
+            system_prompt = f"{system_prompt}{self.CONSEQUENCE_TOOL_PROMPT}"
+            system_prompt = f"{system_prompt}{self.CALENDAR_TOOL_PROMPT}"
+            system_prompt = f"{system_prompt}{self.ROSTER_PROMPT}"
+            system_prompt = f"{system_prompt}{self.AUTOBIOGRAPHY_TOOL_PROMPT}"
+            system_prompt = f"{system_prompt}{self.READY_TO_WRITE_TOOL_PROMPT}"
+        else:
+            system_prompt = f"{self.SYSTEM_PROMPT}{self.FINAL_STAGE_OPERATIONAL_PROMPT}"
+            if guardrails_enabled:
+                system_prompt = f"{system_prompt}{self.GUARDRAILS_SYSTEM_PROMPT}"
+            if on_rails:
+                system_prompt = f"{system_prompt}{self.ON_RAILS_SYSTEM_PROMPT}"
+            if state.get("timed_events_enabled", True):
+                system_prompt = f"{system_prompt}{self.TIMER_TOOL_PROMPT}"
+        return system_prompt, user_prompt
+
+    async def generate_map(self, campaign_or_ctx, actor_id: str | None = None, command_prefix: str = "!") -> str:
+        campaign_id: str | None = None
+        resolved_actor_id: str | None = actor_id
+
+        if actor_id is None and hasattr(campaign_or_ctx, "guild") and hasattr(campaign_or_ctx, "channel"):
+            ctx = campaign_or_ctx
+            guild_id = str(getattr(ctx.guild, "id", ""))
+            channel_id = str(getattr(ctx.channel, "id", ""))
+            if not guild_id or not channel_id:
+                return "Map unavailable."
+            channel = self.get_or_create_channel(guild_id, channel_id)
+            if not channel.enabled:
+                return f"Adventure mode is disabled in this channel. Run `{command_prefix}game` to enable it."
+            metadata = self._load_session_metadata(channel)
+            active_campaign_id = metadata.get("active_campaign_id")
+            if not active_campaign_id:
+                _, campaign = self.enable_channel(guild_id, channel_id, str(getattr(ctx.author, "id", "")))
+                campaign_id = campaign.id
+            else:
+                campaign_id = str(active_campaign_id)
+            resolved_actor_id = str(getattr(ctx.author, "id", ""))
+        else:
+            campaign_id = str(campaign_or_ctx)
+            if resolved_actor_id is None:
+                return "Map unavailable."
+            resolved_actor_id = str(resolved_actor_id)
+
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            player = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign_id)
+                .filter(Player.actor_id == resolved_actor_id)
+                .first()
+            )
+            turns = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == campaign_id)
+                .order_by(Turn.id.desc())
+                .limit(self.MAX_RECENT_TURNS)
+                .all()
+            )
+            turns.reverse()
+            others = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign_id)
+                .order_by(Player.actor_id.asc())
+                .all()
+            )
+
+        if campaign is None or player is None:
+            return "Map unavailable."
+        player_state = self.get_player_state(player)
+        room_summary = player_state.get("room_summary")
+        room_title = player_state.get("room_title")
+        location = player_state.get("location")
+        exits = player_state.get("exits")
+        player_loc = self._map_location_components(location, room_title, room_summary)
+        if not player_loc["display"]:
+            return "No map data yet. Try `look` first."
+
+        marker_data = self._assign_player_markers(others, resolved_actor_id)
+        other_entries = []
+        for entry in marker_data:
+            other = entry["player"]
+            other_state = self.get_player_state(other)
+            other_loc = self._map_location_components(
+                other_state.get("location"),
+                other_state.get("room_title"),
+                other_state.get("room_summary"),
+            )
+            if not other_loc["display"]:
+                continue
+            other_name = other_state.get("character_name") or f"Adventurer-{str(other.actor_id)[-4:]}"
+            other_entries.append(
+                {
+                    "marker": entry["marker"],
+                    "user_id": other.actor_id,
+                    "character_name": other_name,
+                    "room": other_loc["display"],
+                    "location_key": other_loc["key"],
+                    "location_display": other_loc["display"],
+                    "location_hint": other_loc["hint"],
+                    "party_status": other_state.get("party_status"),
+                }
+            )
+
+        player_name = player_state.get("character_name") or f"Adventurer-{str(resolved_actor_id)[-4:]}"
+        campaign_state = self.get_campaign_state(campaign)
+
+        # Build NPC location entries for the renderer
+        characters = self.get_campaign_characters(campaign)
+        char_entries: list[dict[str, str]] = []
+        if isinstance(characters, dict):
+            for slug, info in list(characters.items())[:20]:
+                if not isinstance(info, dict):
+                    continue
+                if info.get("deceased_reason"):
+                    continue
+                char_name = info.get("name", slug)
+                char_loc = self._map_location_components(
+                    info.get("location"),
+                    "",
+                    "",
+                )
+                char_entries.append(
+                    {
+                        "name": str(char_name),
+                        "location_key": char_loc["key"] or "unknown-location",
+                        "location_display": char_loc["display"] or "Unknown",
+                    }
+                )
+
+        # Use the deterministic ASCII map renderer
+        graph = campaign_state.get(self.ROOM_MAP_GRAPH_STATE_KEY)
+        if not isinstance(graph, dict) or not graph.get("rooms"):
+            return render_single_room_box(
+                room_title=player_loc["display"],
+                player_name=player_name,
+                other_players=other_entries,
+            )
+
+        return render_ascii_map(
+            graph=graph,
+            player_location=player_loc["key"],
+            other_players=other_entries,
+            npcs=char_entries,
+        )
+
+    # ------------------------------------------------------------------
+    # Memory tool compatibility
+    # ------------------------------------------------------------------
+
+    def list_memory_terms(
+        self,
+        campaign_id: str,
+        wildcard: str = "%",
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        if self._memory_port is None:
+            return []
+        try:
+            return self._memory_port.list_terms(campaign_id, wildcard=wildcard, limit=limit)
+        except Exception:
+            return []
+
+    def record_memory_search_usage(
+        self,
+        campaign_id: str,
+        queries: list[str],
+    ) -> list[dict[str, object]]:
+        cleaned_queries = [str(query or "").strip() for query in (queries or []) if str(query or "").strip()]
+        if not cleaned_queries:
+            return []
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, str(campaign_id))
+            if campaign is None:
+                return []
+            hints = self._record_memory_search_usage_for_campaign(campaign, cleaned_queries)
+            campaign.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+        return hints
+
+    def store_memory(
+        self,
+        campaign_id: str,
+        *,
+        category: str,
+        memory: str,
+        term: str | None = None,
+    ) -> tuple[bool, str]:
+        if self._memory_port is None:
+            return False, "memory_port_unavailable"
+        try:
+            return self._memory_port.store_memory(
+                campaign_id,
+                category=category,
+                memory=memory,
+                term=term,
+            )
+        except Exception:
+            return False, "error"
+
+    def search_curated_memories(
+        self,
+        query: str,
+        campaign_id: str,
+        *,
+        category: str | None = None,
+        top_k: int = 5,
+    ) -> list[tuple[str, str, float]]:
+        if self._memory_port is None:
+            return []
+        try:
+            return self._memory_port.search_curated(
+                query=query,
+                campaign_id=campaign_id,
