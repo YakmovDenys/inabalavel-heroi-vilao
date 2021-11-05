@@ -15341,3 +15341,548 @@ class GameEmulator:
             return self._memory_port.search_curated(
                 query=query,
                 campaign_id=campaign_id,
+                category=category,
+                top_k=top_k,
+            )
+        except Exception:
+            return []
+
+    def list_source_material_documents(
+        self,
+        campaign_id: str,
+        *,
+        limit: int = 20,
+    ) -> list[dict[str, object]]:
+        return SourceMaterialMemory.list_source_material_documents(
+            str(campaign_id),
+            limit=max(1, int(limit)),
+        )
+
+    def list_campaign_rules(self, campaign_id: str) -> list[dict[str, str]]:
+        return SourceMaterialMemory.list_rulebook_entries(
+            str(campaign_id),
+            SourceMaterialMemory._normalize_source_document_key(
+                self.AUTO_RULEBOOK_DOCUMENT_LABEL
+            ),
+        )
+
+    def get_campaign_rule(
+        self,
+        campaign_id: str,
+        rule_key: str,
+    ) -> dict[str, str] | None:
+        return SourceMaterialMemory.get_rulebook_entry(
+            str(campaign_id),
+            SourceMaterialMemory._normalize_source_document_key(
+                self.AUTO_RULEBOOK_DOCUMENT_LABEL
+            ),
+            rule_key,
+        )
+
+    def put_campaign_rule(
+        self,
+        campaign_id: str,
+        *,
+        rule_key: str,
+        rule_text: str,
+        upsert: bool = False,
+    ) -> dict[str, object]:
+        return SourceMaterialMemory.put_rulebook_entry(
+            str(campaign_id),
+            document_label=self.AUTO_RULEBOOK_DOCUMENT_LABEL,
+            rule_key=rule_key,
+            rule_text=rule_text,
+            replace_existing=bool(upsert),
+        )
+
+    def browse_source_keys(
+        self,
+        campaign_id: str,
+        *,
+        document_key: str | None = None,
+        wildcard: str = "%",
+        limit: int = 60,
+    ) -> list[str]:
+        return SourceMaterialMemory.browse_source_keys(
+            str(campaign_id),
+            document_key=document_key,
+            wildcard=str(wildcard or "%"),
+            limit=max(1, int(limit)),
+        )
+
+    def ingest_source_material_text(
+        self,
+        campaign_id: str,
+        *,
+        document_label: str,
+        text: str,
+        source_format: str | None = None,
+        replace_document: bool = True,
+    ) -> tuple[int, str]:
+        chunks, _, _, _, _ = self._chunk_text_by_tokens(str(text or ""))
+        if not chunks:
+            return 0, "source-material"
+        try:
+            normalized_format = self._normalize_source_material_format(source_format)
+        except Exception:
+            normalized_format = None
+        if not normalized_format:
+            try:
+                normalized_format = self._source_material_format_heuristic(
+                    str(chunks[0] or "")
+                )
+            except Exception:
+                normalized_format = self.SOURCE_MATERIAL_FORMAT_GENERIC
+        if normalized_format == self.SOURCE_MATERIAL_FORMAT_GENERIC:
+            key = SourceMaterialMemory._normalize_source_document_key(
+                str(document_label or "source-material")
+            )
+            return 0, key
+        source_mode = self._source_material_storage_mode(normalized_format)
+        duplicate_doc = SourceMaterialMemory.find_duplicate_source_material_document(
+            str(campaign_id),
+            chunks=chunks,
+            source_mode=source_mode,
+        )
+        if duplicate_doc:
+            existing_key = str(duplicate_doc.get("document_key") or "").strip() or "source-material"
+            return 0, existing_key
+
+        return SourceMaterialMemory.store_source_material_chunks(
+            str(campaign_id),
+            document_label=str(document_label or "source-material"),
+            chunks=chunks,
+            source_mode=source_mode,
+            replace_document=bool(replace_document),
+        )
+
+    async def ingest_source_material_with_digest(
+        self,
+        campaign_id: str,
+        *,
+        document_label: str,
+        text: str,
+        source_format: str | None = None,
+        replace_document: bool = True,
+        ctx_message=None,
+        channel=None,
+    ) -> tuple[int, str, Dict[str, dict]]:
+        """Ingest source material and extract writing style.
+
+        For **story** format: skips raw paragraph chunk storage entirely.
+        Instead, generates a narrative digest, extracts prose-craft writing
+        fragments via LLM analysis, stores those fragments as searchable
+        chunks, and extracts literary style profiles.  The caller should
+        merge the returned profiles into ``campaign_state["literary_styles"]``.
+
+        For **rulebook** format: stores chunks normally via
+        :meth:`ingest_source_material_text` and explicitly removes any
+        narrative digest, since rulebooks are retrieved via keys/facts
+        rather than digest summaries.
+
+        Returns ``(stored_count, document_key, literary_profiles)`` where
+        ``literary_profiles`` is a dict suitable for merging into
+        ``campaign_state["literary_styles"]`` (empty for non-story formats).
+        """
+        try:
+            normalized_format = self._normalize_source_material_format(source_format)
+        except Exception:
+            normalized_format = None
+        if not normalized_format:
+            try:
+                chunks_probe, _, _, _, _ = self._chunk_text_by_tokens(str(text or ""))
+                normalized_format = self._source_material_format_heuristic(
+                    str((chunks_probe[0] if chunks_probe else text[:4000]) or "")
+                )
+            except Exception:
+                normalized_format = self.SOURCE_MATERIAL_FORMAT_GENERIC
+
+        # ------------------------------------------------------------------
+        # Story format: literary analysis pipeline (no raw chunk storage)
+        # ------------------------------------------------------------------
+        if normalized_format == self.SOURCE_MATERIAL_FORMAT_STORY:
+            return await self._ingest_story_literary(
+                campaign_id,
+                document_label=document_label,
+                text=text,
+                replace_document=replace_document,
+                ctx_message=ctx_message,
+                channel=channel,
+            )
+
+        # ------------------------------------------------------------------
+        # Rulebook / other: existing flow (raw chunks + digest)
+        # ------------------------------------------------------------------
+        stored_count, document_key = self.ingest_source_material_text(
+            campaign_id,
+            document_label=document_label,
+            text=text,
+            source_format=source_format,
+            replace_document=replace_document,
+        )
+        if stored_count <= 0:
+            return stored_count, document_key, {}
+
+        if normalized_format == self.SOURCE_MATERIAL_FORMAT_RULEBOOK:
+            SourceMaterialMemory.delete_source_material_digest(
+                str(campaign_id),
+                document_key,
+            )
+
+        return stored_count, document_key, {}
+
+    def _sms_contact_roster(
+        self,
+        campaign: Campaign,
+    ) -> dict[str, dict[str, str]]:
+        roster: dict[str, dict[str, str]] = {}
+
+        def _register(alias: object, *, thread: object, label: object) -> None:
+            alias_key = self._sms_normalize_thread_key(alias)
+            thread_key = self._sms_normalize_thread_key(thread)
+            label_text = str(label or "").strip()
+            if not alias_key or not thread_key:
+                return
+            roster[alias_key] = {
+                "thread": thread_key,
+                "label": label_text or thread_key,
+            }
+
+        registry = self._campaign_player_registry(campaign.id, self._session_factory)
+        for entry in registry.get("by_actor_id", {}).values():
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "").strip()
+            slug = str(entry.get("slug") or "").strip()
+            thread_key = self._sms_normalize_thread_key(name) or self._sms_normalize_thread_key(slug)
+            if not thread_key:
+                continue
+            _register(name, thread=thread_key, label=name or thread_key)
+            _register(slug, thread=thread_key, label=name or thread_key)
+
+        characters = self.get_campaign_characters(campaign)
+        if isinstance(characters, dict):
+            for slug, payload in characters.items():
+                name = (
+                    str(payload.get("name") or slug or "").strip()
+                    if isinstance(payload, dict)
+                    else str(slug or "").strip()
+                )
+                thread_key = self._sms_normalize_thread_key(slug) or self._sms_normalize_thread_key(name)
+                if not thread_key:
+                    continue
+                _register(slug, thread=thread_key, label=name or thread_key)
+                _register(name, thread=thread_key, label=name or thread_key)
+
+        return roster
+
+    async def _ingest_story_literary(
+        self,
+        campaign_id: str,
+        *,
+        document_label: str,
+        text: str,
+        replace_document: bool = True,
+        ctx_message=None,
+        channel=None,
+    ) -> tuple[int, str, Dict[str, dict]]:
+        """Story-format ingestion: digest + writing fragments + literary profiles.
+
+        Instead of storing raw story paragraphs, this method:
+        1. Generates a narrative digest (content/plot retrieval).
+        2. Extracts prose-craft writing fragments via LLM and stores
+           them as the searchable chunks (style retrieval).
+        3. Extracts overall literary style profiles for prompt injection.
+        """
+        document_key = SourceMaterialMemory._normalize_source_document_key(
+            str(document_label or "source-material")
+        )
+
+        # Step 1: Generate narrative digest.
+        try:
+            digest = await self._summarise_long_text(
+                text,
+                ctx_message=ctx_message,
+                channel=channel,
+                summary_instructions=(
+                    "This is source material for a text-adventure campaign. "
+                    "Produce a comprehensive narrative digest preserving all characters, "
+                    "locations, plot arcs, factions, key events, world rules, and "
+                    "relationships. Maintain chronological order where applicable. "
+                    "Be detailed and concrete — this digest will be used to ground "
+                    "the campaign world."
+                ),
+            )
+            if digest and digest.strip():
+                SourceMaterialMemory.store_source_material_digest(
+                    str(campaign_id),
+                    document_key,
+                    digest.strip(),
+                )
+        except Exception:
+            self._logger.exception(
+                "Story digest generation failed for campaign %s key %s",
+                campaign_id,
+                document_key,
+            )
+
+        # Step 2: Clear stale chunks up front when replacing, then extract
+        # writing fragments and store as new chunks.
+        if replace_document:
+            try:
+                conn = SourceMaterialMemory._get_conn()
+                conn.execute(
+                    "DELETE FROM source_material_chunks WHERE campaign_id = ? AND document_key = ?",
+                    (str(campaign_id), document_key),
+                )
+                conn.commit()
+            except Exception:
+                self._logger.exception(
+                    "Failed to clear stale chunks for campaign %s key %s",
+                    campaign_id,
+                    document_key,
+                )
+
+        fragments: List[str] = []
+        try:
+            fragments = await self._extract_writing_fragments(
+                text,
+                str(document_label or "source-material"),
+            )
+        except Exception:
+            self._logger.exception(
+                "Writing fragment extraction failed for campaign %s key %s",
+                campaign_id,
+                document_key,
+            )
+
+        stored_count = 0
+        if fragments:
+            stored_count, document_key = SourceMaterialMemory.store_source_material_chunks(
+                str(campaign_id),
+                document_label=str(document_label or "source-material"),
+                chunks=fragments,
+                source_mode="generic",
+                replace_document=False,  # Already cleared above.
+            )
+
+        # Step 3: Extract literary style profiles.
+        literary_profiles: Dict[str, dict] = {}
+        try:
+            literary_profiles = await self._analyze_literary_style(
+                text,
+                document_key,
+            )
+        except Exception:
+            self._logger.exception(
+                "Literary style extraction failed for campaign %s key %s",
+                campaign_id,
+                document_key,
+            )
+
+        return stored_count, document_key, literary_profiles
+
+    def search_source_material(
+        self,
+        query: str,
+        campaign_id: str,
+        *,
+        document_key: str | None = None,
+        top_k: int = 5,
+        before_lines: int = 0,
+        after_lines: int = 0,
+    ) -> list[tuple[str, str, int, str, float]]:
+        try:
+            before_n = max(0, int(before_lines))
+        except Exception:
+            before_n = 0
+        try:
+            after_n = max(0, int(after_lines))
+        except Exception:
+            after_n = 0
+        return SourceMaterialMemory.search_source_material(
+            query,
+            str(campaign_id),
+            document_key=document_key,
+            top_k=max(1, int(top_k)),
+            before_lines=before_n,
+            after_lines=after_n,
+        )
+
+    def list_sms_threads(
+        self,
+        campaign_id: str,
+        wildcard: str = "*",
+        limit: int = 20,
+        viewer_actor_id: str | None = None,
+    ) -> list[dict[str, object]]:
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, str(campaign_id))
+            if campaign is None:
+                return []
+            state = self.get_campaign_state(campaign)
+            contact_roster = self._sms_contact_roster(campaign)
+            player = None
+            if viewer_actor_id:
+                player = (
+                    session.query(Player)
+                    .filter(Player.campaign_id == str(campaign_id))
+                    .filter(Player.actor_id == str(viewer_actor_id))
+                    .first()
+                )
+            player_state = self.get_player_state(player) if player is not None else {}
+        return self._sms_list_threads(
+            state,
+            wildcard=wildcard,
+            limit=limit,
+            viewer_actor_id=viewer_actor_id,
+            player_state=player_state,
+            contact_roster=contact_roster,
+        )
+
+    def read_sms_thread(
+        self,
+        campaign_id: str,
+        thread: str,
+        limit: int = 20,
+        viewer_actor_id: str | None = None,
+    ) -> tuple[str | None, str | None, list[dict[str, object]]]:
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, str(campaign_id))
+            if campaign is None:
+                return None, None, []
+            state = self.get_campaign_state(campaign)
+            contact_roster = self._sms_contact_roster(campaign)
+            player = None
+            if viewer_actor_id:
+                player = (
+                    session.query(Player)
+                    .filter(Player.campaign_id == str(campaign_id))
+                    .filter(Player.actor_id == str(viewer_actor_id))
+                    .first()
+                )
+                player_state = self.get_player_state(player) if player is not None else {}
+            else:
+                player_state = {}
+            canonical, label, messages = self._sms_read_thread(
+                state,
+                thread=thread,
+                limit=limit,
+                viewer_actor_id=viewer_actor_id,
+                player_state=player_state,
+                contact_roster=contact_roster,
+            )
+            if viewer_actor_id:
+                thread_markers: dict[str, int] = {}
+                for msg in messages:
+                    if not isinstance(msg, dict):
+                        continue
+                    msg_thread = self._sms_normalize_thread_key(
+                        msg.get("thread") or canonical or thread
+                    )
+                    if not msg_thread:
+                        continue
+                    seq = self._coerce_non_negative_int(msg.get("seq", 0), default=0)
+                    turn_id = self._coerce_non_negative_int(
+                        msg.get("turn_id", 0), default=0
+                    )
+                    marker = seq if seq > 0 else turn_id
+                    if marker <= 0:
+                        continue
+                    prev = self._coerce_non_negative_int(
+                        thread_markers.get(msg_thread, 0), default=0
+                    )
+                    if marker > prev:
+                        thread_markers[msg_thread] = marker
+                if thread_markers:
+                    changed = self._sms_mark_threads_read(
+                        state,
+                        actor_id=viewer_actor_id,
+                        player_state=player_state,
+                        thread_markers=thread_markers,
+                    )
+                    if changed:
+                        campaign.state_json = self._dump_json(state)
+                        campaign.updated_at = datetime.now(timezone.utc).replace(
+                            tzinfo=None
+                        )
+                        session.commit()
+            return canonical, label, messages
+
+    def write_sms_thread(
+        self,
+        campaign_id: str,
+        *,
+        thread: str,
+        sender: str,
+        recipient: str,
+        message: str,
+        turn_id: int = 0,
+        owner_actor_id: str | None = None,
+    ) -> tuple[bool, str]:
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, str(campaign_id))
+            if campaign is None:
+                return False, "campaign_not_found"
+            campaign_state = self.get_campaign_state(campaign)
+            game_time = self._extract_game_time_snapshot(campaign_state)
+            # In individual_clocks mode, use the player's personal game_time.
+            owner_text = str(owner_actor_id or "").strip()
+            if owner_text:
+                player_row = (
+                    session.query(Player)
+                    .filter(Player.campaign_id == campaign_id)
+                    .filter(Player.actor_id == owner_text)
+                    .first()
+                )
+                if player_row is not None:
+                    player_time = self._player_known_game_time(
+                        player_row, fallback_time=game_time
+                    )
+                    if player_time:
+                        game_time = player_time
+                    owner_player_state = self.get_player_state(player_row)
+                else:
+                    owner_player_state = {}
+                thread, sender, recipient = self._sms_normalize_owned_participants(
+                    thread=thread,
+                    sender=sender,
+                    recipient=recipient,
+                    owner_actor_id=owner_text,
+                    owner_player_state=owner_player_state,
+                )
+            self._sms_write(
+                campaign_state,
+                thread=thread,
+                sender=sender,
+                recipient=recipient,
+                message=message,
+                game_time=game_time,
+                turn_id=turn_id,
+                owner_actor_id=owner_actor_id,
+            )
+            campaign.state_json = self._dump_json(campaign_state)
+            campaign.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+        return True, "stored"
+
+    @classmethod
+    def _sms_resolve_storage_key(
+        cls,
+        threads: Dict[str, dict],
+        thread: str,
+    ) -> str | None:
+        """Resolve a thread identifier (possibly a resolved/display key) to
+        the actual storage key in *threads*.  Mirrors the fuzzy matching used
+        by ``_sms_read_thread``."""
+        normalized = cls._sms_normalize_thread_key(thread)
+        if not normalized:
+            return None
+        # Exact match first.
+        if normalized in threads:
+            return normalized
+        # Substring / contains match (same logic as _sms_read_thread).
+        for key in threads:
+            key_norm = cls._sms_normalize_thread_key(key)
+            if normalized in key_norm:
+                return key
