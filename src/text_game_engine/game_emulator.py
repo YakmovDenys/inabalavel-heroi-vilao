@@ -15886,3 +15886,548 @@ class GameEmulator:
             key_norm = cls._sms_normalize_thread_key(key)
             if normalized in key_norm:
                 return key
+        # Reverse: check if any storage key is contained in the query.
+        for key in threads:
+            key_norm = cls._sms_normalize_thread_key(key)
+            if key_norm and key_norm in normalized:
+                return key
+        # Label match.
+        for key, row in threads.items():
+            label_norm = cls._sms_normalize_thread_key(row.get("label"))
+            if label_norm and (normalized == label_norm or normalized in label_norm):
+                return key
+        return None
+
+    def delete_sms_thread(
+        self,
+        campaign_id: str,
+        thread: str,
+    ) -> tuple[bool, str]:
+        """Delete an entire SMS thread by key."""
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, str(campaign_id))
+            if campaign is None:
+                return False, "campaign_not_found"
+            campaign_state = self.get_campaign_state(campaign)
+            threads = self._sms_threads_from_state(campaign_state)
+            storage_key = self._sms_resolve_storage_key(threads, thread)
+            if storage_key is None:
+                return False, "thread_not_found"
+            del threads[storage_key]
+            campaign_state[self.SMS_STATE_KEY] = threads
+            campaign.state_json = self._dump_json(campaign_state)
+            campaign.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+        return True, "deleted"
+
+    def _sms_find_message_by_seq(
+        self,
+        threads: Dict[str, dict],
+        thread: str,
+        message_seq: int,
+    ) -> tuple[str | None, int]:
+        """Find a message by seq number.  Returns (storage_key, index) or
+        (None, -1) if not found."""
+        storage_key = self._sms_resolve_storage_key(threads, thread)
+        if storage_key is None:
+            return None, -1
+        messages = threads[storage_key].get("messages", [])
+        if not isinstance(messages, list):
+            return storage_key, -1
+        for idx, msg in enumerate(messages):
+            if isinstance(msg, dict) and self._coerce_non_negative_int(msg.get("seq", 0), default=0) == message_seq:
+                return storage_key, idx
+        return storage_key, -1
+
+    def delete_sms_message(
+        self,
+        campaign_id: str,
+        thread: str,
+        message_seq: int,
+    ) -> tuple[bool, str]:
+        """Delete a single message from an SMS thread by its seq number."""
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, str(campaign_id))
+            if campaign is None:
+                return False, "campaign_not_found"
+            campaign_state = self.get_campaign_state(campaign)
+            threads = self._sms_threads_from_state(campaign_state)
+            storage_key, idx = self._sms_find_message_by_seq(threads, thread, message_seq)
+            if storage_key is None:
+                return False, "thread_not_found"
+            if idx < 0:
+                return False, "message_not_found"
+            messages = threads[storage_key].get("messages", [])
+            messages.pop(idx)
+            if not messages:
+                del threads[storage_key]
+            else:
+                threads[storage_key]["messages"] = messages
+            campaign_state[self.SMS_STATE_KEY] = threads
+            campaign.state_json = self._dump_json(campaign_state)
+            campaign.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+        return True, "deleted"
+
+    def edit_sms_message(
+        self,
+        campaign_id: str,
+        thread: str,
+        message_seq: int,
+        new_text: str,
+    ) -> tuple[bool, str]:
+        """Edit the text of a single message in an SMS thread by its seq number."""
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, str(campaign_id))
+            if campaign is None:
+                return False, "campaign_not_found"
+            campaign_state = self.get_campaign_state(campaign)
+            threads = self._sms_threads_from_state(campaign_state)
+            storage_key, idx = self._sms_find_message_by_seq(threads, thread, message_seq)
+            if storage_key is None:
+                return False, "thread_not_found"
+            if idx < 0:
+                return False, "message_not_found"
+            messages = threads[storage_key].get("messages", [])
+            messages[idx]["message"] = str(new_text or "").strip()[:500]
+            threads[storage_key]["messages"] = messages
+            campaign_state[self.SMS_STATE_KEY] = threads
+            campaign.state_json = self._dump_json(campaign_state)
+            campaign.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            session.commit()
+        return True, "updated"
+
+    # ------------------------------------------------------------------
+    # Memory visibility compatibility
+    # ------------------------------------------------------------------
+
+    def filter_memory_hits_by_visibility(self, campaign_id: str, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return self._engine.filter_memory_hits_by_visibility(campaign_id, hits)
+
+    # ------------------------------------------------------------------
+    # Private context management
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _private_context_key(*parts: object) -> str:
+        cleaned = []
+        for part in parts:
+            text = re.sub(r"[^a-z0-9]+", "-", str(part or "").strip().lower()).strip("-")
+            if text:
+                cleaned.append(text[:80])
+        return ":".join(cleaned)[:240]
+
+    @classmethod
+    def _active_private_context_from_state(
+        cls, player_state: dict[str, object]
+    ) -> dict[str, object] | None:
+        if not isinstance(player_state, dict):
+            return None
+        raw = player_state.get(cls.PRIVATE_CONTEXT_STATE_KEY)
+        if not isinstance(raw, dict):
+            return None
+        context_key = str(raw.get("context_key") or "").strip()
+        scope = str(raw.get("scope") or "").strip().lower()
+        if not context_key or scope not in {"private", "limited"}:
+            return None
+        out = dict(raw)
+        out["context_key"] = context_key
+        out["scope"] = scope
+        return out
+
+    def _action_leaves_private_context(
+        self,
+        action: str,
+        active_context: dict[str, object] | None,
+    ) -> bool:
+        text = " ".join(str(action or "").strip().lower().split())
+        if not text or not active_context:
+            return False
+        if hasattr(self, "_is_private_phone_command_line") and self._is_private_phone_command_line(text):
+            return False
+        if re.search(
+            r"\b(?:go|walk|head|return|leave|exit|join|approach|cross|back to|turn back to|out loud|to everyone|announce)\b",
+            text,
+            re.IGNORECASE,
+        ):
+            return True
+        target_name = str(active_context.get("target_name") or "").strip().lower()
+        if target_name and target_name not in text and re.search(r"\b(?:ask|tell|say|talk)\b", text, re.IGNORECASE):
+            return True
+        return False
+
+    def _resolve_private_context_target(
+        self,
+        campaign: "Campaign",
+        actor: "Player | None",
+        action: str,
+    ) -> dict[str, object] | None:
+        text = str(action or "")
+        if not text:
+            return None
+        actor_id = getattr(actor, "actor_id", None)
+        registry = self._campaign_player_registry(campaign.id)
+        by_actor_id = registry.get("by_actor_id", {})
+        text_norm = self._normalize_match_text(text)
+        for aid, entry in by_actor_id.items():
+            if actor_id is not None and str(aid) == str(actor_id):
+                continue
+            name = str(entry.get("name") or "").strip()
+            if not name:
+                continue
+            if self._normalize_match_text(name) in text_norm:
+                return {
+                    "kind": "player",
+                    "target_actor_id": str(aid),
+                    "target_slug": str(entry.get("slug") or "").strip(),
+                    "target_name": name,
+                }
+        characters = self.get_campaign_characters(campaign)
+        if isinstance(characters, dict):
+            for slug, payload in characters.items():
+                if not isinstance(payload, dict):
+                    continue
+                name = str(payload.get("name") or "").strip()
+                candidates = [str(slug or "").strip(), name]
+                for candidate in candidates:
+                    candidate_norm = self._normalize_match_text(candidate)
+                    if candidate_norm and candidate_norm in text_norm:
+                        return {
+                            "kind": "npc",
+                            "target_slug": str(slug or "").strip(),
+                            "target_name": name or str(slug or "").strip(),
+                        }
+        return None
+
+    def _derive_private_context_candidate(
+        self,
+        campaign: "Campaign",
+        actor: "Player | None",
+        player_state: dict[str, object],
+        action: str,
+    ) -> dict[str, object] | None:
+        active_context = self._active_private_context_from_state(player_state)
+        if self._action_leaves_private_context(action, active_context):
+            return None
+        if active_context:
+            carried = dict(active_context)
+            carried["engagement"] = "continue"
+            return carried
+        return None
+
+    @classmethod
+    def _apply_private_context_candidate(
+        cls,
+        turn_visibility: dict[str, object],
+        candidate: dict[str, object] | None,
+    ) -> dict[str, object]:
+        if not candidate:
+            return turn_visibility
+        merged = dict(turn_visibility or {})
+        merged["scope"] = str(candidate.get("scope") or merged.get("scope") or "private")
+        merged["context_key"] = str(candidate.get("context_key") or "").strip() or None
+        location_key = str(candidate.get("location_key") or "").strip()
+        if location_key:
+            merged["location_key"] = location_key
+        reason = " ".join(str(merged.get("reason") or "").split()).strip()
+        if not reason:
+            target_name = str(candidate.get("target_name") or "").strip()
+            if target_name:
+                merged["reason"] = f"Private exchange with {target_name}"
+            else:
+                merged["reason"] = "Private exchange"
+        if merged.get("scope") == "limited":
+            visible_slugs = list(merged.get("visible_player_slugs") or [])
+            target_slug = str(candidate.get("target_slug") or "").strip()
+            if target_slug and target_slug not in visible_slugs:
+                visible_slugs.append(target_slug)
+            merged["visible_player_slugs"] = visible_slugs
+            visible_actor_ids = list(merged.get("visible_actor_ids") or [])
+            target_actor_id = candidate.get("target_actor_id")
+            if target_actor_id is not None and str(target_actor_id) not in [str(x) for x in visible_actor_ids]:
+                visible_actor_ids.append(str(target_actor_id))
+            merged["visible_actor_ids"] = visible_actor_ids
+        return merged
+
+    def _persist_private_context_state(
+        self,
+        player_state: dict[str, object],
+        turn_visibility: dict[str, object],
+        action: str,
+        candidate: dict[str, object] | None,
+    ) -> None:
+        if not isinstance(player_state, dict):
+            return
+        active_context = self._active_private_context_from_state(player_state)
+        scope = str(turn_visibility.get("scope") or "").strip().lower()
+        context_key = str(turn_visibility.get("context_key") or "").strip()
+        if context_key and scope in {"private", "limited"}:
+            payload = {
+                "scope": scope,
+                "context_key": context_key,
+                "location_key": str(turn_visibility.get("location_key") or "").strip() or None,
+                "target_name": str((candidate or {}).get("target_name") or (active_context or {}).get("target_name") or "").strip() or None,
+                "target_slug": str((candidate or {}).get("target_slug") or (active_context or {}).get("target_slug") or "").strip() or None,
+            }
+            player_state[self.PRIVATE_CONTEXT_STATE_KEY] = payload
+            return
+        if self._action_leaves_private_context(action, active_context) or scope in {"public", "local"}:
+            player_state.pop(self.PRIVATE_CONTEXT_STATE_KEY, None)
+
+    def _recent_private_contexts_for_prompt(
+        self,
+        turns: list,
+        *,
+        viewer_actor_id: str,
+        viewer_slug: str,
+        active_context_key: str = "",
+        limit: int = 3,
+    ) -> list[dict[str, object]]:
+        out: list[dict[str, object]] = []
+        seen: set[str] = set()
+        viewer_slug_key = self._player_slug_key(viewer_slug)
+        active_context_key = str(active_context_key or "").strip()
+        for turn in reversed(list(turns or [])):
+            meta = self._safe_turn_meta(turn)
+            visibility = meta.get("visibility")
+            if not isinstance(visibility, dict):
+                continue
+            scope = str(visibility.get("scope") or "").strip().lower()
+            if scope not in {"private", "limited"}:
+                continue
+            context_key = str(
+                visibility.get("context_key") or meta.get("context_key") or ""
+            ).strip()
+            if not context_key or context_key in seen:
+                continue
+            actor_actor_id = visibility.get("actor_actor_id") or visibility.get("actor_user_id")
+            actor_player_slug = self._player_slug_key(
+                visibility.get("actor_player_slug") or ""
+            )
+            visible_actor_ids: list[str] = []
+            for item in list(visibility.get("visible_actor_ids") or visibility.get("visible_user_ids") or []):
+                if item is not None:
+                    visible_actor_ids.append(str(item))
+            visible_player_slugs = [
+                self._player_slug_key(item)
+                for item in list(visibility.get("visible_player_slugs") or [])
+                if self._player_slug_key(item)
+            ]
+            if not (
+                (actor_actor_id is not None and str(actor_actor_id) == str(viewer_actor_id))
+                or (str(viewer_actor_id) in visible_actor_ids)
+                or (viewer_slug_key and viewer_slug_key == actor_player_slug)
+                or (viewer_slug_key and viewer_slug_key in visible_player_slugs)
+            ):
+                continue
+            row = {
+                "context_key": context_key,
+                "scope": scope,
+                "location_key": str(visibility.get("location_key") or meta.get("location_key") or "").strip() or None,
+                "actor_player_slug": actor_player_slug or None,
+                "visible_player_slugs": visible_player_slugs,
+                "visible_actor_ids": visible_actor_ids,
+                "aware_npc_slugs": [
+                    str(item or "").strip()
+                    for item in list(visibility.get("aware_npc_slugs") or [])
+                    if str(item or "").strip()
+                ],
+                "active": bool(active_context_key and context_key == active_context_key),
+                "turn_id": int(getattr(turn, "id", 0) or 0),
+            }
+            out.append(row)
+            seen.add(context_key)
+            if len(out) >= max(1, int(limit)):
+                break
+        if active_context_key and active_context_key not in seen:
+            out.insert(
+                0,
+                {
+                    "context_key": active_context_key,
+                    "scope": "private",
+                    "location_key": None,
+                    "actor_player_slug": viewer_slug_key or None,
+                    "visible_player_slugs": [viewer_slug_key] if viewer_slug_key else [],
+                    "visible_actor_ids": [str(viewer_actor_id)],
+                    "aware_npc_slugs": [],
+                    "active": True,
+                    "turn_id": None,
+                },
+            )
+        return out[: max(1, int(limit))]
+
+    @staticmethod
+    def _humanize_context_key(value: object) -> str:
+        return " ".join(part for part in str(value or "").replace(":", " ").replace("-", " ").split())
+
+    def _format_private_context_status(
+        self,
+        player_state: dict[str, object],
+        *,
+        recent_contexts: list[dict[str, object]] | None = None,
+    ) -> str:
+        active_context = self._active_private_context_from_state(player_state)
+        if isinstance(active_context, dict):
+            scope = str(active_context.get("scope") or "").strip().lower() or "private"
+            target_name = str(active_context.get("target_name") or "").strip()
+            label = "limited" if scope == "limited" else "private"
+            if target_name:
+                return (
+                    f"Private context: {label} thread active with {target_name}. "
+                    "Keep talking to continue it, or move/rejoin/speak out loud to leave it."
+                )
+            return (
+                f"Private context: {label} thread active. "
+                "Keep talking to continue it, or move/rejoin/speak out loud to leave it."
+            )
+        recent_labels: list[str] = []
+        for row in list(recent_contexts or [])[:3]:
+            if not isinstance(row, dict):
+                continue
+            label = self._humanize_context_key(row.get("context_key"))
+            if not label or label in recent_labels:
+                continue
+            recent_labels.append(label)
+        if recent_labels:
+            return (
+                f"Private context: none active. Recent threads: {', '.join(recent_labels)}. "
+                "Use a slash command or reaction to start or resume a private thread, or use phone/text actions."
+            )
+        return (
+            "Private context: none. To start one, use a slash command or reaction, "
+            "or use phone/text actions."
+        )
+
+    def _fallback_private_context_from_recent(
+        self,
+        turns: list,
+        *,
+        viewer_actor_id: str,
+        viewer_slug: str,
+        viewer_location_key: str,
+        limit: int = 6,
+    ) -> dict[str, object] | None:
+        viewer_location_key_norm = self._normalize_location_key(viewer_location_key)
+        if not viewer_location_key_norm:
+            return None
+        recent_contexts = self._recent_private_contexts_for_prompt(
+            turns,
+            viewer_actor_id=viewer_actor_id,
+            viewer_slug=viewer_slug,
+            active_context_key="",
+            limit=limit,
+        )
+        for row in recent_contexts:
+            if not isinstance(row, dict):
+                continue
+            row_location_key = self._normalize_location_key(row.get("location_key"))
+            if row_location_key != viewer_location_key_norm:
+                continue
+            scope = str(row.get("scope") or "").strip().lower()
+            context_key = str(row.get("context_key") or "").strip()
+            if scope not in {"private", "limited"} or not context_key:
+                continue
+            return {
+                "scope": scope,
+                "context_key": context_key,
+                "location_key": str(row.get("location_key") or "").strip() or None,
+                "target_name": None,
+                "target_slug": None,
+                "target_actor_id": None,
+                "engagement": "resume",
+            }
+        return None
+
+    @classmethod
+    def _fallback_private_context_from_rows(
+        cls,
+        recent_contexts: list[dict[str, object]],
+        *,
+        viewer_location_key: str,
+    ) -> dict[str, object] | None:
+        viewer_location_key_norm = cls._normalize_location_key(viewer_location_key)
+        if not viewer_location_key_norm:
+            return None
+        for row in list(recent_contexts or []):
+            if not isinstance(row, dict):
+                continue
+            row_location_key = cls._normalize_location_key(row.get("location_key"))
+            if row_location_key != viewer_location_key_norm:
+                continue
+            scope = str(row.get("scope") or "").strip().lower()
+            context_key = str(row.get("context_key") or "").strip()
+            if scope not in {"private", "limited"} or not context_key:
+                continue
+            return {
+                "scope": scope,
+                "context_key": context_key,
+                "location_key": str(row.get("location_key") or "").strip() or None,
+                "target_name": None,
+                "target_slug": None,
+                "target_actor_id": None,
+                "engagement": "resume",
+            }
+        return None
+
+    def _force_private_visibility_for_phone_activity(
+        self,
+        visibility: dict[str, object],
+        *,
+        actor_slug: str,
+        actor_id: str | None,
+    ) -> dict[str, object]:
+        reason = self._trim_text(str(visibility.get("reason") or "").strip(), 240)
+        return {
+            "scope": "private",
+            "actor_player_slug": actor_slug or None,
+            "actor_actor_id": actor_id,
+            "visible_player_slugs": [actor_slug] if actor_slug else [],
+            "visible_actor_ids": [actor_id] if actor_id is not None else [],
+            "location_key": None,
+            "aware_npc_slugs": [],
+            "reason": reason or "Private phone/SMS activity is actor-only unless explicitly shared.",
+            "source": "auto-private-phone",
+        }
+
+    def _recent_private_dm_notification_targets(
+        self,
+        campaign_id: str,
+        *,
+        exclude_actor_id: str | None = None,
+        observed_at: "datetime.datetime | None" = None,
+        candidate_actor_ids: list[str] | None = None,
+    ) -> list[str]:
+        now_dt = observed_at or self._now()
+        if now_dt.tzinfo is not None:
+            now_dt = now_dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        allowed_actor_ids = (
+            {str(aid) for aid in candidate_actor_ids if aid is not None}
+            if isinstance(candidate_actor_ids, list)
+            else None
+        )
+        with self._session_factory() as session:
+            from text_game_engine.persistence.sqlalchemy.models import Player
+            rows = session.query(Player).filter_by(campaign_id=str(campaign_id)).all()
+            out: list[str] = []
+            for row in rows:
+                row_actor_id = str(getattr(row, "actor_id", ""))
+                if exclude_actor_id is not None and row_actor_id == str(exclude_actor_id):
+                    continue
+                if allowed_actor_ids is not None and row_actor_id not in allowed_actor_ids:
+                    continue
+                stats = self.get_player_statistics(row)
+                if (
+                    str(stats.get(self.PLAYER_STATS_LAST_MESSAGE_CONTEXT_KEY) or "").strip().lower()
+                    != "dm"
+                ):
+                    continue
+                last_message_at = self._parse_utc_timestamp(
+                    stats.get(self.PLAYER_STATS_LAST_MESSAGE_AT_KEY)
+                )
+                if last_message_at is None:
+                    continue
+                age_seconds = int((now_dt - last_message_at).total_seconds())
+                if age_seconds < 0 or age_seconds > self.ATTENTION_WINDOW_SECONDS:
+                    continue
+                out.append(row_actor_id)
+        return out
