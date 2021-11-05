@@ -14251,3 +14251,548 @@ class GameEmulator:
     def _extract_json(self, text: str) -> str | None:
         text = text.strip()
         if "```" in text:
+            text = re.sub(r"```\w*", "", text).strip()
+        start = text.find("{")
+        end = text.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            return None
+        return text[start : end + 1]
+
+    def _is_tool_call(self, payload: dict[str, Any]) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        tool_val = payload.get("tool_call")
+        if not tool_val or not isinstance(tool_val, str) or not tool_val.strip():
+            return False
+        return "narration" not in payload
+
+    def _coerce_python_dict(self, text: str) -> dict[str, Any] | None:
+        try:
+            fixed = re.sub(r"\bnull\b", "None", text)
+            fixed = re.sub(r"\btrue\b", "True", fixed)
+            fixed = re.sub(r"\bfalse\b", "False", fixed)
+            result = ast.literal_eval(fixed)
+            if isinstance(result, dict):
+                return result
+        except Exception:
+            return None
+        return None
+
+    def _parse_json_lenient(self, text: str) -> dict[str, Any]:
+        try:
+            result = json.loads(text)
+            return result if isinstance(result, dict) else {}
+        except json.JSONDecodeError as exc:
+            # Step 1b: apply common syntax repairs then retry.
+            repaired = self._repair_json_lenient_text(text)
+            if repaired != text:
+                try:
+                    result = json.loads(repaired)
+                    if isinstance(result, dict):
+                        return result
+                except json.JSONDecodeError:
+                    pass
+            coerced = self._coerce_python_dict(text)
+            if coerced is not None:
+                return coerced
+            if repaired != text:
+                coerced = self._coerce_python_dict(repaired)
+                if coerced is not None:
+                    return coerced
+            if "Extra data" not in str(exc):
+                raise
+            merged: dict[str, Any] = {}
+            decoder = json.JSONDecoder()
+            idx = 0
+            length = len(text)
+            while idx < length:
+                while idx < length and text[idx] in " \t\r\n":
+                    idx += 1
+                if idx >= length:
+                    break
+                try:
+                    obj, end_idx = decoder.raw_decode(text, idx)
+                    if isinstance(obj, dict):
+                        merged.update(obj)
+                    idx = end_idx
+                except (json.JSONDecodeError, ValueError):
+                    break
+            if merged:
+                return merged
+            raise
+
+    def _clean_response(self, response: str) -> str:
+        if not response:
+            return response
+        cleaned = response.strip()
+        # Repair common truncated-object case from the model:
+        # starts with '{' but omitted the final closing brace.
+        if cleaned.startswith("{") and not cleaned.endswith("}"):
+            repaired = f"{cleaned}}}"
+            try:
+                parsed = self._parse_json_lenient(repaired)
+                # Only accept the repair if it produced a structurally
+                # complete response (not a truncated partial dict).
+                if isinstance(parsed, dict) and parsed:
+                    has_narration = bool(parsed.get("narration"))
+                    has_tool_call = bool(parsed.get("tool_call"))
+                    scene_output = parsed.get("scene_output")
+                    has_scene_output = (
+                        isinstance(scene_output, dict)
+                        and isinstance(scene_output.get("beats"), list)
+                    )
+                    has_turn_payload = any(
+                        parsed.get(key)
+                        for key in (
+                            "summary_update",
+                            "state_update",
+                            "player_state_update",
+                            "scene_image_prompt",
+                        )
+                    )
+                    if has_narration or has_tool_call or has_scene_output or has_turn_payload:
+                        return repaired
+            except Exception:
+                pass
+        json_text = self._extract_json(cleaned)
+        if json_text:
+            return json_text
+        return cleaned
+
+    def _extract_ascii_map(self, text: str) -> str:
+        if not text:
+            return ""
+        lines: list[str] = []
+        for line in text.splitlines():
+            if "```" in line:
+                continue
+            lines.append(line.rstrip())
+        return "\n".join(lines).strip()
+
+    def _map_location_components(
+        self,
+        location_value: object,
+        room_title_value: object,
+        room_summary_value: object,
+    ) -> dict[str, str]:
+        location = str(location_value or "").strip()
+        room_title = str(room_title_value or "").strip()
+        room_summary = str(room_summary_value or "").strip()
+        summary_first = room_summary.splitlines()[0].strip() if room_summary else ""
+        if "." in summary_first:
+            summary_first = summary_first.split(".", 1)[0].strip()
+        display = room_title or location or summary_first
+        display = re.sub(r"\s+", " ", display).strip()[:120]
+        key_source = location or room_title or display
+        key = re.sub(r"[^a-z0-9]+", "-", key_source.lower()).strip("-")[:80]
+        hint = re.sub(r"\s+", " ", room_summary).strip()[:180]
+        has_data = bool(location or room_title or room_summary)
+        return {
+            "key": key or ("unknown-location" if has_data else ""),
+            "display": display or ("Unknown" if has_data else ""),
+            "hint": hint,
+        }
+
+    def _apply_state_update(self, state: dict[str, object], update: dict[str, object]) -> dict[str, object]:
+        if not isinstance(update, dict):
+            return state
+        for key, value in update.items():
+            if value is None:
+                state.pop(key, None)
+            elif isinstance(value, str) and value.strip().lower() in self._COMPLETED_VALUES:
+                state.pop(key, None)
+            else:
+                state[key] = value
+        return state
+
+    def _build_rails_context(
+        self,
+        player_state: dict[str, object],
+        party_snapshot: list[dict[str, object]],
+    ) -> dict[str, object]:
+        exits = player_state.get("exits")
+        if not isinstance(exits, list):
+            exits = []
+        known_names = []
+        for entry in party_snapshot:
+            name = str(entry.get("name") or "").strip()
+            if name:
+                known_names.append(name)
+        inventory_rich = self._get_inventory_rich(player_state)[:20]
+        return {
+            "room_title": player_state.get("room_title"),
+            "room_summary": player_state.get("room_summary"),
+            "location": player_state.get("location"),
+            "exits": exits[:12],
+            "inventory": inventory_rich,
+            "known_characters": known_names[:12],
+            "strict_action_shape": "one concrete action grounded in current room and items",
+        }
+
+    @classmethod
+    def _calendar_name_key(cls, value: object) -> str:
+        text = str(value or "").strip().lower()
+        if not text:
+            return ""
+        return re.sub(r"[^a-z0-9]+", "", text)
+
+    @classmethod
+    def _calendar_known_by_from_event(cls, event: object) -> list[str]:
+        if not isinstance(event, dict):
+            return []
+        raw_known_by = event.get("known_by")
+        items: list[object]
+        if isinstance(raw_known_by, list):
+            items = raw_known_by
+        elif isinstance(raw_known_by, str):
+            if "," in raw_known_by:
+                items = [chunk.strip() for chunk in raw_known_by.split(",")]
+            else:
+                items = [raw_known_by]
+        else:
+            items = []
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            name = str(item or "").strip()
+            if not name:
+                continue
+            key = cls._calendar_name_key(name)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            out.append(name[:80])
+            if len(out) >= 24:
+                break
+        return out
+
+    @classmethod
+    def _calendar_target_tokens_from_event(cls, event: object) -> list[str]:
+        if not isinstance(event, dict):
+            return []
+        raw_values: list[object] = []
+        for key in (
+            "target_players",
+            "target_player",
+            "targets",
+            "target",
+            "participants",
+            "participant",
+            "players",
+            "player",
+            "player_id",
+            "user_id",
+            "target_user_id",
+            "target_user_ids",
+            "who",
+        ):
+            raw_value = event.get(key)
+            if isinstance(raw_value, list):
+                raw_values.extend(raw_value)
+            elif raw_value is not None:
+                raw_values.append(raw_value)
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in raw_values:
+            text = str(item or "").strip()
+            if not text:
+                continue
+            key = re.sub(r"\s+", " ", text.lower())[:160]
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            out.append(text[:160])
+            if len(out) >= 12:
+                break
+        return out
+
+    @classmethod
+    def _calendar_event_known_to_player(
+        cls,
+        event: object,
+        *,
+        actor_id: object = None,
+        player_state: dict[str, object] | None = None,
+    ) -> bool:
+        known_by = cls._calendar_known_by_from_event(event)
+        if not known_by:
+            return True
+        global_tokens = {"all", "any", "everyone", "global", "scene", "party"}
+        known_keys = {
+            cls._calendar_name_key(name)
+            for name in known_by
+            if cls._calendar_name_key(name)
+        }
+        if known_keys & global_tokens:
+            return True
+        aliases: set[str] = set()
+
+        def _add(raw: object) -> None:
+            text = str(raw or "").strip()
+            if not text:
+                return
+            key = cls._calendar_name_key(text)
+            if key:
+                aliases.add(key)
+            slug_key = cls._player_slug_key(text)
+            if slug_key:
+                aliases.add(cls._calendar_name_key(slug_key))
+
+        _add(actor_id)
+        _add(cls._player_visibility_slug(actor_id))
+        if isinstance(player_state, dict):
+            _add(player_state.get("character_name"))
+        return bool(known_keys & aliases)
+
+    def _active_scene_character_names(
+        self,
+        player_state: dict[str, object],
+        party_snapshot: list[dict[str, object]],
+        characters_for_prompt: list[dict[str, object]],
+    ) -> list[str]:
+        names: list[str] = []
+        seen: set[str] = set()
+
+        def _add_name(raw_name: object) -> None:
+            text = str(raw_name or "").strip()
+            if not text:
+                return
+            key = self._calendar_name_key(text)
+            if not key or key in seen:
+                return
+            seen.add(key)
+            names.append(text[:80])
+
+        _add_name(player_state.get("character_name"))
+        for entry in party_snapshot:
+            if not isinstance(entry, dict):
+                continue
+            _add_name(entry.get("name"))
+
+        for entry in characters_for_prompt:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("deceased_reason"):
+                continue
+            char_name = entry.get("name") or entry.get("_slug")
+            char_state = {
+                "location": entry.get("location"),
+                "room_title": entry.get("room_title"),
+                "room_summary": entry.get("room_summary"),
+                "room_id": entry.get("room_id"),
+            }
+            if self._same_scene(player_state, char_state):
+                _add_name(char_name)
+        return names
+
+    @classmethod
+    def _memory_lookup_enabled_for_prompt(
+        cls,
+        summary_text: object,
+        *,
+        source_material_available: bool = False,
+        action_text: object = None,
+    ) -> bool:
+        text = " ".join(str(action_text or "").strip().lower().split())
+        source_lookup_requested = (
+            bool(text)
+            and not bool(re.match(r"\s*\[ooc\b", text, re.IGNORECASE))
+            and any(
+                marker in text
+                for marker in (
+                    "remember",
+                    "recall",
+                    "what happened",
+                    "previously",
+                    "backstory",
+                    "history",
+                    "who is",
+                    "what is",
+                    "according to",
+                    "from the book",
+                    "from source",
+                    "source material",
+                    "canon",
+                    "lore",
+                    "look up",
+                )
+            )
+        )
+        summary_len = len(str(summary_text or "").strip())
+        if summary_len >= cls.MEMORY_LOOKUP_MIN_SUMMARY_CHARS:
+            return True
+        if source_material_available and source_lookup_requested:
+            return True
+        return False
+
+    def build_prompt(
+        self,
+        campaign: Campaign,
+        player: Player,
+        action: str,
+        turns: list[Turn],
+        party_snapshot: list[dict[str, object]] | None = None,
+        is_new_player: bool = False,
+        turn_visibility_default: str = "public",
+        turn_attachment_context: str | None = None,
+        tail_extra_lines: list[str] | None = None,
+        bootstrap_only: bool = False,
+        prompt_stage: str = PROMPT_STAGE_FINAL,
+    ) -> tuple[str, str]:
+        stage = str(prompt_stage or self.PROMPT_STAGE_FINAL).strip().lower()
+        if stage not in {
+            self.PROMPT_STAGE_BOOTSTRAP,
+            self.PROMPT_STAGE_RESEARCH,
+            self.PROMPT_STAGE_FINAL,
+        }:
+            stage = self.PROMPT_STAGE_FINAL
+        bootstrap_only = bootstrap_only or stage == self.PROMPT_STAGE_BOOTSTRAP
+        state = self.get_campaign_state(campaign)
+        scrubbed_state = strip_reserved_campaign_state(state)
+        state_dirty = scrubbed_state != state
+        state = scrubbed_state
+        state = self._scrub_inventory_from_state(state)
+        if self.CLOCK_START_DAY_OF_WEEK_KEY not in state:
+            state[self.CLOCK_START_DAY_OF_WEEK_KEY] = "monday"
+            state_dirty = True
+        if "game_time" not in state:
+            state["game_time"] = self._game_time_from_total_minutes(
+                ((1 - 1) * 24 * 60) + (8 * 60),
+                start_day_of_week=self._campaign_start_day_of_week(state),
+            )
+            state_dirty = True
+        else:
+            canonical_game_time = self._game_time_from_total_minutes(
+                self._game_time_to_total_minutes(state.get("game_time") or {}),
+                start_day_of_week=self._campaign_start_day_of_week(state),
+            )
+            if state.get("game_time") != canonical_game_time:
+                state["game_time"] = canonical_game_time
+                state_dirty = True
+        if state_dirty:
+            self._persist_campaign_prompt_state(
+                campaign.id,
+                state=state,
+                campaign=campaign,
+            )
+        guardrails_enabled = bool(state.get("guardrails_enabled", False))
+        attributes = self.get_player_attributes(player)
+        player_state = self.get_player_state(player)
+        characters = self.get_campaign_characters(campaign)
+        state, characters, normalized_entity_keys = self._normalize_persisted_entity_state(
+            campaign,
+            state,
+            characters,
+            player_state,
+        )
+        model_state = self._build_model_state(state)
+        model_state = self._fit_state_to_budget(model_state, self.MAX_STATE_CHARS)
+        if party_snapshot is None:
+            party_snapshot = self._build_party_snapshot_for_prompt(campaign, player, player_state)
+
+        player_state_prompt = self._build_player_state_for_prompt(player_state)
+        total_points = self.total_points_for_level(player.level)
+        spent = self.points_spent(attributes)
+        player_card = {
+            "level": player.level,
+            "xp": player.xp,
+            "points_total": total_points,
+            "points_spent": spent,
+            "attributes": attributes,
+            "state": player_state_prompt,
+        }
+
+        player_registry = self._campaign_player_registry(campaign.id, self._session_factory)
+        player_character_keys = self._player_character_prompt_keys(
+            party_snapshot,
+            player_registry=player_registry,
+        )
+        player_names: Dict[str, str] = {}
+        player_slugs: Dict[str, str] = {}
+        for raw_actor_id, info in player_registry.get("by_actor_id", {}).items():
+            actor_id = str(raw_actor_id or "").strip()
+            if not actor_id:
+                continue
+            name = str(info.get("name") or "").strip()
+            slug = str(info.get("slug") or "").strip()
+            if name:
+                player_names[actor_id] = name
+            if slug:
+                player_slugs[actor_id] = slug
+        viewer_slug = player_slugs.get(player.actor_id) or self._player_visibility_slug(
+            player.actor_id
+        )
+        viewer_location_key = self._room_key_from_player_state(player_state).lower()
+        active_pc = self._active_private_context_from_state(player_state)
+        viewer_private_context_key = str(
+            (active_pc or {}).get("context_key") or ""
+        ).strip()
+        summary = self._compose_world_summary(
+            campaign,
+            state,
+            turns=turns,
+            viewer_actor_id=player.actor_id,
+            viewer_slug=viewer_slug,
+            viewer_location_key=viewer_location_key,
+            viewer_private_context_key=viewer_private_context_key,
+            max_chars=self.MAX_SUMMARY_CHARS,
+        )
+
+        recent_lines: List[str] = []
+        ooc_re = re.compile(r"^\s*\[OOC\b", re.IGNORECASE)
+        error_phrases = (
+            "a hollow silence answers",
+            "the world shifts, but nothing clear emerges",
+        )
+        is_individual_clocks = self._time_model_from_state(state) == self.TIME_MODEL_INDIVIDUAL_CLOCKS
+        for turn in turns:
+            content = (turn.content or "").strip()
+            if not content:
+                continue
+            if not self._turn_visible_to_viewer(
+                turn,
+                player.actor_id,
+                viewer_slug,
+                viewer_location_key,
+            ):
+                continue
+            # In individual_clocks mode, strip time from other players' turns
+            # so the model doesn't see conflicting day/hour values.
+            _strip_time = (
+                is_individual_clocks
+                and str(getattr(turn, "actor_id", "") or "").strip() != str(player.actor_id or "").strip()
+            )
+            meta = self._safe_turn_meta(turn)
+            scene_output = meta.get("scene_output")
+            if isinstance(scene_output, dict) and scene_output.get("beats"):
+                jsonl_lines = self._scene_output_recent_lines(
+                    turn,
+                    state,
+                    scene_output,
+                    viewer_actor_id=player.actor_id,
+                    viewer_slug=viewer_slug,
+                    viewer_location_key=viewer_location_key,
+                    viewer_private_context_key=viewer_private_context_key,
+                    strip_time=_strip_time,
+                )
+                if jsonl_lines and turn.kind == "narrator":
+                    recent_lines.extend(jsonl_lines)
+                    continue
+
+            if turn.kind == "player":
+                if ooc_re.match(content):
+                    continue
+                clipped = self._strip_inventory_mentions(content)
+                if not clipped:
+                    continue
+                name = player_names.get(turn.actor_id or "")
+                recent_lines.extend(
+                    self._recent_turn_fallback_lines(
+                        turn,
+                        state,
+                        content_text=clipped,
+                        player_name=name,
+                        strip_time=_strip_time,
+                    )
+                )
+            elif turn.kind == "narrator":
