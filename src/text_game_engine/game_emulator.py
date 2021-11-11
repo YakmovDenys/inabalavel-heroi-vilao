@@ -16431,3 +16431,548 @@ class GameEmulator:
                     continue
                 out.append(row_actor_id)
         return out
+
+    # ------------------------------------------------------------------
+    # Plot / Chapter / Consequence management
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def _plot_thread_key(cls, value: object) -> str:
+        text = re.sub(r"\s+", " ", str(value or "").strip().lower())
+        if not text:
+            return ""
+        return re.sub(r"[^a-z0-9]+", "-", text).strip("-")[:80]
+
+    @classmethod
+    def _plot_threads_from_state(
+        cls, campaign_state: dict[str, object]
+    ) -> dict[str, dict[str, object]]:
+        raw = (
+            campaign_state.get(cls.PLOT_THREADS_STATE_KEY)
+            if isinstance(campaign_state, dict)
+            else {}
+        )
+        if not isinstance(raw, dict):
+            raw = {}
+        threads: dict[str, dict[str, object]] = {}
+        for raw_key, raw_entry in raw.items():
+            if not isinstance(raw_entry, dict):
+                continue
+            thread_key = cls._plot_thread_key(raw_entry.get("thread") or raw_key)
+            if not thread_key:
+                continue
+            raw_deps = raw_entry.get("dependencies")
+            if not isinstance(raw_deps, list):
+                raw_deps = []
+            deps = []
+            for dep in raw_deps[: cls.MAX_PLOT_DEPENDENCIES]:
+                dep_text = " ".join(str(dep or "").strip().split())[:120]
+                if dep_text:
+                    deps.append(dep_text)
+            status = str(raw_entry.get("status") or "active").strip().lower()
+            if status not in {"active", "resolved"}:
+                status = "active"
+            threads[thread_key] = {
+                "thread": thread_key,
+                "setup": str(raw_entry.get("setup") or "").strip()[:260],
+                "intended_payoff": str(raw_entry.get("intended_payoff") or "").strip()[:260],
+                "target_turns": min(250, max(1, cls._coerce_non_negative_int(
+                    raw_entry.get("target_turns", 8), default=8
+                ))),
+                "dependencies": deps,
+                "player_slugs": [
+                    cls._player_slug_key(item)
+                    for item in list(raw_entry.get("player_slugs") or [])[:8]
+                    if cls._player_slug_key(item)
+                ],
+                "npc_slugs": [
+                    str(item or "").strip()
+                    for item in list(raw_entry.get("npc_slugs") or [])[:12]
+                    if str(item or "").strip()
+                ],
+                "visibility": str(raw_entry.get("visibility") or "").strip().lower(),
+                "visible_player_slugs": [
+                    cls._player_slug_key(item)
+                    for item in list(raw_entry.get("visible_player_slugs") or [])[:8]
+                    if cls._player_slug_key(item)
+                ],
+                "visible_actor_ids": [
+                    str(item)
+                    for item in list(raw_entry.get("visible_user_ids") or raw_entry.get("visible_actor_ids") or [])[:8]
+                    if item is not None
+                ],
+                "aware_npc_slugs": [
+                    str(item or "").strip()
+                    for item in list(raw_entry.get("aware_npc_slugs") or [])[:12]
+                    if str(item or "").strip()
+                ],
+                "location_key": str(raw_entry.get("location_key") or "").strip()[:160],
+                "hint": " ".join(str(raw_entry.get("hint") or "").strip().split())[:220],
+                "status": status,
+                "resolution": str(raw_entry.get("resolution") or "").strip()[:260],
+                "created_turn": cls._coerce_non_negative_int(
+                    raw_entry.get("created_turn", 0), default=0
+                ),
+                "updated_turn": cls._coerce_non_negative_int(
+                    raw_entry.get("updated_turn", 0), default=0
+                ),
+            }
+        return threads
+
+    @classmethod
+    def _plot_threads_for_prompt(
+        cls,
+        campaign_state: dict[str, object],
+        *,
+        limit: int = 12,
+    ) -> list[dict[str, object]]:
+        threads = cls._plot_threads_from_state(campaign_state)
+        rows = list(threads.values())
+        rows.sort(
+            key=lambda row: (
+                0 if str(row.get("status")) == "active" else 1,
+                -cls._coerce_non_negative_int(row.get("updated_turn", 0), default=0),
+                str(row.get("thread") or ""),
+            )
+        )
+        out = []
+        for row in rows[: max(1, int(limit or 12))]:
+            out.append(
+                {
+                    "thread": row.get("thread"),
+                    "setup": row.get("setup"),
+                    "intended_payoff": row.get("intended_payoff"),
+                    "target_turns": row.get("target_turns"),
+                    "dependencies": list(row.get("dependencies") or []),
+                    "hint": row.get("hint"),
+                    "status": row.get("status"),
+                    "resolution": row.get("resolution"),
+                }
+            )
+        return out
+
+    @classmethod
+    def _plot_thread_visibility_descriptor(
+        cls,
+        thread: dict[str, object],
+    ) -> tuple[str, list, list[str], list[str], str]:
+        scope = str(thread.get("visibility") or "").strip().lower()
+        visible_actor_ids = [
+            str(item)
+            for item in list(thread.get("visible_user_ids") or thread.get("visible_actor_ids") or [])[:8]
+            if item is not None
+        ]
+        visible_player_slugs = [
+            cls._player_slug_key(item)
+            for item in list(thread.get("visible_player_slugs") or [])[:8]
+            if cls._player_slug_key(item)
+        ]
+        aware_npc_slugs = [
+            str(item or "").strip()
+            for item in list(thread.get("aware_npc_slugs") or [])[:12]
+            if str(item or "").strip()
+        ]
+        location_key = str(thread.get("location_key") or "").strip()[:160]
+        if scope not in {"public", "private", "limited", "local"}:
+            if visible_player_slugs:
+                scope = "private" if len(visible_player_slugs) <= 1 else "limited"
+            elif location_key:
+                scope = "local"
+            else:
+                scope = "public"
+        return scope, visible_actor_ids, visible_player_slugs, aware_npc_slugs, location_key
+
+    @classmethod
+    def _plot_thread_visible_to_viewer(
+        cls,
+        thread: dict[str, object],
+        *,
+        viewer_actor_id: str | None = None,
+        viewer_slug: str | None = None,
+        viewer_location_key: str | None = None,
+    ) -> bool:
+        scope, visible_actor_ids, visible_player_slugs, _aware, location_key = (
+            cls._plot_thread_visibility_descriptor(thread)
+        )
+        if scope == "public":
+            return True
+        viewer_slug_key = cls._player_slug_key(viewer_slug) if viewer_slug else ""
+        if scope in {"private", "limited"}:
+            if viewer_actor_id is not None and str(viewer_actor_id) in [str(x) for x in visible_actor_ids]:
+                return True
+            if viewer_slug_key and viewer_slug_key in visible_player_slugs:
+                return True
+            player_slugs = [
+                cls._player_slug_key(item)
+                for item in list(thread.get("player_slugs") or [])
+                if cls._player_slug_key(item)
+            ]
+            if viewer_slug_key and viewer_slug_key in player_slugs:
+                return True
+            return False
+        if scope == "local":
+            if not location_key:
+                return True
+            viewer_location_norm = cls._normalize_location_key(viewer_location_key)
+            return viewer_location_norm == cls._normalize_location_key(location_key) if viewer_location_norm else False
+        return True
+
+    @classmethod
+    def _plot_hints_for_viewer(
+        cls,
+        campaign_state: dict[str, object],
+        *,
+        viewer_actor_id: str | None = None,
+        viewer_slug: str | None = None,
+        viewer_location_key: str | None = None,
+        limit: int = 6,
+    ) -> list[dict[str, object]]:
+        threads = cls._plot_threads_from_state(campaign_state)
+        out: list[dict[str, object]] = []
+        for thread in threads.values():
+            if str(thread.get("status")) != "active":
+                continue
+            hint = str(thread.get("hint") or "").strip()
+            if not hint:
+                continue
+            if not cls._plot_thread_visible_to_viewer(
+                thread,
+                viewer_actor_id=viewer_actor_id,
+                viewer_slug=viewer_slug,
+                viewer_location_key=viewer_location_key,
+            ):
+                continue
+            out.append(
+                {
+                    "thread": thread.get("thread"),
+                    "hint": hint,
+                }
+            )
+            if len(out) >= max(1, int(limit)):
+                break
+        return out
+
+    @classmethod
+    def _chapter_slug_key(cls, value: object) -> str:
+        text = re.sub(r"\s+", " ", str(value or "").strip().lower())
+        if not text:
+            return ""
+        return re.sub(r"[^a-z0-9]+", "-", text).strip("-")[:80]
+
+    @classmethod
+    def _chapter_plan_from_state(
+        cls, campaign_state: dict[str, object]
+    ) -> dict[str, dict[str, object]]:
+        raw = (
+            campaign_state.get(cls.CHAPTER_PLAN_STATE_KEY)
+            if isinstance(campaign_state, dict)
+            else {}
+        )
+        if not isinstance(raw, dict):
+            raw = {}
+        chapters: dict[str, dict[str, object]] = {}
+        for raw_slug, raw_entry in raw.items():
+            if not isinstance(raw_entry, dict):
+                continue
+            slug = cls._chapter_slug_key(raw_entry.get("slug") or raw_slug)
+            if not slug:
+                continue
+            scenes_raw = raw_entry.get("scenes")
+            if not isinstance(scenes_raw, list):
+                scenes_raw = []
+            scenes = []
+            for scene in scenes_raw[:20]:
+                scene_slug = cls._chapter_slug_key(scene)
+                if scene_slug:
+                    scenes.append(scene_slug)
+            current_scene = cls._chapter_slug_key(raw_entry.get("current_scene"))
+            if not current_scene and scenes:
+                current_scene = scenes[0]
+            status = str(raw_entry.get("status") or "active").strip().lower()
+            if status not in {"active", "resolved"}:
+                status = "active"
+            chapters[slug] = {
+                "slug": slug,
+                "title": " ".join(str(raw_entry.get("title") or slug).strip().split())[:120],
+                "summary": str(raw_entry.get("summary") or "").strip()[:260],
+                "scenes": scenes,
+                "current_scene": current_scene,
+                "status": status,
+                "resolution": str(raw_entry.get("resolution") or "").strip()[:260],
+                "created_turn": cls._coerce_non_negative_int(
+                    raw_entry.get("created_turn", 0), default=0
+                ),
+                "updated_turn": cls._coerce_non_negative_int(
+                    raw_entry.get("updated_turn", 0), default=0
+                ),
+            }
+        return chapters
+
+    @classmethod
+    def _chapters_for_prompt(
+        cls,
+        campaign_state: dict[str, object],
+        *,
+        active_only: bool = True,
+        limit: int = 8,
+    ) -> list[dict[str, object]]:
+        chapters = cls._chapter_plan_from_state(campaign_state)
+        rows = list(chapters.values())
+        if active_only:
+            rows = [row for row in rows if str(row.get("status")) == "active"]
+        rows.sort(
+            key=lambda row: (
+                0 if str(row.get("status")) == "active" else 1,
+                -cls._coerce_non_negative_int(row.get("updated_turn", 0), default=0),
+                str(row.get("slug") or ""),
+            )
+        )
+        out = []
+        for row in rows[: max(1, int(limit or 8))]:
+            out.append(
+                {
+                    "slug": row.get("slug"),
+                    "title": row.get("title"),
+                    "summary": row.get("summary"),
+                    "current_scene": row.get("current_scene"),
+                    "scenes": list(row.get("scenes") or []),
+                    "status": row.get("status"),
+                    "resolution": row.get("resolution"),
+                }
+            )
+        return out
+
+    @classmethod
+    def _consequence_id_key(cls, value: object) -> str:
+        text = re.sub(r"\s+", " ", str(value or "").strip().lower())
+        if not text:
+            return ""
+        return re.sub(r"[^a-z0-9]+", "-", text).strip("-")[:90]
+
+    @classmethod
+    def _consequences_from_state(
+        cls, campaign_state: dict[str, object]
+    ) -> dict[str, dict[str, object]]:
+        raw = (
+            campaign_state.get(cls.CONSEQUENCE_STATE_KEY)
+            if isinstance(campaign_state, dict)
+            else {}
+        )
+        if not isinstance(raw, dict):
+            raw = {}
+        out: dict[str, dict[str, object]] = {}
+        for raw_key, raw_entry in raw.items():
+            if not isinstance(raw_entry, dict):
+                continue
+            cid = cls._consequence_id_key(raw_entry.get("id") or raw_key)
+            if not cid:
+                continue
+            status = str(raw_entry.get("status") or "active").strip().lower()
+            if status not in {"active", "resolved"}:
+                status = "active"
+            expires_at_turn = cls._coerce_non_negative_int(
+                raw_entry.get("expires_at_turn", 0), default=0
+            )
+            out[cid] = {
+                "id": cid,
+                "trigger": str(raw_entry.get("trigger") or "").strip()[:240],
+                "consequence": str(raw_entry.get("consequence") or "").strip()[:300],
+                "severity": str(raw_entry.get("severity") or "low").strip().lower()[:24],
+                "status": status,
+                "created_turn": cls._coerce_non_negative_int(
+                    raw_entry.get("created_turn", 0), default=0
+                ),
+                "updated_turn": cls._coerce_non_negative_int(
+                    raw_entry.get("updated_turn", 0), default=0
+                ),
+                "expires_at_turn": expires_at_turn,
+                "resolution": str(raw_entry.get("resolution") or "").strip()[:260],
+            }
+        return out
+
+    @classmethod
+    def _consequences_for_prompt(
+        cls,
+        campaign_state: dict[str, object],
+        *,
+        current_turn: int = 0,
+        limit: int = 12,
+    ) -> list[dict[str, object]]:
+        rows = list(cls._consequences_from_state(campaign_state).values())
+        active_rows = []
+        turn_now = max(0, int(current_turn or 0))
+        for row in rows:
+            if str(row.get("status")) != "active":
+                continue
+            expires_at_turn = cls._coerce_non_negative_int(
+                row.get("expires_at_turn", 0), default=0
+            )
+            if expires_at_turn > 0 and turn_now > 0 and expires_at_turn < turn_now:
+                continue
+            active_rows.append(row)
+        active_rows.sort(
+            key=lambda row: (
+                {"critical": 0, "high": 1, "moderate": 2, "low": 3}.get(
+                    str(row.get("severity") or "low"), 4
+                ),
+                cls._coerce_non_negative_int(row.get("expires_at_turn", 0), default=0)
+                if cls._coerce_non_negative_int(row.get("expires_at_turn", 0), default=0) > 0
+                else 10**9,
+                -cls._coerce_non_negative_int(row.get("updated_turn", 0), default=0),
+            )
+        )
+        out = []
+        for row in active_rows[: max(1, int(limit or 12))]:
+            out.append(
+                {
+                    "id": row.get("id"),
+                    "trigger": row.get("trigger"),
+                    "consequence": row.get("consequence"),
+                    "severity": row.get("severity"),
+                    "expires_at_turn": row.get("expires_at_turn"),
+                }
+            )
+        return out
+
+    @classmethod
+    def _apply_plot_plan_tool(
+        cls,
+        campaign_state: dict[str, object],
+        payload: dict[str, object],
+        *,
+        current_turn: int = 0,
+    ) -> dict[str, object]:
+        threads = cls._plot_threads_from_state(campaign_state)
+        raw_plans = payload.get("plans")
+        if isinstance(raw_plans, dict):
+            raw_plans = [raw_plans]
+        if not isinstance(raw_plans, list):
+            raw_plans = []
+        updated = 0
+        removed = 0
+        for raw_plan in raw_plans[:12]:
+            if not isinstance(raw_plan, dict):
+                continue
+            thread_key = cls._plot_thread_key(
+                raw_plan.get("thread") or raw_plan.get("slug")
+            )
+            if not thread_key:
+                continue
+            delete_requested = bool(
+                raw_plan.get("remove")
+                or raw_plan.get("delete")
+                or raw_plan.get("_delete")
+            )
+            if delete_requested:
+                if thread_key in threads:
+                    threads.pop(thread_key, None)
+                    removed += 1
+                continue
+            row = dict(
+                threads.get(
+                    thread_key,
+                    {
+                        "thread": thread_key,
+                        "setup": "",
+                        "intended_payoff": "",
+                        "target_turns": 8,
+                        "dependencies": [],
+                        "player_slugs": [],
+                        "npc_slugs": [],
+                        "visibility": "",
+                        "visible_player_slugs": [],
+                        "visible_actor_ids": [],
+                        "aware_npc_slugs": [],
+                        "location_key": "",
+                        "hint": "",
+                        "status": "active",
+                        "resolution": "",
+                        "created_turn": max(0, int(current_turn or 0)),
+                        "updated_turn": max(0, int(current_turn or 0)),
+                    },
+                )
+            )
+            for field in ("setup", "intended_payoff", "resolution"):
+                if field in raw_plan and raw_plan.get(field) is not None:
+                    row[field] = " ".join(
+                        str(raw_plan.get(field) or "").strip().split()
+                    )[:260]
+            if "target_turns" in raw_plan:
+                target_turns = cls._coerce_non_negative_int(
+                    raw_plan.get("target_turns", row.get("target_turns", 8)), default=8
+                )
+                row["target_turns"] = min(250, max(1, target_turns))
+            raw_deps = raw_plan.get("dependencies")
+            if isinstance(raw_deps, list):
+                dep_clean = []
+                for dep in raw_deps[: cls.MAX_PLOT_DEPENDENCIES]:
+                    dep_text = " ".join(str(dep or "").strip().split())[:120]
+                    if dep_text:
+                        dep_clean.append(dep_text)
+                row["dependencies"] = dep_clean
+            if "visibility" in raw_plan:
+                visibility = str(raw_plan.get("visibility") or "").strip().lower()
+                if visibility in {"public", "private", "limited", "local"}:
+                    row["visibility"] = visibility
+            if "player_slugs" in raw_plan:
+                raw_player_slugs = raw_plan.get("player_slugs")
+                if isinstance(raw_player_slugs, str):
+                    raw_player_slugs = [raw_player_slugs]
+                cleaned_player_slugs: list[str] = []
+                seen_player_slugs: set[str] = set()
+                if isinstance(raw_player_slugs, list):
+                    for item in raw_player_slugs[:8]:
+                        slug = cls._player_slug_key(item)
+                        if not slug or slug in seen_player_slugs:
+                            continue
+                        seen_player_slugs.add(slug)
+                        cleaned_player_slugs.append(slug)
+                row["player_slugs"] = cleaned_player_slugs
+            if "visible_player_slugs" in raw_plan:
+                raw_visible_player_slugs = raw_plan.get("visible_player_slugs")
+                if isinstance(raw_visible_player_slugs, str):
+                    raw_visible_player_slugs = [raw_visible_player_slugs]
+                cleaned_visible_player_slugs: list[str] = []
+                seen_visible_player_slugs: set[str] = set()
+                if isinstance(raw_visible_player_slugs, list):
+                    for item in raw_visible_player_slugs[:8]:
+                        slug = cls._player_slug_key(item)
+                        if not slug or slug in seen_visible_player_slugs:
+                            continue
+                        seen_visible_player_slugs.add(slug)
+                        cleaned_visible_player_slugs.append(slug)
+                row["visible_player_slugs"] = cleaned_visible_player_slugs
+            if "npc_slugs" in raw_plan:
+                raw_npc_slugs = raw_plan.get("npc_slugs")
+                if isinstance(raw_npc_slugs, str):
+                    raw_npc_slugs = [raw_npc_slugs]
+                cleaned_npc_slugs: list[str] = []
+                seen_npc_slugs: set[str] = set()
+                if isinstance(raw_npc_slugs, list):
+                    for item in raw_npc_slugs[:12]:
+                        slug = str(item or "").strip()
+                        if not slug or slug in seen_npc_slugs:
+                            continue
+                        seen_npc_slugs.add(slug)
+                        cleaned_npc_slugs.append(slug)
+                row["npc_slugs"] = cleaned_npc_slugs
+            if "aware_npc_slugs" in raw_plan:
+                raw_aware_npc_slugs = raw_plan.get("aware_npc_slugs")
+                if isinstance(raw_aware_npc_slugs, str):
+                    raw_aware_npc_slugs = [raw_aware_npc_slugs]
+                cleaned_aware_npc_slugs: list[str] = []
+                seen_aware_npc_slugs: set[str] = set()
+                if isinstance(raw_aware_npc_slugs, list):
+                    for item in raw_aware_npc_slugs[:12]:
+                        slug = str(item or "").strip()
+                        if not slug or slug in seen_aware_npc_slugs:
+                            continue
+                        seen_aware_npc_slugs.add(slug)
+                        cleaned_aware_npc_slugs.append(slug)
+                row["aware_npc_slugs"] = cleaned_aware_npc_slugs
+            if "location_key" in raw_plan:
+                row["location_key"] = str(raw_plan.get("location_key") or "").strip()[:160]
+            if "hint" in raw_plan:
+                row["hint"] = " ".join(str(raw_plan.get("hint") or "").strip().split())[:220]
+            status = str(raw_plan.get("status") or row.get("status") or "active").strip().lower()
+            if raw_plan.get("resolve"):
