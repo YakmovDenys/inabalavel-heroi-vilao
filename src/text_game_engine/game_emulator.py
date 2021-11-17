@@ -16976,3 +16976,548 @@ class GameEmulator:
                 row["hint"] = " ".join(str(raw_plan.get("hint") or "").strip().split())[:220]
             status = str(raw_plan.get("status") or row.get("status") or "active").strip().lower()
             if raw_plan.get("resolve"):
+                status = "resolved"
+            if status not in {"active", "resolved"}:
+                status = "active"
+            row["status"] = status
+            if row.get("status") == "resolved" and not row.get("resolution"):
+                row["resolution"] = "resolved"
+            if row.get("status") != "resolved":
+                row["resolution"] = str(row.get("resolution") or "")[:260]
+            row["updated_turn"] = max(0, int(current_turn or 0))
+            if cls._coerce_non_negative_int(row.get("created_turn", 0), default=0) <= 0:
+                row["created_turn"] = max(0, int(current_turn or 0))
+            threads[thread_key] = row
+            updated += 1
+        if len(threads) > cls.MAX_PLOT_THREADS:
+            ranked = sorted(
+                threads.items(),
+                key=lambda kv: (
+                    0 if str(kv[1].get("status")) == "active" else 1,
+                    -cls._coerce_non_negative_int(kv[1].get("updated_turn", 0), default=0),
+                    kv[0],
+                ),
+            )
+            threads = dict(ranked[: cls.MAX_PLOT_THREADS])
+        campaign_state[cls.PLOT_THREADS_STATE_KEY] = threads
+        active_threads = [
+            row
+            for row in cls._plot_threads_for_prompt(campaign_state, limit=12)
+            if str(row.get("status")) == "active"
+        ]
+        return {
+            "updated": updated,
+            "removed": removed,
+            "total": len(threads),
+            "active": active_threads,
+        }
+
+    @classmethod
+    def _apply_chapter_plan_tool(
+        cls,
+        campaign_state: dict[str, object],
+        payload: dict[str, object],
+        *,
+        current_turn: int = 0,
+        on_rails: bool = False,
+    ) -> dict[str, object]:
+        if on_rails:
+            return {"updated": 0, "ignored": True, "reason": "on_rails_enabled"}
+        chapters = cls._chapter_plan_from_state(campaign_state)
+        action = str(payload.get("action") or "create").strip().lower()
+        changed = 0
+
+        def _resolve_slug() -> str:
+            chapter_ref = payload.get("chapter")
+            if isinstance(chapter_ref, dict):
+                return cls._chapter_slug_key(
+                    chapter_ref.get("slug") or chapter_ref.get("title")
+                )
+            return cls._chapter_slug_key(payload.get("chapter") or payload.get("slug"))
+
+        slug = _resolve_slug()
+        chapter_payload = payload.get("chapter")
+        if isinstance(chapter_payload, dict):
+            if not slug:
+                slug = cls._chapter_slug_key(
+                    chapter_payload.get("slug") or chapter_payload.get("title")
+                )
+        if action in {"create", "update"}:
+            if not slug:
+                return {"updated": 0, "ignored": True, "reason": "missing_slug"}
+            row = dict(
+                chapters.get(
+                    slug,
+                    {
+                        "slug": slug,
+                        "title": slug,
+                        "summary": "",
+                        "scenes": [],
+                        "current_scene": "",
+                        "status": "active",
+                        "resolution": "",
+                        "created_turn": max(0, int(current_turn or 0)),
+                        "updated_turn": max(0, int(current_turn or 0)),
+                    },
+                )
+            )
+            if isinstance(chapter_payload, dict):
+                if chapter_payload.get("title") is not None:
+                    row["title"] = " ".join(
+                        str(chapter_payload.get("title") or "").strip().split()
+                    )[:120] or row.get("title") or slug
+                if chapter_payload.get("summary") is not None:
+                    row["summary"] = str(chapter_payload.get("summary") or "").strip()[:260]
+                scenes_raw = chapter_payload.get("scenes")
+                if isinstance(scenes_raw, list):
+                    scenes = []
+                    for scene in scenes_raw[:20]:
+                        scene_slug = cls._chapter_slug_key(scene)
+                        if scene_slug:
+                            scenes.append(scene_slug)
+                    row["scenes"] = scenes
+                if chapter_payload.get("current_scene") is not None:
+                    row["current_scene"] = cls._chapter_slug_key(
+                        chapter_payload.get("current_scene")
+                    )
+                if chapter_payload.get("active") is not None:
+                    row["status"] = (
+                        "active" if bool(chapter_payload.get("active")) else "resolved"
+                    )
+            if not row.get("current_scene") and row.get("scenes"):
+                row["current_scene"] = row["scenes"][0]
+            row["updated_turn"] = max(0, int(current_turn or 0))
+            if cls._coerce_non_negative_int(row.get("created_turn", 0), default=0) <= 0:
+                row["created_turn"] = max(0, int(current_turn or 0))
+            chapters[slug] = row
+            changed += 1
+        elif action == "advance_scene":
+            if not slug or slug not in chapters:
+                return {"updated": 0, "ignored": True, "reason": "chapter_not_found"}
+            row = dict(chapters.get(slug) or {})
+            to_scene = cls._chapter_slug_key(
+                payload.get("to_scene") or payload.get("scene")
+            )
+            scenes = list(row.get("scenes") or [])
+            if to_scene:
+                if to_scene not in scenes:
+                    scenes.append(to_scene)
+                row["current_scene"] = to_scene
+            elif scenes:
+                current = cls._chapter_slug_key(row.get("current_scene"))
+                try:
+                    idx = scenes.index(current)
+                except ValueError:
+                    idx = -1
+                next_idx = min(len(scenes) - 1, idx + 1)
+                row["current_scene"] = scenes[next_idx]
+            row["scenes"] = scenes[:20]
+            row["status"] = "active"
+            row["updated_turn"] = max(0, int(current_turn or 0))
+            chapters[slug] = row
+            changed += 1
+        elif action in {"resolve", "close"}:
+            if not slug or slug not in chapters:
+                return {"updated": 0, "ignored": True, "reason": "chapter_not_found"}
+            row = dict(chapters.get(slug) or {})
+            row["status"] = "resolved"
+            row["resolution"] = " ".join(
+                str(payload.get("resolution") or row.get("resolution") or "").split()
+            )[:260]
+            row["updated_turn"] = max(0, int(current_turn or 0))
+            chapters[slug] = row
+            changed += 1
+        if len(chapters) > cls.MAX_OFFRAILS_CHAPTERS:
+            ranked = sorted(
+                chapters.items(),
+                key=lambda kv: (
+                    0 if str(kv[1].get("status")) == "active" else 1,
+                    -cls._coerce_non_negative_int(kv[1].get("updated_turn", 0), default=0),
+                    kv[0],
+                ),
+            )
+            chapters = dict(ranked[: cls.MAX_OFFRAILS_CHAPTERS])
+        campaign_state[cls.CHAPTER_PLAN_STATE_KEY] = chapters
+        active_chapters = cls._chapters_for_prompt(
+            campaign_state, active_only=True, limit=10
+        )
+        return {
+            "updated": changed,
+            "ignored": False,
+            "total": len(chapters),
+            "active": active_chapters,
+        }
+
+    @classmethod
+    def _apply_consequence_log_tool(
+        cls,
+        campaign_state: dict[str, object],
+        payload: dict[str, object],
+        *,
+        current_turn: int = 0,
+    ) -> dict[str, object]:
+        rows = cls._consequences_from_state(campaign_state)
+        turn_now = max(0, int(current_turn or 0))
+        added = 0
+        updated = 0
+        resolved = 0
+        removed = 0
+
+        def _iter_entries(value: object) -> list[dict[str, object]]:
+            if isinstance(value, dict):
+                return [value]
+            if isinstance(value, list):
+                return [entry for entry in value if isinstance(entry, dict)]
+            return []
+
+        for entry in _iter_entries(payload.get("add")):
+            trigger = " ".join(str(entry.get("trigger") or "").strip().split())[:240]
+            consequence = " ".join(
+                str(entry.get("consequence") or "").strip().split()
+            )[:300]
+            if not trigger or not consequence:
+                continue
+            cid = cls._consequence_id_key(
+                entry.get("id")
+                or entry.get("slug")
+                or trigger[:60]
+            )
+            if not cid:
+                continue
+            severity = str(entry.get("severity") or "low").strip().lower()
+            if severity not in {"low", "moderate", "high", "critical"}:
+                severity = "low"
+            expires_turns = cls._coerce_non_negative_int(
+                entry.get("expires_turns", 0), default=0
+            )
+            expires_at_turn = (turn_now + expires_turns) if expires_turns > 0 else 0
+            row = dict(rows.get(cid) or {})
+            is_new = not bool(row)
+            row.update(
+                {
+                    "id": cid,
+                    "trigger": trigger,
+                    "consequence": consequence,
+                    "severity": severity,
+                    "status": "active",
+                    "updated_turn": turn_now,
+                    "expires_at_turn": expires_at_turn,
+                    "resolution": str(row.get("resolution") or "")[:260],
+                }
+            )
+            if is_new:
+                row["created_turn"] = turn_now
+                added += 1
+            else:
+                updated += 1
+            rows[cid] = row
+        for entry in _iter_entries(payload.get("resolve")):
+            cid = cls._consequence_id_key(
+                entry.get("id") or entry.get("slug") or entry.get("trigger")
+            )
+            if not cid or cid not in rows:
+                continue
+            row = dict(rows.get(cid) or {})
+            row["status"] = "resolved"
+            row["updated_turn"] = turn_now
+            row["resolution"] = " ".join(
+                str(entry.get("resolution") or row.get("resolution") or "resolved")
+                .strip()
+                .split()
+            )[:260]
+            rows[cid] = row
+            resolved += 1
+        remove_keys = payload.get("remove")
+        if isinstance(remove_keys, list):
+            for raw_key in remove_keys:
+                cid = cls._consequence_id_key(raw_key)
+                if cid and cid in rows:
+                    rows.pop(cid, None)
+                    removed += 1
+        for cid, row in list(rows.items()):
+            expires_at_turn = cls._coerce_non_negative_int(
+                row.get("expires_at_turn", 0), default=0
+            )
+            if (
+                expires_at_turn > 0
+                and turn_now > 0
+                and turn_now > expires_at_turn
+                and str(row.get("status")) == "active"
+            ):
+                rows.pop(cid, None)
+                removed += 1
+        if len(rows) > cls.MAX_CONSEQUENCES:
+            ranked = sorted(
+                rows.items(),
+                key=lambda kv: (
+                    0 if str(kv[1].get("status")) == "active" else 1,
+                    -cls._coerce_non_negative_int(kv[1].get("updated_turn", 0), default=0),
+                    kv[0],
+                ),
+            )
+            rows = dict(ranked[: cls.MAX_CONSEQUENCES])
+        campaign_state[cls.CONSEQUENCE_STATE_KEY] = rows
+        active = cls._consequences_for_prompt(
+            campaign_state, current_turn=turn_now, limit=12
+        )
+        return {
+            "added": added,
+            "updated": updated,
+            "resolved": resolved,
+            "removed": removed,
+            "total": len(rows),
+            "active": active,
+        }
+
+    @classmethod
+    def _auto_resolve_stale_plot_threads(
+        cls,
+        campaign_state: dict[str, object],
+        pruned_keys: list[str],
+    ) -> int:
+        threads = cls._plot_threads_from_state(campaign_state)
+        if not threads:
+            return 0
+        pruned_slugs = set()
+        for key in pruned_keys:
+            slug = cls._plot_thread_key(key)
+            if slug:
+                pruned_slugs.add(slug)
+        if not pruned_slugs:
+            return 0
+        resolved_count = 0
+        for thread_key, thread in threads.items():
+            if str(thread.get("status")) != "active":
+                continue
+            if thread_key in pruned_slugs:
+                thread["status"] = "resolved"
+                if not thread.get("resolution"):
+                    thread["resolution"] = "auto-resolved: state key pruned"
+                resolved_count += 1
+        if resolved_count > 0:
+            campaign_state[cls.PLOT_THREADS_STATE_KEY] = threads
+        return resolved_count
+
+    # ------------------------------------------------------------------
+    # Calendar event notifications
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def _calendar_event_key(cls, event: dict[str, object]) -> str:
+        name = str(event.get("name", "")).strip().lower()
+        slug = re.sub(r"[^a-z0-9]+", "-", name).strip("-")[:80] or "event"
+        fire_day = cls._coerce_non_negative_int(event.get("fire_day", 1), default=1) or 1
+        fire_hour = min(23, max(0, cls._coerce_non_negative_int(event.get("fire_hour", 23), default=23)))
+        return f"{slug}:{fire_day}:{fire_hour}"
+
+    @classmethod
+    def _calendar_player_aliases_from_registry_entry(
+        cls,
+        entry: dict[str, object],
+    ) -> set[str]:
+        aliases: set[str] = set()
+
+        def _add(raw: object) -> None:
+            text = " ".join(str(raw or "").strip().lower().split())
+            if text:
+                aliases.add(text[:160])
+
+        actor_id = entry.get("actor_id") or entry.get("user_id")
+        if actor_id is not None:
+            _add(actor_id)
+        name = str(entry.get("name") or "").strip()
+        slug = str(entry.get("slug") or "").strip()
+        if name:
+            _add(name)
+        if slug:
+            _add(slug)
+        if name:
+            normalized_name = cls._player_slug_key(name)
+            if normalized_name:
+                _add(normalized_name)
+        return aliases
+
+    def _calendar_event_notification_summary(
+        self,
+        notification: dict[str, object],
+    ) -> str:
+        name = str(notification.get("name") or "Unknown event").strip()
+        fire_day = self._coerce_non_negative_int(notification.get("fire_day", 1), default=1) or 1
+        fire_hour = min(23, max(0, self._coerce_non_negative_int(notification.get("fire_hour", 23), default=23)))
+        status = str(notification.get("status") or "fired").strip().lower()
+        description = " ".join(str(notification.get("description") or "").split())
+        if status == "overdue":
+            lead = f"Calendar event overdue: {name} (was due Day {fire_day}, {fire_hour:02d}:00)."
+        else:
+            lead = f"Calendar event fired: {name} (Day {fire_day}, {fire_hour:02d}:00)."
+        if description:
+            return self._trim_text(f"{lead} {description}", 280)
+        return lead
+
+    def _calendar_event_scope(self, campaign_id: str, event: object) -> str:
+        return "global" if not self._resolve_calendar_target_user_ids(campaign_id, event) else "player"
+
+    def _calendar_event_notification_targets(
+        self,
+        campaign_id: str,
+        event: object,
+    ) -> list[str]:
+        explicit_targets = self._resolve_calendar_target_user_ids(campaign_id, event)
+        if explicit_targets:
+            return [str(t) for t in explicit_targets]
+        with self._session_factory() as session:
+            from text_game_engine.persistence.sqlalchemy.models import Player
+            return [
+                str(row.actor_id)
+                for row in session.query(Player).filter_by(campaign_id=str(campaign_id)).all()
+                if getattr(row, "actor_id", None) is not None
+            ]
+
+    @staticmethod
+    def _calendar_fix_ampm(fire_hour: int, description: str) -> int:
+        """Fix AM/PM mismatch — e.g. LLM outputs fire_hour=7 for '7pm'."""
+        if not description:
+            return fire_hour
+        text = description.lower()
+        for m in re.finditer(r"\b(\d{1,2})(?:\s*:\s*\d{2})?\s*(am|pm)\b", text):
+            desc_hour = int(m.group(1))
+            ampm = m.group(2)
+            if desc_hour < 1 or desc_hour > 12:
+                continue
+            if ampm == "pm":
+                expected_24h = desc_hour if desc_hour == 12 else desc_hour + 12
+            else:
+                expected_24h = 0 if desc_hour == 12 else desc_hour
+            if fire_hour == desc_hour and fire_hour != expected_24h:
+                fire_hour = expected_24h
+                break
+        return fire_hour
+
+    @staticmethod
+    def _calendar_fix_relative_day(fire_day: int, description: str, current_day: int) -> int:
+        """Fix off-by-one when description says 'tomorrow' but fire_day == today."""
+        if not description:
+            return fire_day
+        text = description.lower()
+        if re.search(r"\btomorrow\b", text):
+            expected = current_day + 1
+            if fire_day == current_day:
+                return expected
+        elif re.search(r"\btoday\b", text):
+            if fire_day > current_day:
+                return current_day
+        return fire_day
+
+    @classmethod
+    def _calendar_should_prune_stale_event(
+        cls,
+        event: dict[str, object],
+        *,
+        hours_remaining: int,
+    ) -> bool:
+        if not isinstance(event, dict):
+            return False
+        if cls._calendar_event_is_recurring(event):
+            return False
+        if hours_remaining >= 0:
+            return False
+        overdue_hours = abs(int(hours_remaining))
+        fired_notice_key = str(event.get("fired_notice_key") or "").strip()
+        if overdue_hours >= 24:
+            return True
+        if fired_notice_key and overdue_hours >= 6:
+            return True
+        return False
+
+    def _calendar_collect_fired_events(
+        self,
+        campaign_id: str,
+        campaign_state: dict[str, object],
+        *,
+        from_time: dict[str, int],
+        to_time: dict[str, int],
+    ) -> list[dict[str, object]]:
+        if not isinstance(campaign_state, dict):
+            return []
+        raw_calendar = campaign_state.get("calendar")
+        if not isinstance(raw_calendar, list) or not raw_calendar:
+            return []
+        current_day = self._coerce_non_negative_int(to_time.get("day", 1), default=1) or 1
+        current_hour = min(23, max(0, self._coerce_non_negative_int(to_time.get("hour", 8), default=8)))
+        # Compute absolute minutes if _game_time_to_total_minutes is available
+        if hasattr(self, "_game_time_to_total_minutes"):
+            from_abs = self._game_time_to_total_minutes(from_time)
+            to_abs = self._game_time_to_total_minutes(to_time)
+        else:
+            from_abs = (((max(1, from_time.get("day", 1)) - 1) * 24) + from_time.get("hour", 0)) * 60
+            to_abs = (((max(1, current_day) - 1) * 24) + current_hour) * 60
+        if to_abs <= 0:
+            return []
+        notifications: list[dict[str, object]] = []
+        changed = False
+        for raw_event in raw_calendar:
+            if not isinstance(raw_event, dict):
+                continue
+            normalized = self._calendar_normalize_event(
+                raw_event,
+                current_day=current_day,
+                current_hour=current_hour,
+            )
+            if normalized is None:
+                continue
+            event_key = self._calendar_event_key(normalized)
+            if raw_event.get("fired_notice_key") == event_key:
+                continue
+            fire_day = self._coerce_non_negative_int(normalized.get("fire_day", current_day), default=current_day)
+            fire_hour = min(23, max(0, self._coerce_non_negative_int(normalized.get("fire_hour", 23), default=23)))
+            due_abs = (((max(1, fire_day) - 1) * 24) + fire_hour) * 60
+            if due_abs > to_abs:
+                continue
+            if due_abs > from_abs:
+                status = "fired"
+            else:
+                status = "overdue"
+            raw_event["fired_notice_key"] = event_key
+            raw_event["fired_notice_day"] = current_day
+            raw_event["fired_notice_hour"] = current_hour
+            changed = True
+            notifications.append(
+                {
+                    "name": str(normalized.get("name") or "Unknown event"),
+                    "description": str(normalized.get("description") or "").strip(),
+                    "fire_day": fire_day,
+                    "fire_hour": fire_hour,
+                    "status": status,
+                    "scope": self._calendar_event_scope(campaign_id, raw_event),
+                    "target_actor_ids": self._calendar_event_notification_targets(campaign_id, raw_event),
+                }
+            )
+        if changed:
+            campaign_state["calendar"] = raw_calendar
+        return notifications
+
+    async def _send_calendar_event_notifications(
+        self,
+        *,
+        campaign_id: str,
+        campaign_name: str,
+        notifications: list[dict[str, object]],
+    ) -> None:
+        """Send calendar event notifications via the notification port.
+
+        The actual delivery mechanism (Discord DMs, etc.) is handled by the
+        NotificationPort adapter.
+        """
+        if not notifications or self._notification_port is None:
+            return
+        for notification in notifications:
+            summary = self._calendar_event_notification_summary(notification)
+            scope = str(notification.get("scope") or "global").strip().lower()
+            target_actor_ids = [
+                str(aid)
+                for aid in (notification.get("target_actor_ids") or [])
+                if aid is not None
+            ]
+            if scope == "global":
+                try:
+                    await self._notification_port.send_channel_message(
