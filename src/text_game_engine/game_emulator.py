@@ -17521,3 +17521,549 @@ class GameEmulator:
             if scope == "global":
                 try:
                     await self._notification_port.send_channel_message(
+                        campaign_id=campaign_id,
+                        message=f"**[Calendar Event]** {summary}",
+                    )
+                except Exception:
+                    self._game_log(
+                        "CALENDAR NOTIFY FAIL",
+                        f"Failed to send calendar notice to main channel for campaign {campaign_id}",
+                    )
+            dm_targets = self._recent_private_dm_notification_targets(
+                campaign_id,
+                candidate_actor_ids=target_actor_ids,
+            )
+            if not dm_targets:
+                continue
+            dm_message = (
+                f"**[Calendar Event Notice]** `{campaign_name}`\n"
+                f"{summary}"
+            )
+            for actor_id in dm_targets:
+                try:
+                    await self._notification_port.send_dm(actor_id=actor_id, message=dm_message)
+                except Exception:
+                    self._game_log(
+                        "CALENDAR DM FAIL",
+                        f"Failed to send calendar DM notice to actor {actor_id}",
+                    )
+
+    async def _send_private_dm_time_jump_notifications(
+        self,
+        *,
+        campaign_id: str,
+        campaign_name: str,
+        recipient_actor_ids: list[str],
+        from_time: dict[str, int],
+        to_time: dict[str, int],
+        delta_minutes: int,
+        event_summary: str,
+    ) -> None:
+        """Notify DM-engaged players about in-world time jumps."""
+        if not recipient_actor_ids or self._notification_port is None:
+            return
+        to_snapshot = self._extract_game_time_snapshot({"game_time": to_time})
+        if hasattr(self, "_format_game_time_label"):
+            to_label = self._format_game_time_label(to_snapshot)
+        else:
+            to_label = f"Day {to_snapshot.get('day', '?')}, {to_snapshot.get('hour', '?'):02d}:00"
+        for actor_id in recipient_actor_ids:
+            try:
+                message = (
+                    f"**[Time Jump Notice]** `{campaign_name}` advanced by about "
+                    f"{delta_minutes} in-world minutes.\n"
+                    f"To: {to_label}\n"
+                    f"Cause: {event_summary}"
+                )
+                await self._notification_port.send_dm(actor_id=actor_id, message=message)
+            except Exception:
+                self._game_log(
+                    "TIME JUMP DM FAIL",
+                    f"Failed to send DM time-jump notification to actor {actor_id}",
+                )
+
+    # ------------------------------------------------------------------
+    # Turn deletion
+    # ------------------------------------------------------------------
+
+    def execute_delete_turn(
+        self,
+        campaign_id: str,
+        target_external_message_id: str,
+        *,
+        session_id: str | None = None,
+        delete_actor_id: str | None = None,
+        player_only: bool = False,
+    ) -> dict[str, object]:
+        with self._session_factory() as session:
+            from text_game_engine.persistence.sqlalchemy.models import Campaign, Player, Turn, Snapshot
+            target_turn = (
+                session.query(Turn)
+                .filter_by(
+                    campaign_id=str(campaign_id),
+                    external_message_id=str(target_external_message_id),
+                )
+                .first()
+            )
+            if target_turn is None:
+                return {"status": "not-found"}
+            if player_only and delete_actor_id is not None:
+                if str(getattr(target_turn, "actor_id", "") or "") != str(delete_actor_id):
+                    return {"status": "forbidden"}
+            # Check if this is the latest narrator turn in scope
+            query = session.query(Turn).filter(
+                Turn.campaign_id == str(campaign_id),
+                Turn.kind == "narrator",
+            )
+            if player_only:
+                query = query.filter(
+                    Turn.actor_id == str(delete_actor_id),
+                )
+                if session_id:
+                    query = query.filter(Turn.session_id == str(session_id))
+            latest_scope_turn = query.order_by(Turn.id.desc()).first()
+            if latest_scope_turn is None or int(latest_scope_turn.id or 0) != int(target_turn.id or 0):
+                return {"status": "not-latest", "turn_id": int(target_turn.id or 0)}
+            # Find the prior narrator turn
+            prior_query = session.query(Turn).filter(
+                Turn.campaign_id == str(campaign_id),
+                Turn.kind == "narrator",
+                Turn.id < target_turn.id,
+            )
+            if player_only:
+                prior_query = prior_query.filter(Turn.actor_id == str(delete_actor_id))
+                if session_id:
+                    prior_query = prior_query.filter(Turn.session_id == str(session_id))
+            previous_turn = prior_query.order_by(Turn.id.desc()).first()
+            if previous_turn is None:
+                return {"status": "no-prior-snapshot", "turn_id": int(target_turn.id or 0)}
+            snapshot = session.query(Snapshot).filter_by(turn_id=previous_turn.id).first()
+            if snapshot is None:
+                return {"status": "no-prior-snapshot", "turn_id": int(target_turn.id or 0)}
+            campaign = session.get(Campaign, str(campaign_id))
+            if campaign is None:
+                return {"status": "not-found"}
+            # Restore state from snapshot
+            import json as _json
+            if player_only:
+                players_data = _json.loads(snapshot.players_json or "[]")
+                restored = False
+                for pdata in players_data:
+                    if not isinstance(pdata, dict):
+                        continue
+                    player_id = pdata.get("player_id")
+                    if not player_id:
+                        continue
+                    player = session.get(Player, str(player_id))
+                    if player is None:
+                        continue
+                    if str(getattr(player, "actor_id", "") or "") != str(delete_actor_id or ""):
+                        continue
+                    player.level = pdata.get("level", player.level)
+                    player.xp = pdata.get("xp", player.xp)
+                    player.attributes_json = pdata.get("attributes_json", player.attributes_json)
+                    player.state_json = pdata.get("state_json", player.state_json)
+                    restored = True
+                    break
+                if not restored:
+                    return {"status": "no-prior-snapshot", "turn_id": int(target_turn.id or 0)}
+            else:
+                campaign.state_json = snapshot.campaign_state_json
+                campaign.characters_json = snapshot.campaign_characters_json
+                campaign.summary = snapshot.campaign_summary
+                campaign.last_narration = snapshot.campaign_last_narration
+                players_data = _json.loads(snapshot.players_json or "[]")
+                for pdata in players_data:
+                    if not isinstance(pdata, dict):
+                        continue
+                    player_id = pdata.get("player_id")
+                    if not player_id:
+                        continue
+                    player = session.get(Player, str(player_id))
+                    if player is None:
+                        continue
+                    player.level = pdata.get("level", player.level)
+                    player.xp = pdata.get("xp", player.xp)
+                    player.attributes_json = pdata.get("attributes_json", player.attributes_json)
+                    player.state_json = pdata.get("state_json", player.state_json)
+            # Collect turn IDs to delete
+            turn_ids_to_delete = [int(target_turn.id)]
+            if getattr(target_turn, "external_user_message_id", None):
+                paired_player_turn = (
+                    session.query(Turn)
+                    .filter_by(
+                        campaign_id=str(campaign_id),
+                        kind="player",
+                        external_user_message_id=target_turn.external_user_message_id,
+                    )
+                    .order_by(Turn.id.desc())
+                    .first()
+                )
+                if paired_player_turn is not None:
+                    turn_ids_to_delete.append(int(paired_player_turn.id))
+            turn_ids_to_delete = sorted({tid for tid in turn_ids_to_delete if tid > 0})
+            # Delete snapshots and turns
+            if turn_ids_to_delete:
+                session.query(Snapshot).filter(
+                    Snapshot.turn_id.in_(turn_ids_to_delete),
+                ).delete(synchronize_session=False)
+                deleted_count = session.query(Turn).filter(
+                    Turn.id.in_(turn_ids_to_delete),
+                ).delete(synchronize_session=False)
+            else:
+                deleted_count = 0
+            session.commit()
+            # Clean up embeddings if memory port supports it
+            if hasattr(self, "_memory") and self._memory is not None:
+                try:
+                    for tid in turn_ids_to_delete:
+                        self._memory.delete_turn_embeddings(campaign_id, tid)
+                except Exception:
+                    self._game_log(
+                        "DELETE TURN EMBED FAIL",
+                        f"Embedding cleanup failed for campaign {campaign_id}",
+                    )
+            return {
+                "status": "ok",
+                "turn_id": int(target_turn.id or 0),
+                "deleted_count": int(deleted_count or 0),
+                "external_user_message_id": str(getattr(target_turn, "external_user_message_id", "") or ""),
+                "player_only": bool(player_only),
+            }
+
+    @classmethod
+    def _character_delete_requested(cls, fields: object) -> bool:
+        return bool(
+            fields is None
+            or (
+                isinstance(fields, str)
+                and fields.strip().lower() in {"delete", "remove", "null"}
+            )
+            or (
+                isinstance(fields, dict)
+                and bool(
+                    fields.get("remove")
+                    or fields.get("delete")
+                    or fields.get("_delete")
+                    or fields.get("deleted")
+                )
+            )
+        )
+
+    @classmethod
+    def _character_delete_allowed(
+        cls,
+        *,
+        raw_slug: str,
+        fields: object,
+        existing_row: dict[str, object] | None,
+        context_text: str,
+    ) -> bool:
+        context = " ".join(str(context_text or "").lower().split())
+        if not context:
+            return False
+        if isinstance(fields, dict) and str(fields.get("deceased_reason") or "").strip():
+            return True
+        remove_cues = (
+            "remove from roster",
+            "roster remove",
+            "remove character",
+            "delete character",
+            "drop character",
+            "purge duplicate",
+            "duplicate",
+            "cleanup roster",
+            "roster cleanup",
+            "retcon",
+            "written out",
+            "no longer in story",
+        )
+        death_cues = (
+            "dead",
+            "dies",
+            "died",
+            "killed",
+            "murdered",
+            "executed",
+            "corpse",
+            "funeral",
+            "deceased",
+        )
+        has_delete_intent = any(cue in context for cue in remove_cues) or any(
+            cue in context for cue in death_cues
+        )
+        if not has_delete_intent:
+            return False
+        aliases: list[str] = []
+        slug_alias = re.sub(r"[^a-z0-9]+", " ", str(raw_slug or "").lower()).strip()
+        if slug_alias:
+            aliases.append(slug_alias)
+        if isinstance(existing_row, dict):
+            name_alias = re.sub(
+                r"[^a-z0-9]+", " ",
+                str(existing_row.get("name") or "").lower(),
+            ).strip()
+            if name_alias:
+                aliases.append(name_alias)
+        for alias in aliases:
+            if alias and alias in context:
+                return True
+            tokens = [t for t in alias.split() if len(t) >= 4]
+            if any(token in context for token in tokens):
+                return True
+        return False
+
+    # ------------------------------------------------------------------
+    # Advanced NPC awareness
+    # ------------------------------------------------------------------
+
+    def _active_scene_npc_slugs(
+        self,
+        campaign: "Campaign",
+        player_state: dict[str, object],
+    ) -> set[str]:
+        out: set[str] = set()
+        characters = self.get_campaign_characters(campaign)
+        if not isinstance(characters, dict):
+            return out
+        for slug, entry in characters.items():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("deceased_reason"):
+                continue
+            char_state = {
+                "location": entry.get("location"),
+                "room_title": entry.get("room_title"),
+                "room_summary": entry.get("room_summary"),
+                "room_id": entry.get("room_id"),
+            }
+            if self._same_scene(player_state, char_state):
+                clean_slug = str(slug or "").strip()
+                if clean_slug:
+                    out.add(clean_slug)
+        return out
+
+    def _filter_aware_npc_slugs_for_scene(
+        self,
+        campaign: "Campaign",
+        player_state: dict[str, object],
+        aware_npc_slugs: object,
+    ) -> list[str]:
+        if not isinstance(aware_npc_slugs, list):
+            return []
+        characters = self.get_campaign_characters(campaign)
+        if not isinstance(characters, dict):
+            return []
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in aware_npc_slugs:
+            candidate = str(item or "").strip()
+            if not candidate:
+                continue
+            resolved_slug = self._resolve_existing_character_slug(characters, candidate)
+            if not resolved_slug or resolved_slug in seen:
+                continue
+            payload = characters.get(resolved_slug)
+            if not isinstance(payload, dict) or payload.get("deceased_reason"):
+                continue
+            char_state = {
+                "location": payload.get("location"),
+                "room_title": payload.get("room_title"),
+                "room_summary": payload.get("room_summary"),
+                "room_id": payload.get("room_id"),
+            }
+            if not self._same_scene(player_state, char_state):
+                continue
+            seen.add(resolved_slug)
+            out.append(resolved_slug)
+        return out
+
+    def _filter_aware_npc_slugs_for_location_key(
+        self,
+        campaign: "Campaign",
+        location_key: object,
+        aware_npc_slugs: object,
+    ) -> list[str]:
+        location_text = str(location_key or "").strip()
+        if not location_text:
+            return []
+        return self._filter_aware_npc_slugs_for_scene(
+            campaign,
+            {"location": location_text},
+            aware_npc_slugs,
+        )
+
+    def _infer_aware_npc_slugs(
+        self,
+        campaign: "Campaign",
+        player_state: dict[str, object],
+        turn_visibility: dict[str, object],
+        *,
+        narration_text: str = "",
+        summary_update: object = None,
+        private_context_candidate: dict[str, object] | None = None,
+    ) -> list[str]:
+        seen: set[str] = set()
+        out: list[str] = []
+
+        def _add(slug: object) -> None:
+            text = str(slug or "").strip()
+            if not text or text in seen:
+                return
+            seen.add(text)
+            out.append(text)
+
+        raw_existing = turn_visibility.get("aware_npc_slugs")
+        if isinstance(raw_existing, list):
+            for item in raw_existing:
+                _add(item)
+        if out:
+            return out
+        candidate_slug = str((private_context_candidate or {}).get("target_slug") or "").strip()
+        if candidate_slug:
+            _add(candidate_slug)
+        if out:
+            return out
+        combined_text = self._normalize_match_text(
+            f"{str(narration_text or '')}\n{str(summary_update or '')}"
+        )
+        characters = self.get_campaign_characters(campaign)
+        same_scene_slugs: list[str] = []
+        if isinstance(characters, dict):
+            for slug, payload in characters.items():
+                if not isinstance(payload, dict) or payload.get("deceased_reason"):
+                    continue
+                char_name = str(payload.get("name") or slug or "").strip()
+                char_state = {
+                    "location": payload.get("location"),
+                    "room_title": payload.get("room_title"),
+                    "room_summary": payload.get("room_summary"),
+                    "room_id": payload.get("room_id"),
+                }
+                if self._same_scene(player_state, char_state):
+                    same_scene_slugs.append(str(slug))
+                if combined_text:
+                    for candidate in (slug, char_name):
+                        candidate_norm = self._normalize_match_text(candidate)
+                        if candidate_norm and candidate_norm in combined_text:
+                            _add(slug)
+                            break
+        if out:
+            return out
+        if str(turn_visibility.get("scope") or "").strip().lower() in {"private", "limited"} and len(same_scene_slugs) == 1:
+            _add(same_scene_slugs[0])
+        return out
+
+    def _promote_player_npc_slugs(
+        self,
+        visibility: dict[str, object],
+        campaign_id: str,
+    ) -> dict[str, object]:
+        npc_slugs = visibility.get("aware_npc_slugs")
+        if not npc_slugs or not isinstance(npc_slugs, list):
+            return visibility
+        scope = str(visibility.get("scope") or "").strip().lower()
+        if scope == "public":
+            return visibility
+        registry = self._campaign_player_registry(campaign_id, self._session_factory)
+        by_slug = registry.get("by_slug", {})
+        if not by_slug:
+            return visibility
+        actor_actor_id = visibility.get("actor_actor_id") or visibility.get("actor_user_id")
+        promoted = False
+        vis_slugs = list(visibility.get("visible_player_slugs") or [])
+        vis_actor_ids = list(visibility.get("visible_actor_ids") or visibility.get("visible_user_ids") or [])
+        remaining_npc_slugs = []
+        for npc_slug in npc_slugs:
+            normalised = self._player_slug_key(npc_slug)
+            match = by_slug.get(normalised)
+            if match is not None:
+                matched_actor_id = match.get("actor_id") or match.get("user_id")
+                matched_slug = match.get("slug") or normalised
+                if matched_actor_id is not None and str(matched_actor_id) == str(actor_actor_id or ""):
+                    remaining_npc_slugs.append(npc_slug)
+                    continue
+                if matched_slug not in vis_slugs:
+                    vis_slugs.append(matched_slug)
+                if matched_actor_id is not None and str(matched_actor_id) not in [str(x) for x in vis_actor_ids]:
+                    vis_actor_ids.append(str(matched_actor_id))
+                promoted = True
+            else:
+                remaining_npc_slugs.append(npc_slug)
+        if not promoted:
+            return visibility
+        result = dict(visibility)
+        result["visible_player_slugs"] = vis_slugs
+        result["visible_actor_ids"] = vis_actor_ids
+        result["aware_npc_slugs"] = remaining_npc_slugs
+        return result
+
+    def _sanitize_npc_roster_against_players(
+        self,
+        campaign_id: str,
+        characters: dict[str, dict],
+    ) -> dict[str, dict]:
+        if not isinstance(characters, dict) or not characters:
+            return {}
+        out: dict[str, dict] = {}
+        for slug, payload in characters.items():
+            if hasattr(self, "_character_update_hits_player"):
+                match = self._character_update_hits_player(campaign_id, slug, payload)
+                if match is not None:
+                    self._game_log(
+                        "NPC ROSTER COLLISION",
+                        f"Dropping WORLD_CHARACTERS entry {slug!r} because it collides with player {match.get('name')!r}",
+                    )
+                    continue
+            out[str(slug)] = payload
+        return out
+
+    def _sanitize_turn_awareness_for_scene(
+        self,
+        campaign: "Campaign",
+        player_state: dict[str, object],
+        turn_visibility: dict[str, object],
+    ) -> dict[str, object]:
+        if not isinstance(turn_visibility, dict):
+            return turn_visibility
+        filtered = self._filter_aware_npc_slugs_for_scene(
+            campaign,
+            player_state,
+            turn_visibility.get("aware_npc_slugs"),
+        )
+        result = dict(turn_visibility)
+        result["aware_npc_slugs"] = filtered
+        return result
+
+    @classmethod
+    def _narration_implies_entity_with_player(
+        cls,
+        narration_text: str,
+        name_candidates: list[str],
+    ) -> bool:
+        text = str(narration_text or "").strip().lower()
+        if not text or not name_candidates:
+            return False
+        cues = (
+            "at your heels",
+            "at your heel",
+            "by your side",
+            "beside you",
+            "with you",
+            "follows you",
+            "following you",
+            "trailing you",
+            "trotting at",
+            "walks with you",
+            "stays close",
+        )
+        if not any(cue in text for cue in cues):
+            return False
+        for name in name_candidates:
+            if re.search(rf"\b{re.escape(name)}\b", text):
+                return True
+        return False
+
+    @classmethod
+    def _narration_mentions_entity_in_active_scene(
+        cls,
