@@ -18612,3 +18612,548 @@ class GameEmulator:
             receipt_match = re.search(
                 r"\breceived\s+(Day\s+\d+\s*,\s*\d{2}:\d{2})\b",
                 text,
+                re.IGNORECASE,
+            )
+        receipt_suffix = ""
+        if receipt_match:
+            receipt_text = receipt_match.group(1)
+            receipt_suffix = f" (received {receipt_text})"
+        base_text = text
+        if receipt_match:
+            start, end = receipt_match.span()
+            base_text = f"{text[:start]}{text[end:]}".strip(" ,.;")
+        lower = text.lower()
+        strong_prefixes = (
+            "found ",
+            "received ",
+            "bought ",
+            "stole ",
+            "taken ",
+            "took ",
+            "picked up",
+            "retrieved ",
+            "gift ",
+            "won ",
+            "from ",
+            "looted ",
+            "borrowed ",
+            "taken from ",
+            "received from ",
+        )
+        def _truncate_preserving_receipt(raw: str, *, max_chars: int = 120) -> str:
+            clean = " ".join(str(raw or "").strip().split())
+            if not receipt_suffix:
+                return clean[:max_chars]
+            room = max_chars - len(receipt_suffix)
+            if room <= 0:
+                return receipt_suffix.strip()
+            if len(clean) <= room:
+                return f"{clean}{receipt_suffix}"
+            if room <= 3:
+                clipped = clean[:room]
+            else:
+                clipped = clean[: room - 3].rstrip() + "..."
+            return f"{clipped}{receipt_suffix}"
+        if any(lower.startswith(prefix) for prefix in strong_prefixes):
+            return _truncate_preserving_receipt(base_text)
+        if len(text.split()) <= 4 and not any(ch in text for ch in ".!?"):
+            if lower.startswith(("from ", "in ", "at ")):
+                return _truncate_preserving_receipt(base_text)
+            return _truncate_preserving_receipt(f"From {base_text[:112]}".strip())
+        if receipt_suffix:
+            return f"Acquired earlier in-scene.{receipt_suffix}"
+        return "Acquired earlier in-scene."
+
+    @classmethod
+    def _get_inventory_rich(cls, player_state: dict[str, object]) -> list[dict[str, object]]:
+        raw = player_state.get("inventory") if isinstance(player_state, dict) else None
+        if isinstance(raw, list):
+            out = []
+            seen: set[str] = set()
+            for item in raw[:50]:
+                if isinstance(item, dict):
+                    name = str(
+                        item.get("name") or item.get("item") or item.get("title") or ""
+                    ).strip()
+                    if not name:
+                        continue
+                    name_key = name.lower()
+                    if name_key in seen:
+                        continue
+                    seen.add(name_key)
+                    out.append(
+                        {
+                            "name": name,
+                            "origin": cls._inventory_origin_for_prompt(item.get("origin")),
+                        }
+                    )
+                elif isinstance(item, str) and item.strip():
+                    name = item.strip()
+                    name_key = name.lower()
+                    if name_key in seen:
+                        continue
+                    seen.add(name_key)
+                    out.append({"name": name, "origin": ""})
+            return out
+        if isinstance(raw, dict):
+            out = []
+            seen: set[str] = set()
+            for key, value in raw.items():
+                if isinstance(value, dict):
+                    name = str(
+                        value.get("name") or value.get("item") or value.get("title") or key
+                    ).strip()
+                    if not name:
+                        continue
+                    name_key = name.lower()
+                    if name_key in seen:
+                        continue
+                    seen.add(name_key)
+                    out.append(
+                        {
+                            "name": name,
+                            "origin": cls._inventory_origin_for_prompt(value.get("origin")),
+                        }
+                    )
+                else:
+                    name = str(key).strip()
+                    if not name:
+                        continue
+                    name_key = name.lower()
+                    if name_key in seen:
+                        continue
+                    seen.add(name_key)
+                    out.append(
+                        {
+                            "name": name,
+                            "origin": cls._inventory_origin_for_prompt(value),
+                        }
+                    )
+            return out[:50]
+        return []
+
+    @classmethod
+    def _state_container_matches_location(cls, container_text: str, location: str) -> bool:
+        c = cls._normalize_location_key(container_text)
+        l = cls._normalize_location_key(location)
+        if not c or not l:
+            return False
+        return c in l or l in c
+
+    def _canonical_location_for_state_container(
+        self,
+        campaign: "Campaign",
+        campaign_state: dict[str, object],
+        container_key: object,
+        *,
+        player_state: dict[str, object] | None = None,
+        player_registry: dict | None = None,
+        characters: dict[str, dict] | None = None,
+    ) -> str | None:
+        container_text = str(container_key or "").strip()
+        if not container_text:
+            return None
+        candidates: set[str] = set()
+        if isinstance(player_state, dict):
+            loc = str(player_state.get("location") or "").strip()
+            if loc and self._state_container_matches_location(container_text, loc):
+                candidates.add(loc)
+        registry = player_registry or self._campaign_player_registry(campaign.id)
+        by_actor_id = registry.get("by_actor_id", registry.get("by_user_id", {}))
+        if isinstance(by_actor_id, dict):
+            with self._session_factory() as session:
+                from text_game_engine.persistence.sqlalchemy.models import Player
+                for aid in by_actor_id:
+                    row = session.query(Player).filter_by(
+                        campaign_id=str(campaign.id),
+                        actor_id=str(aid),
+                    ).first()
+                    if row is None:
+                        continue
+                    loc = str(self.get_player_state(row).get("location") or "").strip()
+                    if loc and self._state_container_matches_location(container_text, loc):
+                        candidates.add(loc)
+        char_map = characters if isinstance(characters, dict) else self.get_campaign_characters(campaign)
+        if isinstance(char_map, dict):
+            for payload in char_map.values():
+                if isinstance(payload, dict):
+                    loc = str(payload.get("location") or "").strip()
+                    if loc and self._state_container_matches_location(container_text, loc):
+                        candidates.add(loc)
+        if isinstance(campaign_state, dict):
+            for payload in campaign_state.values():
+                if isinstance(payload, dict):
+                    loc = str(payload.get("location") or "").strip()
+                    if loc and self._state_container_matches_location(container_text, loc):
+                        candidates.add(loc)
+        if len(candidates) == 1:
+            return next(iter(candidates))
+        fallback = str(container_text).replace("_", "-").strip("-")
+        return fallback or None
+
+    def _character_update_hits_player(
+        self,
+        campaign_id: str,
+        slug: str,
+        payload: object,
+    ) -> dict[str, object] | None:
+        registry = self._campaign_player_registry(campaign_id)
+        by_slug = registry.get("by_slug", {})
+        normalized = self._player_slug_key(slug)
+        match = by_slug.get(normalized)
+        if match is not None:
+            return match
+        if isinstance(payload, dict):
+            name = str(payload.get("name") or "").strip()
+            if name:
+                name_slug = self._player_slug_key(name)
+                match = by_slug.get(name_slug)
+                if match is not None:
+                    return match
+        return None
+
+    def _resolve_sms_recipient(
+        self,
+        campaign_id: str,
+        recipient_text: str,
+    ) -> dict[str, object] | None:
+        text = " ".join(str(recipient_text or "").strip().lower().split())
+        if not text:
+            return None
+        registry = self._campaign_player_registry(campaign_id)
+        by_slug = registry.get("by_slug", {})
+        by_actor_id = registry.get("by_actor_id", registry.get("by_user_id", {}))
+        slug_key = self._player_slug_key(text)
+        if slug_key and slug_key in by_slug:
+            return by_slug[slug_key]
+        for aid, entry in by_actor_id.items():
+            name = str(entry.get("name") or "").strip()
+            if name and self._normalize_match_text(name) == self._normalize_match_text(text):
+                return entry
+        characters = self.get_campaign_characters(None)  # caller should supply campaign
+        if isinstance(characters, dict):
+            for slug, payload in characters.items():
+                if not isinstance(payload, dict):
+                    continue
+                name = str(payload.get("name") or "").strip()
+                if name and self._normalize_match_text(name) == self._normalize_match_text(text):
+                    return {"kind": "npc", "slug": slug, "name": name}
+        return None
+
+    # ------------------------------------------------------------------
+    # Game Time System
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _game_period_from_hour(hour: int) -> str:
+        if 5 <= hour <= 11:
+            return "morning"
+        if 12 <= hour <= 16:
+            return "afternoon"
+        if 17 <= hour <= 20:
+            return "evening"
+        return "night"
+
+    def _game_time_to_total_minutes(self, game_time: Dict[str, int]) -> int:
+        day = self._coerce_non_negative_int(game_time.get("day", 1), default=1) or 1
+        hour = min(23, max(0, self._coerce_non_negative_int(game_time.get("hour", 0), default=0)))
+        minute = min(59, max(0, self._coerce_non_negative_int(game_time.get("minute", 0), default=0)))
+        return ((max(1, day) - 1) * 24 * 60) + (hour * 60) + minute
+
+    def _game_time_from_total_minutes(
+        self,
+        total_minutes: int,
+        *,
+        start_day_of_week: str = "monday",
+    ) -> Dict[str, object]:
+        total = max(0, int(total_minutes))
+        day = (total // (24 * 60)) + 1
+        within = total % (24 * 60)
+        hour = within // 60
+        minute = within % 60
+        period = self._game_period_from_hour(hour)
+        day_of_week = self._weekday_for_day(
+            day=day,
+            start_day_of_week=start_day_of_week,
+        )
+        return {
+            "day": day,
+            "hour": hour,
+            "minute": minute,
+            "day_of_week": day_of_week,
+            "period": period,
+            "date_label": f"{day_of_week.title()}, Day {day}, {period.title()}",
+        }
+
+    def _infer_start_day_of_week_from_game_time(
+        self,
+        game_time: object,
+    ) -> str | None:
+        if not isinstance(game_time, dict):
+            return None
+        weekday = self._normalize_weekday_name(game_time.get("day_of_week"))
+        day = self._coerce_non_negative_int(game_time.get("day", 1), default=1) or 1
+        if weekday not in self.WEEKDAY_NAMES:
+            return None
+        try:
+            weekday_index = self.WEEKDAY_NAMES.index(weekday)
+        except ValueError:
+            return None
+        start_index = (weekday_index - (day - 1)) % len(self.WEEKDAY_NAMES)
+        return self.WEEKDAY_NAMES[start_index]
+
+    def _format_game_time_label(
+        self,
+        game_time: Dict[str, int],
+        *,
+        campaign_state: Optional[Dict[str, object]] = None,
+    ) -> str:
+        snapshot = (
+            game_time
+            if isinstance(game_time, dict)
+            else self._extract_game_time_snapshot({"game_time": game_time})
+        )
+        start_day_of_week = None
+        if isinstance(campaign_state, dict):
+            start_day_of_week = self._campaign_start_day_of_week(campaign_state)
+        else:
+            start_day_of_week = self._infer_start_day_of_week_from_game_time(snapshot)
+        if not start_day_of_week:
+            existing_label = str(snapshot.get("date_label") or "").strip() if isinstance(snapshot, dict) else ""
+            if existing_label:
+                return existing_label
+            start_day_of_week = "monday"
+        canonical = self._game_time_from_total_minutes(
+            self._game_time_to_total_minutes(snapshot),
+            start_day_of_week=start_day_of_week,
+        )
+        return str(
+            canonical.get("date_label")
+            or (
+                f"{str(canonical.get('day_of_week') or 'monday').title()}, "
+                f"Day {canonical.get('day', 1)}, "
+                f"{str(canonical.get('period') or 'time').title()}"
+            )
+        ).strip()
+
+    def _speed_multiplier_from_state(self, campaign_state: Dict[str, object]) -> float:
+        raw = 1.0
+        if isinstance(campaign_state, dict):
+            raw = campaign_state.get("speed_multiplier", 1.0)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = 1.0
+        if value <= 0:
+            return 1.0
+        return max(0.1, min(10.0, value))
+
+    @classmethod
+    def _time_model_from_state(cls, campaign_state: Dict[str, object] | None) -> str:
+        raw = str((campaign_state or {}).get("time_model") or "").strip().lower()
+        if raw == cls.TIME_MODEL_INDIVIDUAL_CLOCKS:
+            return cls.TIME_MODEL_INDIVIDUAL_CLOCKS
+        return cls.TIME_MODEL_SHARED_CLOCK
+
+    @classmethod
+    def _calendar_policy_from_state(cls, campaign_state: Dict[str, object] | None) -> str:
+        raw = str((campaign_state or {}).get("calendar_policy") or "").strip().lower()
+        if raw == cls.CALENDAR_POLICY_LOOSE:
+            return cls.CALENDAR_POLICY_LOOSE
+        return cls.CALENDAR_POLICY_CONSEQUENTIAL
+
+    @classmethod
+    def _calendar_event_targets_player(
+        cls,
+        event: object,
+        *,
+        actor_id: object = None,
+        player_state: dict[str, object] | None = None,
+    ) -> bool:
+        target_tokens = cls._calendar_target_tokens_from_event(event)
+        if not target_tokens:
+            return False
+        aliases: set[str] = set()
+
+        def _add(raw: object) -> None:
+            text = str(raw or "").strip()
+            if not text:
+                return
+            aliases.add(" ".join(text.lower().split())[:160])
+            slug_key = cls._player_slug_key(text)
+            if slug_key:
+                aliases.add(slug_key[:160])
+
+        _add(actor_id)
+        _add(cls._player_visibility_slug(actor_id))
+        if isinstance(actor_id, str) and actor_id.strip():
+            _add(f"<@{actor_id.strip()}>")
+        if isinstance(player_state, dict):
+            _add(player_state.get("character_name"))
+        for token in target_tokens:
+            normalized = " ".join(str(token or "").strip().lower().split())[:160]
+            slug_key = cls._player_slug_key(token)
+            if normalized in aliases or (slug_key and slug_key in aliases):
+                return True
+        return False
+
+    def _current_game_time_for_prompt(
+        self,
+        campaign_state: dict[str, object],
+        player_state: dict[str, object],
+    ) -> tuple[dict[str, object], dict[str, object], str, str]:
+        global_game_time = self._game_time_from_total_minutes(
+            self._game_time_to_total_minutes(campaign_state.get("game_time") or {}),
+            start_day_of_week=self._campaign_start_day_of_week(campaign_state),
+        )
+        time_model = self._time_model_from_state(campaign_state)
+        calendar_policy = self._calendar_policy_from_state(campaign_state)
+        raw_player_time = player_state.get("game_time") if isinstance(player_state, dict) else None
+        if isinstance(raw_player_time, dict) and raw_player_time:
+            player_game_time = self._game_time_from_total_minutes(
+                self._game_time_to_total_minutes(raw_player_time),
+                start_day_of_week=self._campaign_start_day_of_week(campaign_state),
+            )
+            if time_model == self.TIME_MODEL_INDIVIDUAL_CLOCKS:
+                return player_game_time, global_game_time, time_model, calendar_policy
+            if (
+                time_model == self.TIME_MODEL_SHARED_CLOCK
+                and calendar_policy == self.CALENDAR_POLICY_LOOSE
+            ):
+                return player_game_time, global_game_time, time_model, calendar_policy
+        return global_game_time, global_game_time, time_model, calendar_policy
+
+    def _effective_min_turn_advance_minutes(self, speed_multiplier: float) -> int:
+        try:
+            speed = float(speed_multiplier)
+        except (TypeError, ValueError):
+            speed = 1.0
+        return max(1, int(round(self.MIN_TURN_ADVANCE_MINUTES * speed)))
+
+    def _effective_standard_turn_advance_minutes(self, speed_multiplier: float) -> int:
+        try:
+            speed = float(speed_multiplier)
+        except (TypeError, ValueError):
+            speed = 1.0
+        scaled_default = int(round(self.DEFAULT_TURN_ADVANCE_MINUTES * speed))
+        return max(self._effective_min_turn_advance_minutes(speed), scaled_default)
+
+    def _turn_time_beat_guidance(self, min_turn_minutes: int) -> str:
+        try:
+            minutes = max(0, int(min_turn_minutes))
+        except (TypeError, ValueError):
+            minutes = self.MIN_TURN_ADVANCE_MINUTES
+        for bucket in self.TURN_TIME_BEAT_GUIDANCE_BUCKETS:
+            if minutes < bucket.min_minutes:
+                continue
+            if bucket.max_minutes is None or minutes <= bucket.max_minutes:
+                return bucket.rule_text
+        return self.TURN_TIME_BEAT_GUIDANCE_BUCKETS[-1].rule_text
+
+    def _estimate_turn_time_advance_minutes(
+        self, action_text: str, narration_text: str
+    ) -> int:
+        action_l = str(action_text or "").lower()
+        combined = f"{action_l}\n{str(narration_text or '').lower()}"
+        if any(token in combined for token in ("time skip", "timeskip", "time-skip")):
+            return 60
+        if any(
+            token in combined
+            for token in (
+                "sleep",
+                "rest",
+                "nap",
+                "wait",
+                "travel",
+                "drive",
+                "ride",
+                "fly",
+                "train",
+                "journey",
+            )
+        ):
+            return 30
+        if any(
+            token in combined
+            for token in ("fight", "combat", "attack", "shoot", "chase", "run")
+        ):
+            return 8
+        if any(
+            token in action_l
+            for token in ("look", "examine", "inspect", "ask", "say", "talk")
+        ):
+            return 3
+        return self.DEFAULT_TURN_ADVANCE_MINUTES
+
+    def _extract_time_skip_request(
+        self,
+        action_text: object,
+    ) -> Optional[Dict[str, object]]:
+        text = " ".join(str(action_text or "").strip().split())
+        if not text:
+            return None
+        match = re.match(
+            r"^(?:time[\s-]*skip|timeskip)\b(?:\s+(.*))?$",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            return None
+        desc = str(match.group(1) or "").strip()
+        minutes = 60
+        total = 0
+        found = False
+        for raw_value, unit in re.findall(
+            r"(\d+(?:\.\d+)?)\s*(d(?:ays?)?|h(?:ours?|rs?)?|m(?:in(?:ute)?s?)?)\b",
+            desc,
+            flags=re.IGNORECASE,
+        ):
+            try:
+                value = float(raw_value)
+            except (TypeError, ValueError):
+                continue
+            unit_l = unit.lower()
+            if unit_l.startswith("d"):
+                total += int(round(value * 24 * 60))
+            elif unit_l.startswith("h"):
+                total += int(round(value * 60))
+            else:
+                total += int(round(value))
+            found = True
+        if found and total > 0:
+            minutes = total
+        minutes = max(1, min(7 * 24 * 60, int(minutes)))
+        return {
+            "minutes": minutes,
+            "description": desc,
+        }
+
+    @staticmethod
+    def _humanize_minutes_span(minutes: int) -> str:
+        total = max(0, int(minutes))
+        days, rem = divmod(total, 24 * 60)
+        hours, mins = divmod(rem, 60)
+        parts: list[str] = []
+        if days:
+            parts.append(f"{days} day{'s' if days != 1 else ''}")
+        if hours:
+            parts.append(f"{hours} hour{'s' if hours != 1 else ''}")
+        if mins and not days:
+            parts.append(f"{mins} minute{'s' if mins != 1 else ''}")
+        return " ".join(parts) if parts else "a short while"
+
+    def _time_skip_prompt_extra_lines(
+        self,
+        time_skip_request: Optional[Dict[str, object]],
+        time_skip_minutes: int,
+    ) -> list[str]:
+        if time_skip_request is None:
+            return []
+        human = self._humanize_minutes_span(time_skip_minutes)
+        desc = " ".join(str(time_skip_request.get("description") or "").split())
+        lines = [
+            f"TIME_SKIP_DIRECTIVE: The player issued an explicit time-skip command for approximately {human}.",
+            "Advance state_update.game_time forward by about that span this turn (the harness enforces this span as a floor).",
+            "Narrate the elapsed time as compressed transition or montage that lands on the new moment — do not play it out minute by minute.",
+            "Update room/scene state, location, and any other player_state_update fields so they reflect where and when the player now is after the skip.",
+            "Follow TURN_TIME_BEAT_GUIDANCE for how aggressively to compress.",
