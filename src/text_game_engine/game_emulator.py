@@ -18067,3 +18067,548 @@ class GameEmulator:
     @classmethod
     def _narration_mentions_entity_in_active_scene(
         cls,
+        narration_text: str,
+        name_candidates: list[str],
+    ) -> bool:
+        text = str(narration_text or "").strip().lower()
+        if not text or not name_candidates:
+            return False
+        remote_cues = (
+            "sms",
+            "text message",
+            "texts you",
+            "calls you",
+            "on the phone",
+            "voicemail",
+            "news feed",
+            "on tv",
+            "radio says",
+            "video call",
+        )
+        if any(cue in text for cue in remote_cues):
+            return False
+        presence_cues = (
+            "is here",
+            "in the room",
+            "across from you",
+            "beside you",
+            "nearby",
+            "waits",
+            "stands",
+            "sits",
+            "arrives",
+            "at the desk",
+            "at reception",
+        )
+        if not any(cue in text for cue in presence_cues):
+            return False
+        for name in name_candidates:
+            if re.search(rf"\b{re.escape(name)}\b", text):
+                return True
+        return False
+
+    @staticmethod
+    def _entity_name_candidates_for_sync(
+        state_key: object, entity_state: dict[str, object]
+    ) -> list[str]:
+        candidates: list[str] = []
+        raw_name = ""
+        if isinstance(entity_state, dict):
+            raw_name = str(entity_state.get("name") or "").strip().lower()
+        if raw_name:
+            candidates.append(re.sub(r"\s+", " ", raw_name))
+        key_text = re.sub(r"[_\-]+", " ", str(state_key or "").strip().lower())
+        key_text = re.sub(r"\s+", " ", key_text).strip()
+        if key_text:
+            candidates.append(key_text)
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for candidate in candidates:
+            if len(candidate) < 3:
+                continue
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            deduped.append(candidate)
+        return deduped
+
+    @classmethod
+    def _scrub_scene_output_npc_awareness(
+        cls,
+        scene_output: object,
+    ) -> object:
+        if not isinstance(scene_output, dict):
+            return scene_output
+        beats = scene_output.get("beats")
+        if not isinstance(beats, list):
+            return scene_output
+        changed = False
+        cleaned_beats = []
+        for beat in beats:
+            if not isinstance(beat, dict):
+                cleaned_beats.append(beat)
+                continue
+            if list(beat.get("aware_npc_slugs") or []):
+                row = dict(beat)
+                row["aware_npc_slugs"] = []
+                cleaned_beats.append(row)
+                changed = True
+            else:
+                cleaned_beats.append(beat)
+        if not changed:
+            return scene_output
+        out = dict(scene_output)
+        out["beats"] = cleaned_beats
+        return out
+
+    def _consume_state_occupant_hints(
+        self,
+        campaign: "Campaign",
+        campaign_state: dict[str, object],
+        state_update: dict[str, object],
+        character_updates: dict[str, object],
+        *,
+        player_state: dict[str, object] | None = None,
+    ) -> tuple[dict[str, object], dict[str, object], int]:
+        if not isinstance(state_update, dict):
+            return {}, character_updates if isinstance(character_updates, dict) else {}, 0
+        if not isinstance(character_updates, dict):
+            character_updates = {}
+        characters = self.get_campaign_characters(campaign)
+        consumed = 0
+        for state_key, value in list(state_update.items()):
+            if not isinstance(value, dict):
+                continue
+            for occupant_field in ("occupants", "occupied_by"):
+                raw_list = value.get(occupant_field)
+                if not isinstance(raw_list, list):
+                    continue
+                del value[occupant_field]
+                consumed += 1
+                for item in raw_list:
+                    resolved_slug = self._resolve_existing_character_slug(
+                        characters if isinstance(characters, dict) else {},
+                        item,
+                    )
+                    if not resolved_slug:
+                        continue
+                    current_update = character_updates.get(resolved_slug)
+                    if current_update is None:
+                        current_update = {}
+                    if not isinstance(current_update, dict):
+                        continue
+                    character_updates[resolved_slug] = current_update
+        if consumed:
+            self._game_log(
+                "STATE OCCUPANT HINTS CONSUMED",
+                f"Removed {consumed} occupant field(s) from state_update and converted known NPCs to character_updates.",
+            )
+        return state_update, character_updates, consumed
+
+    # ------------------------------------------------------------------
+    # JSON repair utilities
+    # ------------------------------------------------------------------
+
+    _JSON_ESCAPE_RE = re.compile(r'\\([nrt\\"\/]|u[0-9A-Fa-f]{4})')
+    _JSON_ESCAPE_MAP: dict[str, str] = {
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+        "\\": "\\",
+        '"': '"',
+        "/": "/",
+    }
+
+    @classmethod
+    def _decode_json_string_escapes(cls, raw: str) -> str:
+        """Decode JSON-style escape sequences in a raw (unquoted) value.
+
+        The model sometimes writes text values with JSON escapes (``\\n``,
+        ``\\\"``, etc.) but omits the opening quote.  Before re-wrapping
+        with ``json.dumps`` we must decode these so they round-trip
+        correctly.
+        """
+        def _sub(m: re.Match[str]) -> str:
+            ch = m.group(1)
+            if ch.startswith("u") and len(ch) == 5:
+                try:
+                    return chr(int(ch[1:], 16))
+                except ValueError:
+                    return m.group(0)
+            return cls._JSON_ESCAPE_MAP.get(ch, m.group(0))
+        return cls._JSON_ESCAPE_RE.sub(_sub, raw)
+
+    @classmethod
+    def _strip_unescaped_trailing_quote(cls, raw: str) -> str:
+        """Strip a trailing ``\"`` only when it is *not* a ``\\\"`` escape."""
+        if not raw.endswith('"'):
+            return raw
+        prefix = raw[:-1]
+        n_backslashes = len(prefix) - len(prefix.rstrip("\\"))
+        if n_backslashes % 2 == 0:  # even (incl. 0) → unescaped quote
+            return prefix.strip()
+        return raw
+
+    @classmethod
+    def _repair_unquoted_json_string_fields(cls, text: str) -> str:
+        if not text:
+            return text
+        pattern = re.compile(
+            r'("(?P<key>[^"]+)"\s*:\s*)'
+            r'(?!true\s*[,}\]]|false\s*[,}\]]|null\s*[,}\]])'
+            r'(?=[A-Za-z])'
+            r'(?P<value>.*?)'
+            r'(?=,\s*"[^"]+"\s*:|,\s*\{|\s*[}\]]|\s*$)',
+            re.DOTALL,
+        )
+
+        def _replace(match: re.Match[str]) -> str:
+            prefix = match.group(1)
+            raw_value = str(match.group("value") or "").strip()
+            if not raw_value:
+                return match.group(0)
+            if not raw_value.startswith('"'):
+                raw_value = cls._strip_unescaped_trailing_quote(raw_value)
+            raw_value = cls._decode_json_string_escapes(raw_value)
+            return f"{prefix}{json.dumps(raw_value, ensure_ascii=False)}"
+
+        return pattern.sub(_replace, text)
+
+    @classmethod
+    def _repair_unquoted_json_keys(cls, text: str) -> str:
+        if not text:
+            return text
+        pattern = re.compile(r'(?P<prefix>[{,]\s*)(?P<key>[A-Za-z_][A-Za-z0-9_-]*)(?P<suffix>\s*:)')
+
+        def _replace(match: re.Match[str]) -> str:
+            key = str(match.group("key") or "").strip()
+            if not key:
+                return match.group(0)
+            return f'{match.group("prefix")}"{key}"{match.group("suffix")}'
+
+        return pattern.sub(_replace, text)
+
+    @classmethod
+    def _repair_trailing_json_commas(cls, text: str) -> str:
+        if not text:
+            return text
+        return re.sub(r",\s*([}\]])", r"\1", text)
+
+    @classmethod
+    def _repair_known_schema_string_fields(cls, text: str) -> str:
+        if not text:
+            return text
+        field_names = "|".join(sorted(re.escape(name) for name in cls.KNOWN_JSON_STRING_FIELDS))
+        pattern = re.compile(
+            rf'("(?P<key>{field_names})"\s*:\s*)'
+            r'(?!\s*(?:"|\{|\[|true\s*[,}\]]|false\s*[,}\]]|null\s*[,}\]]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\s*[,}\]]))'
+            r'(?P<value>.*?)'
+            r'(?=,\s*"[^"]+"\s*:|,\s*\{|\s*[}\]]|\s*$)',
+            re.DOTALL,
+        )
+
+        def _replace(match: re.Match[str]) -> str:
+            prefix = match.group(1)
+            raw_value = str(match.group("value") or "").strip()
+            if not raw_value:
+                return match.group(0)
+            if not raw_value.startswith('"'):
+                raw_value = cls._strip_unescaped_trailing_quote(raw_value)
+            raw_value = cls._decode_json_string_escapes(raw_value)
+            return f"{prefix}{json.dumps(raw_value, ensure_ascii=False)}"
+
+        return pattern.sub(_replace, text)
+
+    @classmethod
+    def _repair_json_lenient_text(cls, text: str) -> str:
+        repaired = str(text or "")
+        repaired = cls._repair_json_key_whitespace(repaired)
+        repaired = cls._repair_unquoted_json_keys(repaired)
+        repaired = cls._repair_trailing_json_commas(repaired)
+        repaired = cls._repair_unquoted_json_string_fields(repaired)
+        repaired = cls._repair_known_schema_string_fields(repaired)
+        repaired = cls._repair_unmatched_json_closers(repaired)
+        return repaired
+
+    _RE_KEY_WHITESPACE = re.compile(
+        r'"\s+([A-Za-z_][A-Za-z0-9_]*)\s*"\s*:',
+    )
+
+    @classmethod
+    def _repair_json_key_whitespace(cls, text: str) -> str:
+        """Fix keys with errant whitespace, e.g. ``" "queries":`` → ``"queries":``."""
+        return cls._RE_KEY_WHITESPACE.sub(r'"\1":', text)
+
+    @classmethod
+    def _repair_unmatched_json_closers(cls, text: str) -> str:
+        raw = str(text or "")
+        if not raw:
+            return raw
+        out: list[str] = []
+        stack: list[str] = []
+        in_string = False
+        escape = False
+        changed = False
+        closing_for = {"{": "}", "[": "]"}
+        opener_for = {"}": "{", "]": "["}
+
+        for ch in raw:
+            if in_string:
+                out.append(ch)
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_string = False
+                continue
+
+            if ch == '"':
+                in_string = True
+                out.append(ch)
+                continue
+
+            if ch in "{[":
+                stack.append(ch)
+                out.append(ch)
+                continue
+
+            if ch in "}]":
+                expected_opener = opener_for[ch]
+                if stack and stack[-1] == expected_opener:
+                    stack.pop()
+                    out.append(ch)
+                    continue
+                changed = True
+                continue
+
+            out.append(ch)
+
+        if stack:
+            changed = True
+            while stack:
+                out.append(closing_for[stack.pop()])
+
+        repaired = "".join(out)
+        return repaired if changed else raw
+
+    # ------------------------------------------------------------------
+    # Anti-echo system
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _anti_echo_tokens(text: str) -> set[str]:
+        words = re.sub(r"[^a-z0-9\s]", " ", str(text or "").lower()).split()
+        return {w for w in words if len(w) >= 4}
+
+    @classmethod
+    def _anti_echo_first_sentence(cls, text: str) -> str:
+        text = str(text or "").strip()
+        if not text:
+            return ""
+        match = re.match(r"^(.*?[.!?])\s", text, re.DOTALL)
+        if match:
+            return match.group(1).strip()
+        return text[:200]
+
+    @classmethod
+    def _anti_echo_retry_decision(
+        cls,
+        action_text: str,
+        narration_text: str,
+        *,
+        overlap_threshold: float = 0.45,
+    ) -> bool:
+        action_tokens = cls._anti_echo_tokens(action_text)
+        if not action_tokens:
+            return False
+        first_sentence = cls._anti_echo_first_sentence(narration_text)
+        narration_tokens = cls._anti_echo_tokens(first_sentence)
+        if not narration_tokens:
+            return False
+        overlap = action_tokens & narration_tokens
+        ratio = len(overlap) / max(len(action_tokens), 1)
+        return ratio >= overlap_threshold
+
+    # ------------------------------------------------------------------
+    # Phone command handling
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_private_phone_command_line(text: str) -> bool:
+        normalized = " ".join(str(text or "").strip().lower().split())
+        if not normalized:
+            return False
+        phone_prefixes = (
+            "text ",
+            "sms ",
+            "message ",
+            "call ",
+            "phone ",
+            "check phone",
+            "check my phone",
+            "read text",
+            "read message",
+            "read sms",
+        )
+        return any(normalized.startswith(prefix) for prefix in phone_prefixes)
+
+    @classmethod
+    def _redact_private_phone_command_lines(
+        cls,
+        text: str,
+    ) -> tuple[str, bool]:
+        if not text:
+            return text, False
+        lines = str(text or "").splitlines()
+        kept_lines: list[str] = []
+        redacted = False
+        for line in lines:
+            if cls._is_private_phone_command_line(line):
+                redacted = True
+                continue
+            kept_lines.append(line)
+        return "\n".join(kept_lines).strip(), redacted
+
+    # ------------------------------------------------------------------
+    # Scene/room utilities
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def _scene_output_is_summary_public_safe(
+        cls,
+        scene_output: object,
+    ) -> bool:
+        if not isinstance(scene_output, dict):
+            return True
+        beats = scene_output.get("beats")
+        if not isinstance(beats, list) or not beats:
+            return True
+        for beat in beats:
+            if not isinstance(beat, dict):
+                continue
+            scope = str(beat.get("visibility") or "").strip().lower() or "local"
+            if scope in {"private", "limited"}:
+                return False
+        return True
+
+    @classmethod
+    def _rescue_misplaced_room_state(
+        cls,
+        state_update: dict[str, object],
+        player_state_update: dict[str, object],
+    ) -> tuple[dict[str, object], dict[str, object]]:
+        if not isinstance(state_update, dict):
+            return state_update, player_state_update
+        if not isinstance(player_state_update, dict):
+            player_state_update = {}
+        existing_room_keys = cls.ROOM_STATE_KEYS & set(player_state_update)
+        if len(existing_room_keys) >= 2:
+            return state_update, player_state_update
+        keys_to_remove = []
+        for key, value in state_update.items():
+            if not isinstance(value, dict):
+                continue
+            nested_room_keys = cls.ROOM_STATE_KEYS & set(value)
+            if len(nested_room_keys) < 2:
+                continue
+            for rk in nested_room_keys:
+                player_state_update[rk] = value.pop(rk)
+            _game_log(
+                "RESCUED MISPLACED ROOM STATE",
+                f"Moved {sorted(nested_room_keys)} from state_update.{key} "
+                f"into player_state_update",
+            )
+            if not value:
+                keys_to_remove.append(key)
+        for key in keys_to_remove:
+            del state_update[key]
+        return state_update, player_state_update
+
+    def _build_scene_avatar_references(
+        self,
+        campaign: "Campaign",
+        actor: "Player | None",
+        actor_state: dict[str, object],
+    ) -> list[dict[str, object]]:
+        if campaign is None or actor is None:
+            return []
+        refs: list[dict[str, object]] = []
+        seen_urls: set[str] = set()
+        with self._session_factory() as session:
+            from text_game_engine.persistence.sqlalchemy.models import Player
+            players = (
+                session.query(Player)
+                .filter_by(campaign_id=str(campaign.id))
+                .all()
+            )
+            for entry in players:
+                state = self.get_player_state(entry)
+                if str(getattr(entry, "actor_id", "")) != str(getattr(actor, "actor_id", "")) and not self._same_scene(
+                    actor_state, state
+                ):
+                    continue
+                avatar_url = state.get("avatar_url")
+                if not isinstance(avatar_url, str):
+                    continue
+                avatar_url = avatar_url.strip()
+                if not avatar_url or avatar_url in seen_urls:
+                    continue
+                if self._is_image_url_404(avatar_url):
+                    continue
+                seen_urls.add(avatar_url)
+                identity = str(
+                    state.get("character_name") or f"Adventurer-{str(getattr(entry, 'actor_id', ''))[-4:]}"
+                ).strip()
+                refs.append(
+                    {
+                        "actor_id": str(getattr(entry, "actor_id", "")),
+                        "name": identity,
+                        "url": avatar_url,
+                        "is_actor": str(getattr(entry, "actor_id", "")) == str(getattr(actor, "actor_id", "")),
+                    }
+                )
+                if len(refs) >= getattr(self, "MAX_SCENE_REFERENCE_IMAGES", 4) - 1:
+                    break
+        return refs
+
+    @classmethod
+    def _build_rails_context(
+        cls,
+        player_state: dict[str, object],
+        party_snapshot: list[dict[str, object]],
+    ) -> dict[str, object]:
+        exits = player_state.get("exits")
+        if not isinstance(exits, list):
+            exits = []
+        known_names = []
+        for entry in party_snapshot:
+            name = str(entry.get("name") or "").strip()
+            if not name:
+                continue
+            known_names.append(name)
+        inventory_rich = cls._get_inventory_rich(player_state)[:20]
+        return {
+            "room_title": player_state.get("room_title"),
+            "room_summary": player_state.get("room_summary"),
+            "location": player_state.get("location"),
+            "exits": exits[:12],
+            "inventory": inventory_rich,
+            "known_characters": known_names[:12],
+            "strict_action_shape": "one concrete action grounded in current room and items",
+        }
+
+    @classmethod
+    def _inventory_origin_for_prompt(cls, value: object) -> str:
+        text = " ".join(str(value or "").strip().split())
+        if not text:
+            return ""
+        receipt_match = re.search(
+            r"\(received\s+(Day\s+\d+\s*,\s*\d{2}:\d{2})\)",
+            text,
+            re.IGNORECASE,
+        )
+        if not receipt_match:
+            receipt_match = re.search(
+                r"\breceived\s+(Day\s+\d+\s*,\s*\d{2}:\d{2})\b",
+                text,
