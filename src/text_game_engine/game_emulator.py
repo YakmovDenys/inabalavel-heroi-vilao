@@ -19157,3 +19157,548 @@ class GameEmulator:
             "Narrate the elapsed time as compressed transition or montage that lands on the new moment — do not play it out minute by minute.",
             "Update room/scene state, location, and any other player_state_update fields so they reflect where and when the player now is after the skip.",
             "Follow TURN_TIME_BEAT_GUIDANCE for how aggressively to compress.",
+        ]
+        if desc:
+            lines.append(
+                "If the command names a target (e.g. \"to the next event\", \"until morning\", \"until <X>\"), "
+                f"land the scene at that target and set game_time accordingly even if it differs from the literal duration. Player request: \"{desc}\"."
+            )
+        return lines
+
+    def _is_ooc_action_text(self, action_text: object) -> bool:
+        return bool(re.match(r"\s*\[OOC\b", str(action_text or ""), re.IGNORECASE))
+
+    @staticmethod
+    def _ooc_help_requested(action_text: object) -> bool:
+        text = " ".join(str(action_text or "").strip().lower().split())
+        if not text:
+            return False
+        markers = (
+            "hint",
+            "stuck",
+            "confused",
+            "unclear",
+            "lost",
+            "what do i do",
+            "what should i do",
+            "where do i go",
+            "railroad",
+            "railroading",
+            "forced",
+            "pushy",
+            "guide me",
+            "nudge",
+            "help me",
+        )
+        return any(marker in text for marker in markers)
+
+    def _ooc_prompt_extra_lines(
+        self,
+        campaign: Campaign,
+        campaign_state: Dict[str, object],
+        player: Player,
+        player_state: Dict[str, object],
+        action_text: str,
+    ) -> list[str]:
+        if not self._is_ooc_action_text(action_text):
+            return []
+
+        lines = [
+            "OOC_DIRECTIVE: PLAYER_ACTION is out-of-character direct player-to-GM communication.",
+            "You MUST address the OOC substance directly in this response instead of continuing the same pressure unchanged.",
+            "Treat OOC hint/stuck/railroading feedback as authoritative signal about player experience.",
+            "Give concrete, actionable guidance or scene adjustment grounded in visible facts. Do not hand-wave, moralize, or repeat the blocked premise.",
+            "Default to little or no in-world advancement on this turn unless the player explicitly requested both OOC clarification and an in-world action.",
+        ]
+        if not self._ooc_help_requested(action_text):
+            return lines
+
+        viewer_slug = self._player_slug_key(player_state.get("character_name"))
+        viewer_location_key = self._room_key_from_player_state(player_state).lower()
+        visible_hints = self._plot_hints_for_viewer(
+            campaign_state,
+            viewer_actor_id=str(player.actor_id or ""),
+            viewer_slug=viewer_slug,
+            viewer_location_key=viewer_location_key,
+            limit=5,
+        )
+        visible_threads = []
+        for row in self._plot_threads_from_state(campaign_state).values():
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("status") or "") != "active":
+                continue
+            if not self._plot_thread_visible_to_viewer(
+                row,
+                viewer_actor_id=str(player.actor_id or ""),
+                viewer_slug=viewer_slug,
+                viewer_location_key=viewer_location_key,
+            ):
+                continue
+            visible_threads.append(row)
+        if visible_hints:
+            lines.append(
+                f"OOC_VISIBLE_HINTS: {self._dump_json(visible_hints[:5])}"
+            )
+        elif visible_threads:
+            fallback_threads = []
+            for row in visible_threads[:5]:
+                fallback_threads.append(
+                    {
+                        "thread": str(row.get('thread') or '').strip(),
+                        "setup": " ".join(str(row.get("setup") or "").split())[:220],
+                        "hint": " ".join(str(row.get("hint") or "").split())[:220],
+                    }
+                )
+            lines.append(
+                f"OOC_ACTIVE_VISIBLE_THREADS: {self._dump_json(fallback_threads)}"
+            )
+        lines.append(
+            "If the player asked for help, respond with specific next-step options or an explicit clue, not generic encouragement."
+        )
+        return lines
+
+    # -- Passive NPC reuse / SMS follow-up nudges --
+    # Probability constants for per-turn nudge rolls.
+    NPC_NUDGE_CHANCE = 0.30       # 30% chance to nudge NPC reuse
+    SMS_REPLY_NUDGE_CHANCE = 0.40  # 40% chance to nudge SMS reply when unanswered threads exist
+    SMS_REPLY_NUDGE_STATE_KEY = "_sms_reply_nudge_state"
+    SMS_REPLY_NUDGE_MAX_PER_THREAD = 3
+
+    def _passive_npc_sms_nudge_lines(
+        self,
+        campaign: Campaign,
+        campaign_state: Dict[str, object],
+        player: Player,
+        player_state: Dict[str, object],
+    ) -> list[str]:
+        """Generate prompt nudge lines encouraging passive NPC activity.
+
+        Called on every turn. Uses probability rolls to decide whether to
+        inject a nudge for:
+        - Bringing an off-scene NPC back into the current scene
+        - Having an NPC reply to or initiate an SMS conversation
+        """
+        lines: list[str] = []
+
+        # --- Passive SMS reply nudge ---
+        if random.random() < self.SMS_REPLY_NUDGE_CHANCE:
+            actor_id = str(player.actor_id or "")
+            contact_roster = self._sms_contact_roster(campaign)
+            unread_summary = self._sms_unread_summary_for_player(
+                campaign_state,
+                actor_id=actor_id,
+                player_state=player_state,
+                contact_roster=contact_roster,
+            )
+            unread_threads = self._coerce_non_negative_int(
+                unread_summary.get("threads", 0), default=0
+            )
+            # Also check for threads where the last message was FROM the player (unanswered by NPC)
+            sms_threads = self._sms_threads_from_state(campaign_state)
+            player_aliases = self._sms_player_aliases(actor_id=actor_id, player_state=player_state)
+            player_registry = self._campaign_player_registry(campaign.id, self._session_factory)
+            player_identity_keys: set[str] = set()
+            for registry_row in (player_registry.get("by_actor_id", {}) or {}).values():
+                if not isinstance(registry_row, dict):
+                    continue
+                for raw_value in (
+                    registry_row.get("actor_id"),
+                    registry_row.get("name"),
+                    registry_row.get("slug"),
+                    registry_row.get("discord_mention"),
+                ):
+                    key = self._sms_normalize_thread_key(raw_value)
+                    if key:
+                        player_identity_keys.add(key)
+            current_location_key = self._room_key_from_player_state(player_state).lower()
+            present_npc_keys: set[str] = set()
+            for slug, payload in (self.get_campaign_characters(campaign) or {}).items():
+                if not isinstance(payload, dict):
+                    continue
+                if str(payload.get("location") or "").strip().lower() != current_location_key:
+                    continue
+                if payload.get("deceased_reason"):
+                    continue
+                slug_key = self._sms_normalize_thread_key(slug)
+                name_key = self._sms_normalize_thread_key(payload.get("name") or slug)
+                if slug_key:
+                    present_npc_keys.add(slug_key)
+                if name_key:
+                    present_npc_keys.add(name_key)
+            raw_nudge_state = campaign_state.get(self.SMS_REPLY_NUDGE_STATE_KEY)
+            if isinstance(raw_nudge_state, dict):
+                nudge_state = raw_nudge_state
+            else:
+                nudge_state = {}
+                campaign_state[self.SMS_REPLY_NUDGE_STATE_KEY] = nudge_state
+            unanswered_by_npc: list[tuple[str, str, str]] = []
+            merged_threads: dict[str, dict[str, Any]] = {}
+
+            def _thread_is_other_player_contact(*raw_values: object) -> bool:
+                normalized_values = {
+                    self._sms_normalize_thread_key(raw)
+                    for raw in raw_values
+                }
+                normalized_values = {
+                    value for value in normalized_values if value and value not in player_aliases
+                }
+                return bool(normalized_values & player_identity_keys)
+
+            for thread_order, (thread_key, thread_data) in enumerate(sms_threads.items()):
+                if not isinstance(thread_data, dict):
+                    continue
+                messages = thread_data.get("messages")
+                if not isinstance(messages, list) or not messages:
+                    continue
+                visible_messages = self._sms_visible_messages_for_viewer(
+                    thread_data,
+                    viewer_actor_id=actor_id,
+                    player_state=player_state,
+                )
+                if not visible_messages:
+                    continue
+                resolved_contact = self._sms_resolved_contact(
+                    str(thread_key),
+                    thread_data,
+                    viewer_actor_id=actor_id,
+                    player_state=player_state,
+                    contact_roster=contact_roster,
+                    visible_messages=visible_messages,
+                )
+                canonical_thread = self._sms_normalize_thread_key(
+                    resolved_contact.get("thread") or thread_key
+                ) or self._sms_normalize_thread_key(thread_key) or str(thread_key)
+                merged_entry = merged_threads.setdefault(
+                    canonical_thread,
+                    {
+                        "thread": canonical_thread,
+                        "label": str(
+                            resolved_contact.get("label")
+                            or thread_data.get("label")
+                            or thread_key
+                        ).strip()[:40],
+                        "resolved_thread": str(
+                            resolved_contact.get("thread")
+                            or canonical_thread
+                        ).strip(),
+                        "messages": [],
+                    },
+                )
+                for msg_index, msg in enumerate(visible_messages):
+                    if not isinstance(msg, dict):
+                        continue
+                    merged_entry["messages"].append(
+                        {
+                            "row": msg,
+                            "sort_key": (
+                                self._coerce_non_negative_int(msg.get("turn_id", 0), default=0),
+                                self._coerce_non_negative_int(msg.get("day", 0), default=0),
+                                self._coerce_non_negative_int(msg.get("hour", 0), default=0),
+                                self._coerce_non_negative_int(msg.get("minute", 0), default=0),
+                                self._coerce_non_negative_int(msg.get("seq", 0), default=0),
+                                thread_order,
+                                msg_index,
+                            ),
+                        }
+                    )
+            for merged_entry in merged_threads.values():
+                merged_messages = merged_entry.get("messages") or []
+                if not isinstance(merged_messages, list) or not merged_messages:
+                    continue
+                merged_messages.sort(key=lambda item: item.get("sort_key") or ())
+                last_msg = merged_messages[-1].get("row") if isinstance(merged_messages[-1], dict) else None
+                if not isinstance(last_msg, dict):
+                    continue
+                from_norm = self._sms_normalize_thread_key(last_msg.get("from"))
+                if from_norm and from_norm in player_aliases:
+                    counterpart_keys = {
+                        self._sms_normalize_thread_key(merged_entry.get("thread")),
+                        self._sms_normalize_thread_key(merged_entry.get("resolved_thread")),
+                        self._sms_normalize_thread_key(merged_entry.get("label")),
+                    }
+                    counterpart_keys = {key for key in counterpart_keys if key}
+                    nonself_counterpart_keys = {
+                        key for key in counterpart_keys if key not in player_aliases
+                    }
+                    if not nonself_counterpart_keys:
+                        continue
+                    if _thread_is_other_player_contact(*counterpart_keys):
+                        continue
+                    if nonself_counterpart_keys & present_npc_keys:
+                        continue
+                    thread_key_norm = self._sms_normalize_thread_key(
+                        merged_entry.get("thread") or merged_entry.get("resolved_thread")
+                    )
+                    if not thread_key_norm:
+                        continue
+                    signature = "|".join(
+                        [
+                            str(self._coerce_non_negative_int(last_msg.get("turn_id", 0), default=0)),
+                            str(self._coerce_non_negative_int(last_msg.get("day", 0), default=0)),
+                            str(self._coerce_non_negative_int(last_msg.get("hour", 0), default=0)),
+                            str(self._coerce_non_negative_int(last_msg.get("minute", 0), default=0)),
+                            str(self._coerce_non_negative_int(last_msg.get("seq", 0), default=0)),
+                            str(from_norm or ""),
+                            str(self._sms_normalize_thread_key(last_msg.get("to")) or ""),
+                            " ".join(str(last_msg.get("message") or "").split())[:160],
+                        ]
+                    )
+                    prior_state = nudge_state.get(thread_key_norm)
+                    if isinstance(prior_state, dict):
+                        prior_signature = str(prior_state.get("last_signature") or "")
+                        prior_count = self._coerce_non_negative_int(prior_state.get("count", 0), default=0)
+                    else:
+                        prior_signature = ""
+                        prior_count = 0
+                    if prior_signature != signature:
+                        prior_count = 0
+                    if prior_count >= self.SMS_REPLY_NUDGE_MAX_PER_THREAD:
+                        continue
+                    label = str(merged_entry.get("label") or "").strip()[:40]
+                    if label:
+                        unanswered_by_npc.append((label, thread_key_norm, signature))
+            if unanswered_by_npc:
+                picks = unanswered_by_npc[:2]
+                names_str = " and ".join(label for label, _thread_key, _signature in picks)
+                lines.append(
+                    f"SMS_REPLY_NUDGE: The player has unanswered outgoing SMS to {names_str}. "
+                    f"Consider having the NPC reply via sms_write during this turn — "
+                    f"people generally respond to texts, and silence without narrative reason feels like a dropped thread. "
+                    f"If the NPC would plausibly delay, narrate a brief reason (busy, thinking, ignoring)."
+                )
+                for _label, thread_key_norm, signature in picks:
+                    prior_state = nudge_state.get(thread_key_norm)
+                    if isinstance(prior_state, dict) and str(prior_state.get("last_signature") or "") == signature:
+                        next_count = self._coerce_non_negative_int(prior_state.get("count", 0), default=0) + 1
+                    else:
+                        next_count = 1
+                    nudge_state[thread_key_norm] = {
+                        "last_signature": signature,
+                        "count": next_count,
+                    }
+            elif unread_threads > 0:
+                labels = unread_summary.get("labels", [])
+                if labels:
+                    filtered_labels = [
+                        str(label)
+                        for label in labels
+                        if self._sms_normalize_thread_key(label) not in player_aliases
+                        if not _thread_is_other_player_contact(
+                            *[part.strip() for part in str(label).split("↔") if part.strip()]
+                        )
+                    ]
+                    names_str = ", ".join(filtered_labels[:2])
+                    if not names_str:
+                        return lines
+                    lines.append(
+                        f"SMS_ACTIVITY_NUDGE: There are unread SMS threads from {names_str}. "
+                        f"If narratively appropriate, the character's phone could buzz, "
+                        f"or an NPC could mention they tried to reach the player."
+                    )
+
+        return lines
+
+    def _increment_auto_fix_counter(
+        self,
+        campaign_state: Dict[str, object],
+        key: str,
+        amount: int = 1,
+    ) -> None:
+        if not isinstance(campaign_state, dict):
+            return
+        safe_key = re.sub(r"[^a-z0-9_]+", "_", str(key or "").strip().lower()).strip("_")
+        if not safe_key:
+            return
+        try:
+            safe_amount = max(1, int(amount))
+        except (TypeError, ValueError):
+            safe_amount = 1
+        counters = campaign_state.get(self.AUTO_FIX_COUNTERS_KEY)
+        if not isinstance(counters, dict):
+            counters = {}
+            campaign_state[self.AUTO_FIX_COUNTERS_KEY] = counters
+        current = self._coerce_non_negative_int(counters.get(safe_key, 0), default=0)
+        counters[safe_key] = current + safe_amount
+
+    def _ensure_game_time_progress(
+        self,
+        campaign_state: Dict[str, object],
+        pre_turn_game_time: Dict[str, int],
+        *,
+        action_text: str,
+        narration_text: str,
+    ) -> Dict[str, object]:
+        if not isinstance(campaign_state, dict):
+            return campaign_state
+        pre_snapshot = (
+            pre_turn_game_time
+            if isinstance(pre_turn_game_time, dict)
+            else self._extract_game_time_snapshot(campaign_state)
+        )
+        cur_snapshot = self._extract_game_time_snapshot(campaign_state)
+        pre_total = self._game_time_to_total_minutes(pre_snapshot)
+        cur_total = self._game_time_to_total_minutes(cur_snapshot)
+        start_day_of_week = self._campaign_start_day_of_week(campaign_state)
+        time_skip_request = self._extract_time_skip_request(action_text)
+
+        # Keep derived fields canonical when model already advanced time.
+        if cur_total > pre_total:
+            if time_skip_request is None and not self._is_ooc_action_text(action_text):
+                speed_multiplier = self._speed_multiplier_from_state(campaign_state)
+                min_step = self._effective_min_turn_advance_minutes(speed_multiplier)
+                cur_total = max(cur_total, pre_total + min_step)
+            campaign_state["game_time"] = self._game_time_from_total_minutes(
+                cur_total,
+                start_day_of_week=start_day_of_week,
+            )
+            return campaign_state
+
+        # Meta/OOC turns do not auto-advance in-game time.
+        if self._is_ooc_action_text(action_text):
+            campaign_state["game_time"] = self._game_time_from_total_minutes(
+                cur_total,
+                start_day_of_week=start_day_of_week,
+            )
+            return campaign_state
+
+        if time_skip_request is not None:
+            base_minutes = self._coerce_non_negative_int(
+                time_skip_request.get("minutes", 60), default=60
+            )
+        else:
+            base_minutes = self._estimate_turn_time_advance_minutes(
+                action_text, narration_text
+            )
+        speed_multiplier = self._speed_multiplier_from_state(campaign_state)
+        min_step = self._effective_min_turn_advance_minutes(speed_multiplier)
+        scaled_minutes = int(round(base_minutes * speed_multiplier))
+        delta_minutes = max(min_step, scaled_minutes)
+        if time_skip_request is None:
+            delta_minutes = min(self.MAX_TURN_ADVANCE_MINUTES, delta_minutes)
+        else:
+            delta_minutes = min(7 * 24 * 60, delta_minutes)
+
+        # If model froze or regressed time, force monotonic advance from pre-turn time.
+        new_total = max(pre_total, cur_total) + delta_minutes
+        campaign_state["game_time"] = self._game_time_from_total_minutes(
+            new_total,
+            start_day_of_week=start_day_of_week,
+        )
+        self._increment_auto_fix_counter(
+            campaign_state,
+            "game_time_auto_advance",
+        )
+        self._game_log(
+            "GAME TIME AUTO-ADVANCE",
+            (
+                f"pre=Day {pre_snapshot.get('day')} {int(pre_snapshot.get('hour', 0)):02d}:"
+                f"{int(pre_snapshot.get('minute', 0)):02d} "
+                f"post_model=Day {cur_snapshot.get('day')} {int(cur_snapshot.get('hour', 0)):02d}:"
+                f"{int(cur_snapshot.get('minute', 0)):02d} "
+                f"delta_min={delta_minutes} speed={speed_multiplier}"
+                + (
+                    f" explicit_time_skip={time_skip_request.get('minutes')}"
+                    if time_skip_request is not None
+                    else ""
+                )
+            ),
+        )
+        return campaign_state
+
+    def _record_turn_game_time(
+        self,
+        campaign_state: Dict[str, object],
+        turn_id: Optional[int],
+        game_time: Optional[Dict[str, int]],
+    ) -> None:
+        if not isinstance(campaign_state, dict) or turn_id is None:
+            return
+        if not isinstance(game_time, dict):
+            return
+        turn_key = str(int(turn_id))
+        index = campaign_state.get(self.TURN_TIME_INDEX_KEY)
+        if not isinstance(index, dict):
+            index = {}
+            campaign_state[self.TURN_TIME_INDEX_KEY] = index
+        index[turn_key] = {
+            "day": self._coerce_non_negative_int(game_time.get("day", 1), default=1) or 1,
+            "hour": min(
+                23, max(0, self._coerce_non_negative_int(game_time.get("hour", 0), default=0))
+            ),
+            "minute": min(
+                59, max(0, self._coerce_non_negative_int(game_time.get("minute", 0), default=0))
+            ),
+        }
+        if len(index) > self.MAX_TURN_TIME_ENTRIES:
+            keyed = []
+            for key in index.keys():
+                try:
+                    keyed.append((int(key), key))
+                except (TypeError, ValueError):
+                    continue
+            keyed.sort()
+            to_drop = len(index) - self.MAX_TURN_TIME_ENTRIES
+            for _, key in keyed[:to_drop]:
+                index.pop(key, None)
+
+    def _action_requests_clock_time(self, action_text: str) -> bool:
+        text = " ".join(str(action_text or "").strip().lower().split())
+        if not text:
+            return False
+        return any(
+            token in text
+            for token in (
+                "what time",
+                "current time",
+                "check time",
+                "clock",
+                "time is it",
+            )
+        )
+
+    def _narration_has_explicit_clock_time(self, narration_text: str) -> bool:
+        text = str(narration_text or "")
+        if not text:
+            return False
+        return bool(re.search(r"\b(?:[01]?\d|2[0-3]):[0-5]\d\b", text))
+
+    def _player_known_game_time(
+        self,
+        player: Optional[Player],
+        *,
+        fallback_time: Optional[Dict[str, int]] = None,
+    ) -> Dict[str, int]:
+        fallback_snapshot = self._extract_game_time_snapshot(
+            {"game_time": fallback_time or {}}
+        )
+        if player is None:
+            return fallback_snapshot
+        player_state = self.get_player_state(player)
+        known_time = player_state.get("game_time")
+        if not isinstance(known_time, dict) or not known_time:
+            return fallback_snapshot
+        return self._extract_game_time_snapshot({"game_time": known_time})
+
+    def _set_player_known_game_time(
+        self,
+        player: Player,
+        game_time: Dict[str, int],
+        *,
+        campaign_state: Optional[Dict[str, object]] = None,
+        start_day_of_week: str | None = None,
+    ) -> None:
+        player_state = self.get_player_state(player)
+        resolved_start_day = start_day_of_week
+        if not resolved_start_day and isinstance(campaign_state, dict):
+            resolved_start_day = self._campaign_start_day_of_week(campaign_state)
+        if not resolved_start_day:
+            resolved_start_day = self._infer_start_day_of_week_from_game_time(game_time)
+        if not resolved_start_day:
+            resolved_start_day = "monday"
+        player_state["game_time"] = self._game_time_from_total_minutes(
+            self._game_time_to_total_minutes(game_time),
+            start_day_of_week=resolved_start_day,
+        )
+        with self._session_factory() as session:
+            row = session.get(Player, player.id)
