@@ -19702,3 +19702,548 @@ class GameEmulator:
         )
         with self._session_factory() as session:
             row = session.get(Player, player.id)
+            if row is not None:
+                row.state_json = self._dump_json(player_state)
+                row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                session.commit()
+                player.state_json = row.state_json
+
+    def _sync_game_time_to_player_state(
+        self,
+        state_update: Dict[str, object],
+        player_state_update: Dict[str, object],
+    ) -> Dict[str, object]:
+        """Copy game_time from state_update into player_state_update.
+
+        The model places game_time in state_update (campaign-wide), but the
+        player card is built from player_state which is only populated via
+        player_state_update.  Without this bridge the player card's game_time
+        goes stale.
+        """
+        if not isinstance(state_update, dict) or not isinstance(player_state_update, dict):
+            return player_state_update
+        gt = state_update.get("game_time")
+        if isinstance(gt, dict) and gt:
+            player_state_update.setdefault("game_time", gt)
+        return player_state_update
+
+    # ── Location Sync ──────────────────────────────────────────────────
+
+    @staticmethod
+    def _normalize_location_text(value: object) -> str:
+        return re.sub(r"\s+", " ", str(value or "").strip())
+
+    def _location_state_key(self, value: object) -> str:
+        text = self._normalize_location_text(value).lower()
+        if not text:
+            return ""
+        return re.sub(r"[^a-z0-9]+", "-", text).strip("-")[:100]
+
+    def _active_location_modifications_for_prompt(
+        self,
+        campaign_state: Dict[str, object],
+        player_state: Dict[str, object],
+    ) -> Dict[str, object]:
+        if not isinstance(campaign_state, dict) or not isinstance(player_state, dict):
+            return {}
+        raw_locations = campaign_state.get("locations")
+        if not isinstance(raw_locations, dict):
+            return {}
+        candidate_keys: List[str] = []
+        for raw in (
+            player_state.get("location"),
+            player_state.get("room_title"),
+            player_state.get("room_summary"),
+        ):
+            key = self._location_state_key(raw)
+            if key and key not in candidate_keys:
+                candidate_keys.append(key)
+        if not candidate_keys:
+            return {}
+        for key in candidate_keys:
+            row = raw_locations.get(key)
+            if not isinstance(row, dict):
+                continue
+            mods = row.get("modifications")
+            if isinstance(mods, list):
+                clean_mods = []
+                for item in mods[:24]:
+                    item_text = " ".join(str(item or "").strip().split())[:180]
+                    if item_text:
+                        clean_mods.append(item_text)
+                if clean_mods:
+                    return {
+                        "location_key": key,
+                        "modifications": clean_mods,
+                    }
+            elif isinstance(mods, dict) and mods:
+                return {
+                    "location_key": key,
+                    "modifications": mods,
+                }
+        return {}
+
+    def _resolve_player_location_for_state_sync(
+        self, player_state: Dict[str, object]
+    ) -> str:
+        if not isinstance(player_state, dict):
+            return ""
+        for key in ("location", "room_title", "room_summary"):
+            text = self._normalize_location_text(player_state.get(key))
+            if text:
+                return text[:160]
+        return ""
+
+    def _player_entity_aliases_for_state_sync(
+        self,
+        player_state: Dict[str, object],
+    ) -> List[str]:
+        aliases: List[str] = []
+        seen: set[str] = set()
+
+        def _add(raw: object) -> None:
+            slug = self._player_slug_key(raw)
+            if not slug or slug in seen:
+                return
+            seen.add(slug)
+            aliases.append(slug)
+
+        name = str(player_state.get("character_name") or "").strip()
+        if not name:
+            return aliases
+        _add(name)
+        for sep in (",", "(", " - "):
+            if sep in name:
+                _add(name.split(sep, 1)[0].strip())
+        words = [part for part in re.split(r"\s+", name) if part]
+        if words:
+            _add(words[0])
+        return aliases
+
+    def _sync_player_states_from_campaign_entities(
+        self,
+        campaign: Campaign,
+        campaign_state: Dict[str, object],
+        *,
+        skip_actor_id: Optional[str] = None,
+    ) -> int:
+        if not isinstance(campaign_state, dict):
+            return 0
+        synced = 0
+        relevant_keys = (
+            "location",
+            "room_title",
+            "room_summary",
+            "room_description",
+            "exits",
+            "current_status",
+        )
+        with self._session_factory() as session:
+            players = session.query(Player).filter(Player.campaign_id == campaign.id).all()
+            for target in players:
+                actor_id = getattr(target, "actor_id", None)
+                if skip_actor_id is not None and actor_id == skip_actor_id:
+                    continue
+                target_state = self.get_player_state(target)
+                entity_state = None
+                for alias in self._player_entity_aliases_for_state_sync(target_state):
+                    candidate = campaign_state.get(alias)
+                    if isinstance(candidate, dict) and any(
+                        key in candidate for key in relevant_keys
+                    ):
+                        entity_state = candidate
+                        break
+                if not isinstance(entity_state, dict):
+                    continue
+
+                changed = False
+                old_location = str(target_state.get("location") or "").strip()
+                new_location = str(entity_state.get("location") or "").strip()
+                if new_location and new_location != old_location:
+                    target_state["location"] = new_location
+                    changed = True
+                    if "room_title" in entity_state:
+                        target_state["room_title"] = entity_state.get("room_title")
+                    else:
+                        target_state.pop("room_title", None)
+                    if "room_summary" in entity_state:
+                        target_state["room_summary"] = entity_state.get("room_summary")
+                    else:
+                        target_state.pop("room_summary", None)
+                    if "room_description" in entity_state:
+                        target_state["room_description"] = entity_state.get("room_description")
+                    else:
+                        target_state.pop("room_description", None)
+                    if "exits" in entity_state:
+                        target_state["exits"] = entity_state.get("exits")
+                    else:
+                        target_state.pop("exits", None)
+
+                for key in ("current_status",):
+                    if key in entity_state and entity_state.get(key) != target_state.get(key):
+                        target_state[key] = entity_state.get(key)
+                        changed = True
+
+                if changed:
+                    target.state_json = self._dump_json(target_state)
+                    synced += 1
+            session.commit()
+        return synced
+
+    def _normalize_co_located_player_slugs(
+        self,
+        raw_value: object,
+        *,
+        actor_slug: str = "",
+    ) -> List[str]:
+        if not isinstance(raw_value, list):
+            return []
+        actor_slug_key = self._player_slug_key(actor_slug)
+        out: List[str] = []
+        seen: set[str] = set()
+        for item in raw_value:
+            slug = self._player_slug_key(item)
+            if not slug or slug == actor_slug_key or slug in seen:
+                continue
+            seen.add(slug)
+            out.append(slug)
+        return out
+
+    def _sync_marked_co_located_players(
+        self,
+        campaign_id: str,
+        source_actor_id: str,
+        source_state: Dict[str, object],
+        player_slugs: List[str],
+    ) -> int:
+        if not isinstance(source_state, dict) or not isinstance(player_slugs, list):
+            return 0
+        slug_set = {
+            self._player_slug_key(item)
+            for item in player_slugs
+            if self._player_slug_key(item)
+        }
+        if not slug_set:
+            return 0
+        has_room_context = any(
+            source_state.get(key)
+            for key in ("room_id", "location", "room_title", "room_summary", "room_description")
+        )
+        if not has_room_context:
+            return 0
+        changed = 0
+        with self._session_factory() as session:
+            targets = (
+                session.query(Player).filter(
+                    Player.campaign_id == campaign_id,
+                    Player.actor_id != source_actor_id,
+                )
+                .all()
+            )
+            for target in targets:
+                target_state = self.get_player_state(target)
+                target_slug = self._player_slug_key(target_state.get("character_name"))
+                fallback_slug = self._player_slug_key(f"player-{getattr(target, 'actor_id', '')}")
+                if target_slug not in slug_set and fallback_slug not in slug_set:
+                    continue
+                before = dict(target_state)
+                for key in self.ROOM_STATE_KEYS:
+                    src_val = source_state.get(key)
+                    if src_val is None:
+                        target_state.pop(key, None)
+                    else:
+                        target_state[key] = src_val
+                if target_state == before:
+                    continue
+                target.state_json = self._dump_json(target_state)
+                target.last_active_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                changed += 1
+            session.commit()
+        return changed
+
+    def _auto_sync_companion_locations(
+        self,
+        campaign_state: Dict[str, object],
+        *,
+        player_state: Dict[str, object],
+        narration_text: str,
+    ) -> int:
+        if not isinstance(campaign_state, dict):
+            return 0
+        player_location = self._resolve_player_location_for_state_sync(player_state)
+        if not player_location:
+            return 0
+        changed = 0
+        for raw_key, raw_value in campaign_state.items():
+            key = str(raw_key or "")
+            if key in self.MODEL_STATE_EXCLUDE_KEYS:
+                continue
+            if not isinstance(raw_value, dict):
+                continue
+            if "location" not in raw_value:
+                continue
+            current_location = self._normalize_location_text(raw_value.get("location"))
+            if not current_location or current_location == player_location:
+                continue
+            follows_flag = any(
+                bool(raw_value.get(flag))
+                for flag in (
+                    "follows_player",
+                    "following_player",
+                    "with_player",
+                    "companion",
+                    "pet",
+                    "at_heels",
+                )
+            )
+            if not follows_flag:
+                names = self._entity_name_candidates_for_sync(key, raw_value)
+                if not self._narration_implies_entity_with_player(
+                    narration_text, names
+                ):
+                    continue
+            raw_value["location"] = player_location
+            changed += 1
+        return changed
+
+    def _auto_sync_character_locations(
+        self,
+        campaign: Campaign,
+        *,
+        player_state: Dict[str, object],
+        narration_text: str,
+    ) -> int:
+        player_location = self._resolve_player_location_for_state_sync(player_state)
+        if not player_location:
+            return 0
+        characters = self.get_campaign_characters(campaign)
+        if not isinstance(characters, dict) or not characters:
+            return 0
+        changed = 0
+        for slug, entry in characters.items():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("deceased_reason"):
+                continue
+            current_location = self._normalize_location_text(entry.get("location"))
+            if not current_location or current_location == player_location:
+                continue
+            names = self._entity_name_candidates_for_sync(slug, entry)
+            if not (
+                self._narration_implies_entity_with_player(narration_text, names)
+                or self._narration_mentions_entity_in_active_scene(
+                    narration_text, names
+                )
+            ):
+                continue
+            entry["location"] = player_location
+            changed += 1
+        if changed:
+            with self._session_factory() as session:
+                row = session.get(Campaign, campaign.id)
+                if row:
+                    row.characters_json = self._dump_json(characters)
+                    session.commit()
+        return changed
+
+    def _sync_npc_locations_from_state_to_roster(
+        self,
+        campaign: Campaign,
+        state_update: Dict[str, object],
+    ) -> int:
+        """Propagate NPC location data from state_update overlay into characters_json.
+
+        When the model puts NPC mutable fields (especially ``location`` and
+        ``current_status``) inside ``state_update.<slug>`` instead of
+        ``character_updates.<slug>``, the campaign_state overlay gets updated
+        but the persistent roster (``characters_json``) stays stale.  This
+        method detects those cases and patches the roster so both stores agree.
+        """
+        if not isinstance(state_update, dict):
+            return 0
+        characters = self.get_campaign_characters(campaign)
+        if not isinstance(characters, dict) or not characters:
+            return 0
+        overlay_mutable = {"location", "current_status", "allegiance", "evolving_personality"}
+        changed = 0
+        for slug, overlay in state_update.items():
+            if not isinstance(overlay, dict):
+                continue
+            if slug not in characters:
+                continue
+            entry = characters[slug]
+            if not isinstance(entry, dict):
+                continue
+            for field in overlay_mutable:
+                if field not in overlay:
+                    continue
+                new_val = overlay[field]
+                if new_val is None:
+                    continue
+                old_val = entry.get(field)
+                if old_val != new_val:
+                    entry[field] = new_val
+                    changed += 1
+        if changed:
+            with self._session_factory() as session:
+                row = session.get(Campaign, campaign.id)
+                if row:
+                    row.characters_json = self._dump_json(characters)
+                    session.commit()
+            self._game_log(
+                "NPC ROSTER SYNC FROM STATE_UPDATE",
+                f"Patched {changed} field(s) in characters_json from state_update overlay",
+            )
+        return changed
+
+    def _sync_active_player_character_location(
+        self,
+        campaign: Campaign,
+        *,
+        player_state: Dict[str, object],
+    ) -> int:
+        player_location = self._resolve_player_location_for_state_sync(player_state)
+        if not player_location:
+            return 0
+        character_name = self._normalize_location_text(
+            player_state.get("character_name")
+        ).lower()
+        if not character_name:
+            return 0
+        characters = self.get_campaign_characters(campaign)
+        if not isinstance(characters, dict) or not characters:
+            return 0
+
+        target_slug = self._resolve_existing_character_slug(characters, character_name)
+        if target_slug is None:
+            for slug, entry in characters.items():
+                if not isinstance(entry, dict):
+                    continue
+                entry_name = self._normalize_location_text(entry.get("name")).lower()
+                if entry_name and entry_name == character_name:
+                    target_slug = slug
+                    break
+        if target_slug is None:
+            return 0
+
+        entry = characters.get(target_slug)
+        if not isinstance(entry, dict):
+            return 0
+        current_location = self._normalize_location_text(entry.get("location"))
+        if current_location == player_location:
+            return 0
+        entry["location"] = player_location
+        with self._session_factory() as session:
+            row = session.get(Campaign, campaign.id)
+            if row:
+                row.characters_json = self._dump_json(characters)
+                session.commit()
+        return 1
+
+    # ── Turn Visibility / Scene Output ──────────────────────────────────
+
+    def _is_emptyish_turn_payload(
+        self,
+        *,
+        narration: str,
+        state_update: Dict[str, object],
+        player_state_update: Dict[str, object],
+        summary_update: object,
+        xp_awarded: object,
+        scene_image_prompt: object,
+        character_updates: Dict[str, object],
+        location_updates: Dict[str, object] | None = None,
+        calendar_update: object,
+    ) -> bool:
+        text = " ".join(str(narration or "").strip().lower().split())
+        trivial_narration = text in {
+            "",
+            "the world shifts, but nothing clear emerges.",
+            "a hollow silence answers. try again.",
+            "a hollow silence answers.",
+        }
+        short_narration = len(text) < 24
+        has_world = bool(state_update) or bool(character_updates) or bool(location_updates) or bool(calendar_update)
+        has_player = bool(player_state_update)
+        has_summary = bool(str(summary_update or "").strip())
+        has_image = bool(str(scene_image_prompt or "").strip())
+        try:
+            has_xp = int(xp_awarded or 0) > 0
+        except (TypeError, ValueError):
+            has_xp = False
+        has_signal = has_world or has_player or has_summary or has_image or has_xp
+        if trivial_narration and not has_signal:
+            return True
+        if short_narration and not has_signal:
+            return True
+        return False
+
+    def _default_turn_visibility_meta(
+        self,
+        campaign: Campaign,
+        actor: Optional[Player],
+        is_private_context: bool,
+    ) -> Dict[str, object]:
+        registry = self._campaign_player_registry(
+            str(campaign.id), self._session_factory
+        )
+        actor_entry = (
+            registry.get("by_actor_id", {}).get(actor.actor_id)
+            if actor is not None
+            else None
+        )
+        actor_slug = str((actor_entry or {}).get("slug") or "").strip()
+        actor_actor_id = (actor_entry or {}).get("actor_id")
+        actor_state = self.get_player_state(actor) if actor is not None else {}
+        actor_location_key = self._room_key_from_player_state(actor_state)
+        scope = (
+            "local"
+            if actor_location_key and actor_location_key.lower() != "unknown-room"
+            else "public"
+        )
+        visible_player_slugs = [actor_slug] if actor_slug else []
+        visible_actor_ids = [actor_actor_id] if actor_actor_id is not None else []
+        if scope == "public":
+            visible_player_slugs = []
+            visible_actor_ids = []
+        return {
+            "scope": scope,
+            "actor_player_slug": actor_slug or None,
+            "actor_actor_id": actor_actor_id,
+            "visible_player_slugs": visible_player_slugs,
+            "visible_actor_ids": visible_actor_ids,
+            "location_key": (
+                actor_location_key
+                if scope == "local"
+                and actor_location_key
+                and actor_location_key.lower() != "unknown-room"
+                else None
+            ),
+            "context_key": None,
+            "aware_npc_slugs": [],
+            "source": (
+                "local-default" if scope == "local" else "public-default"
+            ),
+        }
+
+    def _normalize_turn_visibility(
+        self,
+        campaign: Campaign,
+        actor: Optional[Player],
+        raw_visibility: object,
+        *,
+        is_private_context: bool,
+    ) -> Dict[str, object]:
+        default_meta = self._default_turn_visibility_meta(
+            campaign, actor, is_private_context
+        )
+        if not isinstance(raw_visibility, dict):
+            return default_meta
+
+        scope = str(raw_visibility.get("scope") or "").strip().lower()
+        if scope not in {"public", "private", "limited", "local"}:
+            scope = str(default_meta.get("scope") or "public")
+
+        registry = self._campaign_player_registry(
+            str(campaign.id), self._session_factory
+        )
