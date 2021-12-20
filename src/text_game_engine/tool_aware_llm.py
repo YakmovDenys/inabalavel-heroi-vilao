@@ -460,3 +460,114 @@ class ToolAwareGameLLM:
             if query[i] == '"':
                 j = query.find('"', i + 1)
                 if j == -1:
+                    break
+                pieces.append(query[last:i])
+                phrase = query[i + 1 : j].strip()
+                if phrase:
+                    required.append(phrase.lower())
+                    pieces.append(phrase)
+                i = j + 1
+                last = i
+                continue
+            i += 1
+        pieces.append(query[last:])
+        return "".join(pieces), required
+
+    @staticmethod
+    def _memory_tool_turn_id_list(
+        value: object,
+        *,
+        limit: int = 24,
+    ) -> list[int]:
+        if isinstance(value, int):
+            raw_values = [value]
+        elif isinstance(value, (list, tuple, set)):
+            raw_values = list(value)
+        elif isinstance(value, str) and value.strip():
+            raw_values = re.findall(r"\d+", value)
+        else:
+            raw_values = []
+        out: list[int] = []
+        seen: set[int] = set()
+        for raw in raw_values:
+            try:
+                turn_id = int(raw)
+            except Exception:
+                continue
+            if turn_id <= 0 or turn_id in seen:
+                continue
+            seen.add(turn_id)
+            out.append(turn_id)
+            if len(out) >= max(1, int(limit)):
+                break
+        return out
+
+    @classmethod
+    def _memory_tool_records_from_text(cls, text: object) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = []
+        for line in str(text or "").splitlines():
+            stripped = line.strip()
+            if not stripped or not stripped.startswith("{"):
+                continue
+            try:
+                row = json.loads(stripped)
+            except Exception:
+                continue
+            if isinstance(row, dict):
+                records.append(row)
+        return records
+
+    @classmethod
+    def _memory_tool_turn_ids_from_text(cls, text: object) -> list[int]:
+        out: list[int] = []
+        seen: set[int] = set()
+        for row in cls._memory_tool_records_from_text(text):
+            row_kind = str(row.get("kind") or "").strip().lower()
+            row_turn_id = 0
+            if row_kind == "memory_turn_result":
+                try:
+                    row_turn_id = int(row.get("turn_id") or 0)
+                except Exception:
+                    row_turn_id = 0
+            elif (
+                row_kind == "memory_hit"
+                and str(row.get("memory_type") or "").strip().lower() == "turn"
+            ):
+                try:
+                    row_turn_id = int(row.get("turn_id") or 0)
+                except Exception:
+                    row_turn_id = 0
+            if row_turn_id <= 0 or row_turn_id in seen:
+                continue
+            seen.add(row_turn_id)
+            out.append(row_turn_id)
+        return out
+
+    @staticmethod
+    def _memory_tool_turn_id_from_row(row: dict[str, Any]) -> int:
+        row_kind = str(row.get("kind") or "").strip().lower()
+        row_turn_id = 0
+        if row_kind == "memory_turn_result":
+            try:
+                row_turn_id = int(row.get("turn_id") or 0)
+            except Exception:
+                row_turn_id = 0
+        elif (
+            row_kind == "memory_hit"
+            and str(row.get("memory_type") or "").strip().lower() == "turn"
+        ):
+            try:
+                row_turn_id = int(row.get("turn_id") or 0)
+            except Exception:
+                row_turn_id = 0
+        return row_turn_id
+
+    def _memory_tool_excluded_turn_ids_from_recent_context(
+        self,
+        campaign_id: str,
+        actor_id: str | None,
+    ) -> set[int]:
+        emulator = self._emulator
+        actor_id_text = str(actor_id or "").strip()
+        if emulator is None or not actor_id_text:
+            return set()
