@@ -1,0 +1,462 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from datetime import UTC, datetime
+from fnmatch import fnmatch
+from typing import Any, Callable
+from urllib.parse import quote_plus, urlparse
+
+logger = logging.getLogger(__name__)
+
+from .completion_phase import PHASE_NARRATION, PHASE_RESEARCH, phase as _completion_phase
+from .core.ports import ProgressCallback
+from .core.types import GiveItemInstruction, LLMTurnOutput, TimerInstruction
+from .persistence.sqlalchemy.models import Campaign, Player, Turn
+from .game_emulator import GameEmulator
+
+_YOUTUBE_ALLOWED_HOSTS = frozenset({
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+})
+
+
+def _is_allowed_youtube_url(text: str) -> bool:
+    parsed = urlparse(str(text or "").strip())
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    host = str(parsed.netloc or "").strip().lower()
+    if not host:
+        return False
+    if "@" in host:
+        host = host.rsplit("@", 1)[-1]
+    if ":" in host:
+        host = host.split(":", 1)[0]
+    return host in _YOUTUBE_ALLOWED_HOSTS
+
+
+def _neutralize_discord_mentions(text: object) -> str:
+    value = " ".join(str(text or "").split()).strip()
+    if not value:
+        return ""
+    value = value.replace("@everyone", "@\u200beveryone")
+    value = value.replace("@here", "@\u200bhere")
+    value = re.sub(
+        r"<@([!&]?\d+)>",
+        lambda match: f"<@\u200b{match.group(1)}>",
+        value,
+    )
+    return value
+
+
+def _strip_reasoning_from_recent_turn_jsonl(text: object) -> str:
+    lines: list[str] = []
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            payload = json.loads(line)
+        except Exception:
+            lines.append(line)
+            continue
+        if not isinstance(payload, dict):
+            lines.append(line)
+            continue
+        payload.pop("reasoning", None)
+        lines.append(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    return "\n".join(lines).strip()
+
+
+def _search_youtube_first_result(query: str) -> dict[str, str] | None:
+    text = " ".join(str(query or "").split()).strip()
+    if not text:
+        return None
+    parsed = urlparse(text)
+    if _is_allowed_youtube_url(text):
+        return {
+            "title": text,
+            "url": text,
+            "channel": "",
+        }
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        return {
+            "title": text,
+            "url": f"https://www.youtube.com/results?search_query={quote_plus(text)}",
+            "channel": "",
+        }
+    try:
+        import yt_dlp
+    except ImportError:
+        logger.warning(
+            "yt_dlp is not installed; YouTube search functionality is unavailable."
+        )
+        return {
+            "title": text,
+            "url": f"https://www.youtube.com/results?search_query={quote_plus(text)}",
+            "channel": "",
+        }
+
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "extract_flat": "in_playlist",
+        "default_search": "ytsearch1",
+    }
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"ytsearch1:{text}", download=False)
+    except Exception:
+        return {
+            "title": text,
+            "url": f"https://www.youtube.com/results?search_query={quote_plus(text)}",
+            "channel": "",
+        }
+    if not isinstance(info, dict):
+        return None
+    entries = info.get("entries")
+    entry = None
+    if isinstance(entries, list) and entries:
+        first = entries[0]
+        if isinstance(first, dict):
+            entry = first
+    if entry is None:
+        entry = info if isinstance(info, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    url = str(entry.get("webpage_url") or entry.get("url") or "").strip()
+    if url and not url.startswith("http"):
+        video_id = str(entry.get("id") or "").strip()
+        if video_id:
+            url = f"https://www.youtube.com/watch?v={video_id}"
+    title = " ".join(str(entry.get("title") or "").split()).strip()
+    channel = " ".join(
+        str(
+            entry.get("channel")
+            or entry.get("uploader")
+            or entry.get("channel_name")
+            or ""
+        ).split()
+    ).strip()
+    if not url:
+        return {
+            "title": title or text,
+            "url": f"https://www.youtube.com/results?search_query={quote_plus(text)}",
+            "channel": channel,
+        }
+    return {
+        "title": title or text,
+        "url": url,
+        "channel": channel,
+    }
+
+
+async def _notify_progress(
+    callback: ProgressCallback | None,
+    phase: str,
+    metadata: dict[str, Any] | None = None,
+) -> None:
+    """Best-effort progress notification — never raises."""
+    if callback is None:
+        return
+    try:
+        maybe = callback(phase, metadata)
+        if asyncio.iscoroutine(maybe):
+            await maybe
+    except Exception:
+        return
+
+
+class DeterministicLLM:
+    """Simple fallback LLM for bring-up and failure paths."""
+
+    @staticmethod
+    def _speed_multiplier(campaign_state: dict[str, Any] | None) -> float:
+        raw = campaign_state.get("speed_multiplier", 1.0) if isinstance(campaign_state, dict) else 1.0
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = 1.0
+        if value <= 0:
+            return 1.0
+        return max(0.1, min(10.0, value))
+
+    @staticmethod
+    def _advance_time(
+        game_time: dict[str, Any],
+        *,
+        speed_multiplier: float = 1.0,
+    ) -> dict[str, Any]:
+        day = int(game_time.get("day", 1) or 1)
+        hour = int(game_time.get("hour", 8) or 8)
+        minute = int(game_time.get("minute", 0) or 0)
+
+        base_minutes = int(getattr(GameEmulator, "DEFAULT_TURN_ADVANCE_MINUTES", 20) or 20)
+        min_minutes = int(getattr(GameEmulator, "MIN_TURN_ADVANCE_MINUTES", base_minutes) or base_minutes)
+        scaled_min_minutes = max(1, int(round(min_minutes * float(speed_multiplier or 1.0))))
+        scaled_minutes = int(round(base_minutes * float(speed_multiplier or 1.0)))
+        minute += max(scaled_min_minutes, scaled_minutes)
+        if minute >= 60:
+            hour += minute // 60
+            minute = minute % 60
+        if hour >= 24:
+            day += hour // 24
+            hour = hour % 24
+
+        if hour < 12:
+            period = "morning"
+        elif hour < 17:
+            period = "afternoon"
+        elif hour < 21:
+            period = "evening"
+        else:
+            period = "night"
+
+        return {
+            "day": day,
+            "hour": hour,
+            "minute": minute,
+            "period": period,
+            "date_label": f"Day {day}, {period.title()}",
+        }
+
+    async def complete_turn(self, context, *, progress: ProgressCallback | None = None) -> LLMTurnOutput:
+        action = (context.action or "").strip()
+        lowered = action.lower()
+        campaign_state = context.campaign_state if isinstance(context.campaign_state, dict) else {}
+        player_state = context.player_state if isinstance(getattr(context, "player_state", None), dict) else {}
+        time_model = str(campaign_state.get("time_model") or "").strip().lower()
+        if time_model == GameEmulator.TIME_MODEL_INDIVIDUAL_CLOCKS:
+            current_time = (
+                player_state.get("game_time")
+                if isinstance(player_state.get("game_time"), dict)
+                else campaign_state.get("game_time", {})
+            )
+        else:
+            current_time = campaign_state.get("game_time", {})
+        speed_multiplier = self._speed_multiplier(
+            campaign_state
+        )
+        next_time = self._advance_time(
+            current_time if isinstance(current_time, dict) else {},
+            speed_multiplier=speed_multiplier,
+        )
+
+        if any(token in lowered for token in ["look", "scan", "observe", "examine"]):
+            return LLMTurnOutput(
+                narration="You pause and take stock. The room is quiet, details sharp at the edges.",
+                state_update={"game_time": next_time},
+                summary_update="You took a careful look around.",
+                xp_awarded=1,
+                player_state_update={
+                    "room_title": "Holding Room",
+                    "room_summary": "A functional room with steel desk, chair, and one narrow door.",
+                    "location": "holding-room",
+                    "exits": ["north door", "desk drawer"],
+                },
+                scene_image_prompt=(
+                    "Sparse holding room, steel desk under fluorescent lighting, muted colors, "
+                    "narrow door with worn paint, realistic perspective"
+                ),
+            )
+
+        if any(token in lowered for token in ["wait", "rest", "sleep"]):
+            return LLMTurnOutput(
+                narration="Time passes in measured silence.",
+                state_update={"game_time": next_time},
+                summary_update="You waited and let the scene breathe.",
+                xp_awarded=0,
+                player_state_update={
+                    "room_summary": "Still in the holding room. Nothing immediate changes."
+                },
+            )
+
+        return LLMTurnOutput(
+            narration=f"You {action}. The world answers with small, immediate consequences.",
+            state_update={"game_time": next_time},
+            summary_update=f"Action resolved: {action}",
+            xp_awarded=1,
+            player_state_update={"room_summary": "You remain in control of the next move."},
+        )
+
+
+class ToolAwareGameLLM:
+    """Model adapter that reuses GameEmulator prompt + tool call semantics."""
+
+    AUTO_FIX_COUNTERS_KEY = "_auto_fix_counters"
+
+    def __init__(
+        self,
+        *,
+        session_factory,
+        completion_port,
+        temperature: float,
+        max_tokens: int,
+        max_tool_rounds: int = 4,
+        turn_visibility_default_resolver: (
+            Callable[[str | None, str | None], str] | None
+        ) = None,
+    ) -> None:
+        self._session_factory = session_factory
+        self._completion = completion_port
+        self._temperature = float(temperature)
+        self._max_tokens = int(max_tokens)
+        self._max_tool_rounds = int(max_tool_rounds)
+        self._turn_visibility_default_resolver = turn_visibility_default_resolver
+        self._fallback = DeterministicLLM()
+        self._emulator: GameEmulator | None = None
+        self._log_callback: Callable[[str, str], None] | None = None
+
+    def bind_emulator(self, emulator: GameEmulator) -> None:
+        self._emulator = emulator
+
+    def set_log_callback(self, callback: Callable[[str, str], None] | None) -> None:
+        """Set a ``(section, body) → None`` callback for request/response logging."""
+        self._log_callback = callback
+
+    def _game_log(self, section: str, body: str = "") -> None:
+        cb = self._log_callback
+        if cb is not None:
+            try:
+                cb(section, body)
+            except Exception:
+                pass
+
+    async def _complete_research(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        temperature: float,
+        max_tokens: int,
+    ) -> str | None:
+        with _completion_phase(PHASE_RESEARCH):
+            return await self._completion.complete(
+                system_prompt,
+                user_prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+
+    async def _complete_narration(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        temperature: float,
+        max_tokens: int,
+    ) -> str | None:
+        with _completion_phase(PHASE_NARRATION):
+            return await self._completion.complete(
+                system_prompt,
+                user_prompt,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+
+    @staticmethod
+    def _parse_json(text: str | None, default: Any) -> Any:
+        if not text:
+            return default
+        try:
+            return json.loads(text)
+        except Exception:
+            return default
+
+    @staticmethod
+    def _memory_tool_text_value(text: object, max_chars: int = 4000) -> str:
+        normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if len(normalized) > max_chars:
+            normalized = normalized[: max_chars - 3].rstrip() + "..."
+        return normalized
+
+    def _memory_turn_content_value(self, text: object) -> str:
+        normalized = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if self._emulator is not None:
+            try:
+                return self._emulator._strip_ephemeral_context_lines(normalized)  # noqa: SLF001
+            except Exception:
+                return normalized
+        return normalized
+
+    # Keys that are TTS-only and should never appear in context output
+    _TOOL_ROW_STRIP_KEYS = {"index", "vocal_intensity"}
+
+    @staticmethod
+    def _prune_recent_turn_tool_row(row: object) -> dict[str, Any]:
+        if not isinstance(row, dict):
+            return {}
+        cleaned: dict[str, Any] = {}
+        for key, value in row.items():
+            if str(key) in ToolAwareGameLLM._TOOL_ROW_STRIP_KEYS:
+                continue
+            normalized = value
+            if isinstance(normalized, str):
+                normalized = normalized.strip()
+                if key == "visibility" and normalized.lower() == "local":
+                    continue
+            elif isinstance(normalized, list):
+                normalized = [
+                    item.strip() if isinstance(item, str) else item
+                    for item in normalized
+                    if (item.strip() if isinstance(item, str) else item) not in ("", None)
+                ]
+            elif isinstance(normalized, dict):
+                normalized = {
+                    inner_key: inner_value
+                    for inner_key, inner_value in normalized.items()
+                    if inner_value not in ("", None, [], {})
+                }
+            if normalized in ("", None, [], {}):
+                continue
+            cleaned[str(key)] = normalized
+        return cleaned
+
+    @staticmethod
+    def _memory_tool_jsonl(records: list[dict[str, Any]]) -> str:
+        return "\n".join(
+            json.dumps(
+                row,
+                ensure_ascii=True,
+                separators=(",", ":"),
+            )
+            for row in records
+            if isinstance(row, dict)
+        )
+
+    @staticmethod
+    def _memory_tool_bool_value(value: object) -> bool:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        text = " ".join(str(value or "").strip().lower().split())
+        return text in {"1", "true", "yes", "y", "on"}
+
+    @staticmethod
+    def _parse_required_terms(query: str) -> tuple[str, list[str]]:
+        """Extract double-quoted phrases from a query as required substrings.
+
+        Phrases inside double quotes ("...") become hard filters: any hit
+        must contain every quoted phrase as a case-insensitive substring.
+        The quote characters are stripped from the returned search query so
+        the underlying keyword/embedding searches still see the words.
+        Returns (search_query, required_terms_lowercased).
+        """
+        if not query or query.count('"') < 2:
+            return query, []
+        required: list[str] = []
+        pieces: list[str] = []
+        i = 0
+        n = len(query)
+        last = 0
+        while i < n:
+            if query[i] == '"':
+                j = query.find('"', i + 1)
+                if j == -1:
