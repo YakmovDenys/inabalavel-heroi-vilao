@@ -571,3 +571,114 @@ class ToolAwareGameLLM:
         actor_id_text = str(actor_id or "").strip()
         if emulator is None or not actor_id_text:
             return set()
+        with emulator._session_factory() as session:  # noqa: SLF001
+            campaign = session.get(Campaign, str(campaign_id))
+            actor_row = (
+                session.query(Player)
+                .filter(Player.campaign_id == str(campaign_id))
+                .filter(Player.actor_id == actor_id_text)
+                .first()
+            )
+        if campaign is None or actor_row is None:
+            return set()
+        actor_state = self._parse_json(getattr(actor_row, "state_json", "") or "{}", {})
+        registry = emulator._campaign_player_registry(str(campaign_id), emulator._session_factory)  # noqa: SLF001
+        viewer_slug = str(
+            (registry.get("by_actor_id", {}).get(actor_id_text) or {}).get("slug")
+            or emulator._player_visibility_slug(actor_id_text)  # noqa: SLF001
+        ).strip()
+        viewer_location_key = emulator._room_key_from_player_state(actor_state)  # noqa: SLF001
+        viewer_private_context = emulator._active_private_context_from_state(actor_state)  # noqa: SLF001
+        viewer_private_context_key = str(
+            (viewer_private_context or {}).get("context_key") or ""
+        ).strip()
+        recent_turn_limit = max(int(getattr(emulator, "MAX_RECENT_TURNS", 24) or 24), 1)
+        turns = emulator.get_recent_turns(str(campaign_id), limit=recent_turn_limit)
+        excluded: set[int] = set()
+        for turn in turns:
+            try:
+                turn_id = int(getattr(turn, "id", 0) or 0)
+            except Exception:
+                turn_id = 0
+            if turn_id <= 0 or str(getattr(turn, "kind", "") or "").strip().lower() != "narrator":
+                continue
+            if emulator._turn_visible_in_recent_turns_context(  # noqa: SLF001
+                turn,
+                viewer_actor_id=actor_id_text,
+                viewer_slug=viewer_slug,
+                viewer_location_key=viewer_location_key,
+                viewer_private_context_key=viewer_private_context_key,
+            ):
+                excluded.add(turn_id)
+        return excluded
+
+    @classmethod
+    def _pruned_memory_tool_text(
+        cls,
+        tool_name: str,
+        text: object,
+        keep_turn_ids: set[int],
+    ) -> str:
+        tool_key = str(tool_name or "").strip().lower()
+        if tool_key not in {"memory_search", "memory_turn"}:
+            return str(text or "")
+        if not keep_turn_ids:
+            return ""
+        kept_rows: list[dict[str, Any]] = []
+        for row in cls._memory_tool_records_from_text(text):
+            row_kind = str(row.get("kind") or "").strip().lower()
+            row_turn_id = 0
+            if row_kind == "memory_turn_result":
+                try:
+                    row_turn_id = int(row.get("turn_id") or 0)
+                except Exception:
+                    row_turn_id = 0
+            elif (
+                row_kind == "memory_hit"
+                and str(row.get("memory_type") or "").strip().lower() == "turn"
+            ):
+                try:
+                    row_turn_id = int(row.get("turn_id") or 0)
+                except Exception:
+                    row_turn_id = 0
+            if row_turn_id > 0 and row_turn_id in keep_turn_ids:
+                kept_rows.append(row)
+        if not kept_rows:
+            return ""
+        actual_turn_ids: set[int] = set()
+        for row in kept_rows:
+            try:
+                tid = int(row.get("turn_id") or 0)
+            except Exception:
+                tid = 0
+            if tid > 0:
+                actual_turn_ids.add(tid)
+        retained_meta = {
+            "kind": "memory_context_retained",
+            "retained_turn_ids": sorted(actual_turn_ids),
+            "retained_count": len(kept_rows),
+        }
+        prefix = "MEMORY_TURN_RESULT:" if tool_key == "memory_turn" else "MEMORY_RECALL:"
+        return prefix + "\n" + cls._memory_tool_jsonl([retained_meta, *kept_rows])
+
+    def _memory_turn_visible_to_final_lcd(
+        self,
+        turn: Turn | None,
+        *,
+        actor_id: str,
+        scene_lcd_slugs: set[str],
+        viewer_location_key: str,
+        participant_aliases: dict[str, str] | None = None,
+    ) -> bool:
+        emulator = self._emulator
+        if emulator is None or turn is None:
+            return False
+        if not scene_lcd_slugs:
+            return True
+        if emulator._turn_visible_to_all_scene_npcs(  # noqa: SLF001
+            turn,
+            scene_lcd_slugs,
+            participant_aliases=participant_aliases,
+        ):
+            return True
+        return emulator._actor_local_player_turn_visible_to_scene_lcd(  # noqa: SLF001
