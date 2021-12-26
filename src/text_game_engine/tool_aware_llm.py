@@ -682,3 +682,115 @@ class ToolAwareGameLLM:
         ):
             return True
         return emulator._actor_local_player_turn_visible_to_scene_lcd(  # noqa: SLF001
+            turn,
+            viewer_actor_id=actor_id,
+            viewer_location_key_norm=emulator._normalize_location_key(viewer_location_key),  # noqa: SLF001
+        )
+
+    def _filter_memory_tool_text_for_final_lcd(
+        self,
+        campaign_id: str,
+        tool_name: str,
+        text: object,
+        *,
+        actor_id: str,
+        scene_lcd_slugs: set[str],
+        viewer_location_key: str,
+    ) -> str:
+        tool_key = str(tool_name or "").strip().lower()
+        raw_text = str(text or "").strip()
+        if tool_key not in {"memory_search", "memory_turn"} or not scene_lcd_slugs:
+            return raw_text
+        emulator = self._emulator
+        participant_aliases: dict[str, str] = {}
+        if emulator is not None:
+            participant_aliases = emulator._participant_aliases_for_lcd(str(campaign_id))  # noqa: SLF001
+
+            def _canonical_lcd_slug(raw: object) -> str:
+                slug = emulator._player_slug_key(raw)  # noqa: SLF001
+                return participant_aliases.get(slug, slug)
+
+            scene_lcd_slugs = {
+                canonical
+                for canonical in (_canonical_lcd_slug(slug) for slug in scene_lcd_slugs)
+                if canonical
+            }
+            if not scene_lcd_slugs:
+                return raw_text
+        records = self._memory_tool_records_from_text(raw_text)
+        if not records:
+            return raw_text
+
+        turn_ids = {
+            turn_id
+            for turn_id in (self._memory_tool_turn_id_from_row(row) for row in records)
+            if turn_id > 0
+        }
+        if not turn_ids:
+            return raw_text
+        with self._session_factory() as session:
+            turns = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == str(campaign_id))
+                .filter(Turn.id.in_(sorted(turn_ids)))
+                .all()
+            )
+        turn_by_id = {int(turn.id): turn for turn in turns if turn.id is not None}
+
+        kept_rows: list[dict[str, Any]] = []
+        dropped_turn_count = 0
+        for row in records:
+            row_turn_id = self._memory_tool_turn_id_from_row(row)
+            if row_turn_id <= 0:
+                kept_rows.append(row)
+                continue
+            if self._memory_turn_visible_to_final_lcd(
+                turn_by_id.get(row_turn_id),
+                actor_id=actor_id,
+                scene_lcd_slugs=scene_lcd_slugs,
+                viewer_location_key=viewer_location_key,
+                participant_aliases=participant_aliases,
+            ):
+                kept_rows.append(row)
+            else:
+                dropped_turn_count += 1
+
+        if dropped_turn_count <= 0:
+            return raw_text
+
+        hit_count = sum(
+            1
+            for row in kept_rows
+            if str(row.get("kind") or "").strip().lower() == "memory_hit"
+        )
+        retained_turn_ids = sorted(
+            {
+                turn_id
+                for turn_id in (
+                    self._memory_tool_turn_id_from_row(row) for row in kept_rows
+                )
+                if turn_id > 0
+            }
+        )
+        annotated_rows: list[dict[str, Any]] = []
+        for row in kept_rows:
+            row_kind = str(row.get("kind") or "").strip().lower()
+            if row_kind == "memory_query_result":
+                patched = dict(row)
+                patched["hit_count"] = hit_count
+                patched["lcd_filtered_turn_count"] = dropped_turn_count
+                patched["lcd_filter_slugs"] = sorted(scene_lcd_slugs)
+                annotated_rows.append(patched)
+            elif row_kind == "memory_context_retained":
+                patched = dict(row)
+                patched["retained_turn_ids"] = retained_turn_ids
+                patched["retained_count"] = sum(
+                    1
+                    for kept in kept_rows
+                    if self._memory_tool_turn_id_from_row(kept) > 0
+                )
+                patched["lcd_filtered_turn_count"] = dropped_turn_count
+                patched["lcd_filter_slugs"] = sorted(scene_lcd_slugs)
+                annotated_rows.append(patched)
+            else:
+                annotated_rows.append(row)
