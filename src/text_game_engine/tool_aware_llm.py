@@ -1240,3 +1240,114 @@ class ToolAwareGameLLM:
             r"(?i)^(?:find|search|look up|check)(?:\s+for)?\s+(?:more\s+)?context\s+(?:about|for|on)\s+",
             "",
             query,
+        ).strip()
+        query = re.sub(r"(?i)^(?:find|search|look up|check)(?:\s+for)?\s+", "", query).strip()
+        query = query.strip(" -:;,")
+        if not query:
+            return None
+        if query.lower() in {"that", "this", "it", "them", "him", "her"}:
+            return None
+        return {"tool_call": "memory_search", "queries": [query[:240]]}
+
+    def _payload_to_output(
+        self,
+        payload: dict[str, Any],
+        *,
+        actor_id: str | None = None,
+        character_name: str | None = None,
+    ) -> LLMTurnOutput:
+        emulator = self._emulator
+        if emulator is None:
+            return LLMTurnOutput(narration="")
+
+        narration = payload.get("narration")
+        if not isinstance(narration, str):
+            narration = ""
+
+        raw_scene_output = payload.get("scene_output")
+        scene_output_text_fallback = ""
+        if isinstance(raw_scene_output, str):
+            scene_output_text_fallback = raw_scene_output.strip()
+            scene_output = None
+        elif isinstance(raw_scene_output, dict):
+            scene_output = raw_scene_output
+        else:
+            scene_output = None
+        if not narration and scene_output_text_fallback:
+            narration = scene_output_text_fallback
+        if not narration and scene_output is not None:
+            try:
+                rendered = emulator._scene_output_rendered_text(scene_output)  # noqa: SLF001
+            except Exception:
+                rendered = ""
+            if isinstance(rendered, str) and rendered.strip():
+                narration = rendered.strip()
+
+        state_update = payload.get("state_update")
+        if not isinstance(state_update, dict):
+            state_update = {}
+
+        player_state_update = payload.get("player_state_update")
+        if not isinstance(player_state_update, dict):
+            player_state_update = {}
+
+        other_player_state_updates = payload.get("other_player_state_updates")
+        if isinstance(other_player_state_updates, dict):
+            normalized_other_player_state_updates: dict[str, dict[str, Any]] = {}
+            actor_visibility_slug = (
+                emulator._player_visibility_slug(actor_id) if actor_id else ""
+            )  # noqa: SLF001
+            actor_name_slug = ""
+            if actor_id and character_name:
+                actor_name_slug = emulator._player_slug_key(  # noqa: SLF001
+                    character_name
+                )
+            for raw_slug, raw_update in other_player_state_updates.items():
+                slug = str(raw_slug or "").strip().lower()
+                if not slug or slug in {actor_visibility_slug, actor_name_slug}:
+                    continue
+                if not isinstance(raw_update, dict):
+                    continue
+                normalized_other_player_state_updates[slug] = dict(raw_update)
+            other_player_state_updates = normalized_other_player_state_updates
+        else:
+            other_player_state_updates = {}
+
+        co_located_player_slugs = payload.get("co_located_player_slugs")
+        if isinstance(co_located_player_slugs, list):
+            normalized_co_located_player_slugs: list[str] = []
+            seen_co_located_player_slugs: set[str] = set()
+            actor_visibility_slug = (
+                emulator._player_visibility_slug(actor_id) if actor_id else ""
+            )  # noqa: SLF001
+            for item in co_located_player_slugs:
+                slug = str(item or "").strip().lower()
+                if not slug or slug == actor_visibility_slug or slug in seen_co_located_player_slugs:
+                    continue
+                seen_co_located_player_slugs.add(slug)
+                normalized_co_located_player_slugs.append(slug)
+            co_located_player_slugs = normalized_co_located_player_slugs
+        else:
+            co_located_player_slugs = []
+
+        turn_visibility = payload.get("turn_visibility")
+        if not isinstance(turn_visibility, dict):
+            turn_visibility = None
+
+        state_update, player_state_update = emulator._split_room_state(  # noqa: SLF001
+            state_update, player_state_update
+        )
+        game_time_update = state_update.get("game_time")
+        if isinstance(game_time_update, dict) and game_time_update:
+            player_state_update.setdefault("game_time", game_time_update)
+
+        try:
+            state_update, extracted_calendar_update = emulator._extract_calendar_update_from_state_update(  # noqa: SLF001
+                state_update,
+                payload.get("calendar_update"),
+            )
+        except Exception:
+            extracted_calendar_update = payload.get("calendar_update")
+        if isinstance(extracted_calendar_update, dict):
+            add_rows = extracted_calendar_update.get("add")
+            if isinstance(add_rows, list):
