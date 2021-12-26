@@ -905,3 +905,115 @@ class ToolAwareGameLLM:
             "map",
             "yes",
             "y",
+            "no",
+            "n",
+            "ok",
+            "okay",
+            "thanks",
+            "thank you",
+        }
+        return text not in trivial
+
+    def _derive_auto_memory_queries(
+        self,
+        campaign_id: str,
+        actor_id: str,
+        action_text: str,
+        limit: int = 4,
+    ) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+
+        def _push(raw: object) -> None:
+            text = " ".join(str(raw or "").strip().split())
+            if not text:
+                return
+            key = text.lower()
+            if key in seen:
+                return
+            seen.add(key)
+            out.append(text[:120])
+
+        with self._session_factory() as session:
+            player = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign_id)
+                .filter(Player.actor_id == actor_id)
+                .first()
+            )
+            pstate = self._parse_json(
+                player.state_json if player is not None else "{}", {}
+            )
+            if isinstance(pstate, dict):
+                _push(pstate.get("location"))
+                _push(pstate.get("room_title"))
+                player_name = " ".join(
+                    str(pstate.get("character_name") or "").strip().lower().split()
+                )
+            else:
+                player_name = ""
+
+            others = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign_id)
+                .order_by(Player.actor_id.asc())
+                .all()
+            )
+            for row in others[:6]:
+                ostate = self._parse_json(row.state_json or "{}", {})
+                if not isinstance(ostate, dict):
+                    continue
+                name = " ".join(str(ostate.get("character_name") or "").strip().split())
+                if not name:
+                    continue
+                if name.lower() == player_name:
+                    continue
+                _push(name)
+                if len(out) >= limit:
+                    break
+
+        _push(action_text)
+        return out[: max(1, int(limit or 4))]
+
+    @staticmethod
+    def _is_emptyish_payload(payload: dict[str, Any]) -> bool:
+        if not isinstance(payload, dict):
+            return True
+        narration = " ".join(str(payload.get("narration") or "").strip().lower().split())
+        trivial_narration = narration in {
+            "",
+            "the world shifts, but nothing clear emerges.",
+            "a hollow silence answers. try again.",
+            "a hollow silence answers.",
+        }
+        short_narration = len(narration) < 24
+        state_update = payload.get("state_update")
+        player_state_update = payload.get("player_state_update")
+        other_player_state_updates = payload.get("other_player_state_updates")
+        summary_update = payload.get("summary_update")
+        character_updates = payload.get("character_updates")
+        location_updates = payload.get("location_updates")
+        calendar_update = payload.get("calendar_update")
+        scene_image_prompt = payload.get("scene_image_prompt")
+        scene_output = payload.get("scene_output")
+        xp_awarded = payload.get("xp_awarded", 0)
+        has_scene_output = (
+            isinstance(scene_output, dict)
+            and isinstance(scene_output.get("beats"), list)
+            and any(
+                isinstance(beat, dict) and str(beat.get("text") or "").strip()
+                for beat in scene_output.get("beats")
+            )
+        )
+        has_signal = (
+            bool(state_update)
+            or bool(player_state_update)
+            or bool(other_player_state_updates)
+            or bool(character_updates)
+            or bool(location_updates)
+            or bool(calendar_update)
+        )
+        has_signal = has_signal or has_scene_output
+        has_signal = has_signal or bool(str(summary_update or "").strip()) or bool(
+            str(scene_image_prompt or "").strip()
+        )
