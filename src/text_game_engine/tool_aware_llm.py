@@ -794,3 +794,114 @@ class ToolAwareGameLLM:
                 annotated_rows.append(patched)
             else:
                 annotated_rows.append(row)
+
+        prefix = "MEMORY_TURN_RESULT:" if tool_key == "memory_turn" else "MEMORY_RECALL:"
+        return prefix + "\n" + self._memory_tool_jsonl(annotated_rows)
+
+    def _final_tool_history_for_lcd(
+        self,
+        tool_history_entries: list[dict[str, str]],
+        *,
+        campaign_id: str,
+        actor_id: str,
+        scene_lcd_slugs: set[str],
+        viewer_location_key: str,
+    ) -> str:
+        chunks: list[str] = []
+        for entry in tool_history_entries:
+            tool_name = str(entry.get("tool_name") or "").strip().lower()
+            text = str(entry.get("text") or "").strip()
+            if not text:
+                continue
+            if tool_name in {"memory_search", "memory_turn"}:
+                text = self._filter_memory_tool_text_for_final_lcd(
+                    campaign_id,
+                    tool_name,
+                    text,
+                    actor_id=actor_id,
+                    scene_lcd_slugs=scene_lcd_slugs,
+                    viewer_location_key=viewer_location_key,
+                )
+            if text:
+                chunks.append(text)
+        return "".join(f"\n\n{chunk}" for chunk in chunks)
+
+    @staticmethod
+    def _tool_call_signature(payload: dict[str, Any]) -> str:
+        if not isinstance(payload, dict):
+            return ""
+        try:
+            return json.dumps(
+                payload, sort_keys=True, ensure_ascii=True, separators=(",", ":")
+            )
+        except Exception:
+            return str(payload)
+
+    def _resolve_turn_visibility_default(
+        self,
+        session_id: str | None,
+        *,
+        campaign_id: str | None = None,
+    ) -> str:
+        if self._turn_visibility_default_resolver is None:
+            return "public"
+        try:
+            value = self._turn_visibility_default_resolver(session_id, campaign_id)
+        except Exception:
+            return "public"
+        text = str(value or "").strip().lower()
+        if text in {"public", "private", "limited", "local"}:
+            return "private" if text == "limited" else text
+        return "public"
+
+    def _bump_auto_fix_counter(
+        self,
+        campaign_id: str,
+        key: str,
+        amount: int = 1,
+    ) -> None:
+        safe_key = re.sub(r"[^a-z0-9_]+", "_", str(key or "").strip().lower()).strip(
+            "_"
+        )
+        if not safe_key:
+            return
+        try:
+            safe_amount = max(1, int(amount))
+        except Exception:
+            safe_amount = 1
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                return
+            state = self._parse_json(campaign.state_json, {})
+            if not isinstance(state, dict):
+                state = {}
+            counters = state.get(self.AUTO_FIX_COUNTERS_KEY)
+            if not isinstance(counters, dict):
+                counters = {}
+                state[self.AUTO_FIX_COUNTERS_KEY] = counters
+            try:
+                current = max(0, int(counters.get(safe_key, 0) or 0))
+            except Exception:
+                current = 0
+            counters[safe_key] = min(10**9, current + safe_amount)
+            campaign.state_json = json.dumps(state, ensure_ascii=True)
+            campaign.updated_at = datetime.now(UTC).replace(tzinfo=None)
+            session.commit()
+
+    @staticmethod
+    def _should_force_auto_memory_search(action_text: str) -> bool:
+        if re.match(r"\s*\[OOC\b", str(action_text or ""), re.IGNORECASE):
+            return False
+        text = " ".join(str(action_text or "").strip().lower().split())
+        if not text or text.startswith("!") or len(text) < 6:
+            return False
+        trivial = {
+            "look",
+            "l",
+            "inventory",
+            "inv",
+            "i",
+            "map",
+            "yes",
+            "y",
