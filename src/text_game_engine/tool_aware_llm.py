@@ -1017,3 +1017,114 @@ class ToolAwareGameLLM:
         has_signal = has_signal or bool(str(summary_update or "").strip()) or bool(
             str(scene_image_prompt or "").strip()
         )
+        try:
+            has_signal = has_signal or int(xp_awarded or 0) > 0
+        except Exception:
+            pass
+        if trivial_narration and not has_signal:
+            return True
+        if short_narration and not has_signal:
+            return True
+        return False
+
+    @staticmethod
+    def _looks_like_major_narrative_beat(payload: dict[str, Any]) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        narration = " ".join(str(payload.get("narration") or "").lower().split())
+        summary = " ".join(str(payload.get("summary_update") or "").lower().split())
+        text = f"{narration} {summary}".strip()
+        cues = (
+            "reveals",
+            "reveal",
+            "confirms",
+            "confirmed",
+            "pregnant",
+            "paternity",
+            "dies",
+            "dead",
+            "betray",
+            "arrest",
+            "results",
+            "test result",
+            "identity",
+            "truth",
+            "confession",
+            "escape",
+            "ambush",
+        )
+        if any(cue in text for cue in cues):
+            return True
+        if isinstance(payload.get("character_updates"), dict):
+            for row in payload.get("character_updates", {}).values():
+                if isinstance(row, dict) and str(row.get("deceased_reason") or "").strip():
+                    return True
+        if isinstance(payload.get("other_player_state_updates"), dict):
+            for row in payload.get("other_player_state_updates", {}).values():
+                if isinstance(row, dict) and str(row.get("deceased_reason") or "").strip():
+                    return True
+        if isinstance(payload.get("calendar_update"), dict):
+            cal = payload.get("calendar_update") or {}
+            if isinstance(cal.get("add"), list) or isinstance(cal.get("remove"), list):
+                return True
+        if isinstance(payload.get("state_update"), dict):
+            if "current_chapter" in payload.get("state_update", {}) or "current_scene" in payload.get(
+                "state_update", {}
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _action_requests_clock_time(action_text: str) -> bool:
+        text = " ".join(str(action_text or "").strip().lower().split())
+        if not text:
+            return False
+        return any(
+            token in text
+            for token in (
+                "what time",
+                "current time",
+                "check time",
+                "clock",
+                "time is it",
+            )
+        )
+
+    @staticmethod
+    def _narration_has_explicit_clock_time(narration_text: str) -> bool:
+        return bool(
+            re.search(r"\b(?:[01]?\d|2[0-3]):[0-5]\d\b", str(narration_text or ""))
+        )
+
+    def _fallback_memory_state(self, campaign_id: str) -> list[dict[str, Any]]:
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                return []
+            state = self._parse_json(campaign.state_json, {})
+        rows = state.get("_webui_curated_memory", []) if isinstance(state, dict) else []
+        return rows if isinstance(rows, list) else []
+
+    def _persist_fallback_memory_state(
+        self,
+        campaign_id: str,
+        entries: list[dict[str, Any]],
+    ) -> None:
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                return
+            state = self._parse_json(campaign.state_json, {})
+            if not isinstance(state, dict):
+                state = {}
+            state["_webui_curated_memory"] = entries[-500:]
+            campaign.state_json = json.dumps(state, ensure_ascii=True)
+            campaign.updated_at = datetime.now(UTC).replace(tzinfo=None)
+            session.commit()
+
+    def _parse_model_payload(self, response: str | None) -> dict[str, Any] | None:
+        emulator = self._emulator
+        if emulator is None:
+            logger.warning("_parse_model_payload: emulator is None")
+            return None
+        if not response:
