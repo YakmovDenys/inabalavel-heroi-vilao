@@ -1351,3 +1351,115 @@ class ToolAwareGameLLM:
         if isinstance(extracted_calendar_update, dict):
             add_rows = extracted_calendar_update.get("add")
             if isinstance(add_rows, list):
+                for row in add_rows:
+                    if not isinstance(row, dict):
+                        continue
+                    visibility = str(row.get("visibility") or "").strip().lower()
+                    target_players = row.get("target_players")
+                    target_player = row.get("target_player")
+                    participants = row.get("participants")
+                    participant = row.get("participant")
+                    has_participants = bool(participant) or (
+                        isinstance(participants, list) and bool(participants)
+                    )
+                    has_targets = bool(target_player) or (
+                        isinstance(target_players, list) and bool(target_players)
+                    )
+                    if (visibility == "private" or has_participants) and not has_targets and actor_id:
+                        row["target_players"] = [str(actor_id)]
+            state_update["calendar_update"] = extracted_calendar_update
+
+        summary_update = payload.get("summary_update")
+        if not isinstance(summary_update, str) or not summary_update.strip():
+            summary_update = None
+        reasoning = payload.get("reasoning")
+        if isinstance(reasoning, str):
+            reasoning = " ".join(reasoning.strip().split())[:1200] or None
+        else:
+            reasoning = None
+
+        xp_awarded_raw = payload.get("xp_awarded", 0)
+        try:
+            xp_awarded = max(0, min(10, int(xp_awarded_raw)))
+        except Exception:
+            xp_awarded = 0
+
+        scene_image_prompt = payload.get("scene_image_prompt")
+        if not isinstance(scene_image_prompt, str) or not scene_image_prompt.strip():
+            image_prompt = payload.get("image_prompt")
+            if isinstance(image_prompt, str) and image_prompt.strip():
+                scene_image_prompt = image_prompt
+            else:
+                scene_image_prompt = None
+
+        timer_instruction = None
+        timer_delay = payload.get("set_timer_delay")
+        timer_event = payload.get("set_timer_event")
+        if (
+            isinstance(timer_delay, (int, float))
+            and isinstance(timer_event, str)
+            and timer_event.strip()
+        ):
+            timer_interruptible = payload.get("set_timer_interruptible", True)
+            timer_interrupt_action = payload.get("set_timer_interrupt_action")
+            timer_scope = payload.get("set_timer_interrupt_scope", "global")
+            if (
+                not isinstance(timer_scope, str)
+                or timer_scope.strip().lower() not in {"local", "global"}
+            ):
+                timer_scope = "global"
+            timer_instruction = TimerInstruction(
+                delay_seconds=max(1, int(timer_delay)),
+                event_text=timer_event.strip(),
+                interruptible=bool(timer_interruptible),
+                interrupt_action=(
+                    str(timer_interrupt_action).strip()
+                    if timer_interrupt_action is not None
+                    else None
+                ),
+                interrupt_scope=timer_scope,
+            )
+
+        give_item = None
+        give_item_payload = payload.get("give_item")
+        if isinstance(give_item_payload, dict):
+            item = give_item_payload.get("item")
+            if isinstance(item, str) and item.strip():
+                to_actor_id = give_item_payload.get("to_actor_id")
+                to_discord_mention = give_item_payload.get("to_discord_mention")
+                give_item = GiveItemInstruction(
+                    item=item.strip(),
+                    to_actor_id=(
+                        to_actor_id.strip()
+                        if isinstance(to_actor_id, str) and to_actor_id.strip()
+                        else None
+                    ),
+                    to_discord_mention=(
+                        to_discord_mention.strip()
+                        if isinstance(to_discord_mention, str)
+                        and to_discord_mention.strip()
+                        else None
+                    ),
+                )
+
+        character_updates = payload.get("character_updates")
+        if not isinstance(character_updates, dict):
+            character_updates = {}
+        location_updates = payload.get("location_updates")
+        if not isinstance(location_updates, dict):
+            location_updates = {}
+
+        _TOOL_CALLS_ALLOWLIST = frozenset({
+            "sms_write",
+            "sms_schedule",
+            "plot_plan",
+            "chapter_plan",
+            "song_search",
+        })
+        tool_calls_raw = payload.get("tool_calls")
+        tool_calls: list[dict[str, Any]] = []
+        if isinstance(tool_calls_raw, list):
+            for tc in tool_calls_raw:
+                if isinstance(tc, dict) and isinstance(tc.get("tool_call"), str):
+                    if tc["tool_call"].strip().lower() in _TOOL_CALLS_ALLOWLIST:
+                        tool_calls.append(tc)
