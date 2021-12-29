@@ -1574,3 +1574,115 @@ class ToolAwareGameLLM:
                             str(row.get("sample_chunk") or "")
                         )
                     ).strip().lower()
+                if not doc_format:
+                    doc_format = "generic"
+                source_doc_formats[doc_key] = doc_format
+            if category_scope in {"source", "source-material"}:
+                source_scope = True
+            elif category_scope.startswith("source:"):
+                source_scope = True
+                source_scope_key = category_scope.split(":", 1)[1].strip() or None
+            include_turn_hits = not source_scope
+            include_manual_hits = not source_scope
+            include_source_hits = source_scope or not category_scope
+            curated_seen: set[tuple[str, str]] = set()
+            if include_manual_hits:
+                for query in queries[:4]:
+                    search_q, required_terms = self._parse_required_terms(query)
+                    for hit in self._emulator.search_curated_memories(
+                        query=search_q,
+                        campaign_id=campaign_id,
+                        category=category,
+                        top_k=5,
+                    ):
+                        if required_terms:
+                            memory_lower = str(hit[1] or "").lower()
+                            if not all(term in memory_lower for term in required_terms):
+                                continue
+                        dedup_key = (str(hit[0] or "").strip(), str(hit[1] or "").strip())
+                        if dedup_key in curated_seen:
+                            continue
+                        curated_seen.add(dedup_key)
+                        curated_hits.append(hit)
+        else:
+            include_turn_hits = True
+            include_manual_hits = True
+            include_source_hits = not category_scope
+
+        if include_turn_hits and not search_within_turn_id_set:
+            excluded_recent_turn_ids = self._memory_tool_excluded_turn_ids_from_recent_context(
+                campaign_id,
+                actor_id,
+            )
+
+        roster_hints: list[dict[str, Any]] = []
+        if self._emulator is not None and hasattr(
+            self._emulator, "record_memory_search_usage"
+        ):
+            try:
+                roster_hints_raw = self._emulator.record_memory_search_usage(
+                    campaign_id, queries[:8]
+                )
+                if isinstance(roster_hints_raw, list):
+                    for row in roster_hints_raw:
+                        if isinstance(row, dict):
+                            roster_hints.append(row)
+            except Exception:
+                roster_hints = []
+
+        narrator_hits: dict[int, dict[str, Any]] = {}
+        if include_turn_hits:
+            with self._session_factory() as session:
+                turns = (
+                    session.query(Turn)
+                    .filter(Turn.campaign_id == campaign_id)
+                    .filter(Turn.kind == "narrator")
+                    .order_by(Turn.id.desc())
+                    .all()
+                )
+                actor_row = None
+                if actor_id:
+                    actor_row = (
+                        session.query(Player)
+                        .filter(Player.campaign_id == campaign_id)
+                        .filter(Player.actor_id == actor_id)
+                        .first()
+                    )
+            actor_slug = None
+            actor_location_key = ""
+            if actor_row is not None and self._emulator is not None:
+                actor_state = self._parse_json(actor_row.state_json, {})
+                actor_slug = self._emulator._player_visibility_slug(actor_id)  # noqa: SLF001
+                actor_location_key = self._emulator._room_key_from_player_state(  # noqa: SLF001
+                    actor_state
+                )
+            for query in queries[:4]:
+                search_q, required_terms = self._parse_required_terms(query)
+                q = search_q.lower().strip()
+                parts = [token for token in re.split(r"\W+", q) if token]
+                for turn in turns:
+                    turn_id = int(turn.id or 0)
+                    if search_within_turn_id_set and turn_id not in search_within_turn_id_set:
+                        continue
+                    if excluded_recent_turn_ids and turn_id in excluded_recent_turn_ids:
+                        continue
+                    content = self._memory_turn_content_value(turn.content)
+                    if not content:
+                        continue
+                    meta = self._parse_json(turn.meta_json, {})
+                    visibility = meta.get("visibility") if isinstance(meta, dict) else None
+                    if actor_id and self._emulator is not None:
+                        if not self._emulator._turn_visible_to_viewer(  # noqa: SLF001
+                            turn, actor_id, actor_slug or "", actor_location_key.lower()
+                        ):
+                            continue
+                    if structured_turn_scope:
+                        actor_player_slug = str(meta.get("actor_player_slug") or "").strip()
+                        if interaction_participant_slug:
+                            visible_player_slugs = (
+                                visibility.get("visible_player_slugs")
+                                if isinstance(visibility, dict)
+                                else []
+                            )
+                            visible_slug_set = {
+                                self._emulator._player_slug_key(item)  # noqa: SLF001
