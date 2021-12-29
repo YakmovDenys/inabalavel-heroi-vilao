@@ -1686,3 +1686,114 @@ class ToolAwareGameLLM:
                             )
                             visible_slug_set = {
                                 self._emulator._player_slug_key(item)  # noqa: SLF001
+                                for item in (
+                                    visible_player_slugs
+                                    if isinstance(visible_player_slugs, list)
+                                    else []
+                                )
+                                if self._emulator is not None
+                            }
+                            if (
+                                actor_player_slug != interaction_participant_slug
+                                and interaction_participant_slug not in visible_slug_set
+                            ):
+                                continue
+                        if awareness_npc_slug:
+                            aware_npc_slugs = (
+                                visibility.get("aware_npc_slugs")
+                                if isinstance(visibility, dict)
+                                else []
+                            )
+                            if awareness_npc_slug not in {
+                                str(item or "").strip()
+                                for item in (
+                                    aware_npc_slugs
+                                    if isinstance(aware_npc_slugs, list)
+                                    else []
+                                )
+                            }:
+                                continue
+                        if visibility_scope_filter in {"public", "private", "limited", "local"}:
+                            row_scope = str((visibility or {}).get("scope") or "public").strip().lower()
+                            if row_scope != visibility_scope_filter:
+                                continue
+                    hay = content.lower()
+                    if required_terms and not all(term in hay for term in required_terms):
+                        continue
+                    score = 0.0
+                    if q and q in hay:
+                        score = 1.0
+                    elif parts:
+                        score = sum(1 for token in parts if token in hay) / len(parts)
+                    if score <= 0.0:
+                        continue
+                    prior = narrator_hits.get(int(turn.id))
+                    if prior is None or score > float(prior.get("score", 0.0)):
+                        narrator_hits[turn_id] = {
+                            "turn_id": turn_id,
+                            "score": score,
+                            "content": content,
+                            "visibility_scope": str(
+                                (visibility or {}).get("scope") or "public"
+                            ),
+                            "actor_player_slug": str(meta.get("actor_player_slug") or ""),
+                            "location_key": str(meta.get("location_key") or ""),
+                        }
+
+        # Embedding-based turn search via the memory port (supplements keyword hits).
+        embed_only_hits: dict[int, dict[str, Any]] = {}
+        if (
+            include_turn_hits
+            and self._emulator is not None
+            and self._emulator._memory_port is not None
+        ):
+            for query in queries[:4]:
+                search_q, required_terms = self._parse_required_terms(query)
+                try:
+                    embed_hits = self._emulator._memory_port.search(  # noqa: SLF001
+                        query=search_q,
+                        campaign_id=campaign_id,
+                        top_k=5,
+                    )
+                    for turn_id, kind, content, score in embed_hits:
+                        tid = int(turn_id)
+                        content = self._memory_turn_content_value(content)
+                        if not content:
+                            continue
+                        if search_within_turn_id_set and tid not in search_within_turn_id_set:
+                            continue
+                        if excluded_recent_turn_ids and tid in excluded_recent_turn_ids:
+                            continue
+                        if required_terms:
+                            content_lower = str(content or "").lower()
+                            if not all(term in content_lower for term in required_terms):
+                                continue
+                        if tid in narrator_hits:
+                            # Already found by keyword — boost score if embedding is higher.
+                            prior = narrator_hits[tid]
+                            if float(score) > float(prior.get("score", 0.0)):
+                                prior["score"] = float(score)
+                        else:
+                            prior_embed = embed_only_hits.get(tid)
+                            if prior_embed is None or float(score) > float(prior_embed.get("score", 0.0)):
+                                embed_only_hits[tid] = {
+                                    "turn_id": tid,
+                                    "score": float(score),
+                                    "content": content,
+                                    "visibility_scope": "public",
+                                    "actor_player_slug": "",
+                                    "location_key": "",
+                                }
+                except Exception:
+                    pass
+
+        # Take top keyword hits, then fill remaining slots with embedding-only hits.
+        ordered_keyword = sorted(
+            narrator_hits.values(),
+            key=lambda row: (float(row.get("score", 0.0)), int(row.get("turn_id", 0))),
+            reverse=True,
+        )[:5]
+        keyword_ids = {int(r.get("turn_id", 0)) for r in ordered_keyword}
+        ordered_embed_only = sorted(
+            (v for v in embed_only_hits.values() if int(v.get("turn_id", 0)) not in keyword_ids),
+            key=lambda row: (float(row.get("score", 0.0)), int(row.get("turn_id", 0))),
