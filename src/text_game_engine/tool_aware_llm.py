@@ -1463,3 +1463,114 @@ class ToolAwareGameLLM:
                 if isinstance(tc, dict) and isinstance(tc.get("tool_call"), str):
                     if tc["tool_call"].strip().lower() in _TOOL_CALLS_ALLOWLIST:
                         tool_calls.append(tc)
+
+        return LLMTurnOutput(
+            narration=narration,
+            reasoning=reasoning,
+            scene_output=scene_output,
+            state_update=state_update,
+            summary_update=summary_update,
+            xp_awarded=xp_awarded,
+            player_state_update=player_state_update,
+            other_player_state_updates=other_player_state_updates,
+            co_located_player_slugs=co_located_player_slugs,
+            turn_visibility=turn_visibility,
+            scene_image_prompt=scene_image_prompt,
+            timer_instruction=timer_instruction,
+            character_updates=character_updates,
+            location_updates=location_updates,
+            give_item=give_item,
+            tool_calls=tool_calls,
+        )
+
+    def _tool_memory_search(
+        self,
+        campaign_id: str,
+        payload: dict[str, Any],
+        *,
+        actor_id: str | None = None,
+    ) -> str:
+        queries_raw = payload.get("queries")
+        category_raw = payload.get("category")
+
+        queries: list[str] = []
+        if isinstance(queries_raw, list):
+            for row in queries_raw:
+                if isinstance(row, str) and row.strip():
+                    queries.append(row.strip())
+        elif isinstance(queries_raw, str) and queries_raw.strip():
+            queries.append(queries_raw.strip())
+
+        category = (
+            category_raw.strip()
+            if isinstance(category_raw, str) and category_raw.strip()
+            else None
+        )
+        category_scope = " ".join((category or "").lower().split())
+        interaction_participant_slug: str | None = None
+        awareness_npc_slug: str | None = None
+        visibility_scope_filter: str | None = None
+        structured_turn_scope = False
+        if category_scope in {"interaction", "interactions"}:
+            structured_turn_scope = True
+        elif category_scope.startswith("interaction:") and self._emulator is not None:
+            structured_turn_scope = True
+            interaction_participant_slug = self._emulator._player_slug_key(  # noqa: SLF001
+                category_scope.split(":", 1)[1]
+            )
+        elif category_scope.startswith("awareness:"):
+            structured_turn_scope = True
+            awareness_npc_slug = category_scope.split(":", 1)[1].strip() or None
+        elif category_scope.startswith("visibility:"):
+            structured_turn_scope = True
+            visibility_scope_filter = (
+                category_scope.split(":", 1)[1].strip().lower() or None
+            )
+        if not queries:
+            return "MEMORY_RECALL: No queries provided."
+        self._game_log(
+            f"MEMORY_SEARCH campaign={campaign_id}",
+            f"queries={queries!r}  category={category!r}  actor={actor_id}",
+        )
+        try:
+            source_before_lines = int(payload.get("before_lines", 0))
+        except Exception:
+            source_before_lines = 0
+        try:
+            source_after_lines = int(payload.get("after_lines", 0))
+        except Exception:
+            source_after_lines = 0
+        source_before_lines = max(0, min(50, source_before_lines))
+        source_after_lines = max(0, min(50, source_after_lines))
+        full_text = self._memory_tool_bool_value(payload.get("full_text"))
+        raw_turn_id_scope = None
+        if "search_within_turn_ids" in payload:
+            raw_turn_id_scope = payload.get("search_within_turn_ids")
+        elif "within_turn_ids" in payload:
+            raw_turn_id_scope = payload.get("within_turn_ids")
+        elif "turn_ids" in payload:
+            raw_turn_id_scope = payload.get("turn_ids")
+        search_within_turn_ids = self._memory_tool_turn_id_list(raw_turn_id_scope)
+        search_within_turn_id_set = set(search_within_turn_ids)
+        excluded_recent_turn_ids: set[int] = set()
+
+        curated_hits: list[tuple[str, str, float]] = []
+        source_docs: list[dict[str, Any]] = []
+        has_source_material = False
+        source_scope = False
+        source_scope_key: str | None = None
+        source_doc_formats: dict[str, str] = {}
+        if self._emulator is not None:
+            source_docs = self._emulator.list_source_material_documents(campaign_id, limit=8)
+            has_source_material = bool(source_docs)
+            for row in source_docs:
+                doc_key = str(row.get("document_key") or "")
+                if not doc_key:
+                    continue
+                doc_format = str(row.get("format") or "").strip().lower()
+                if not doc_format:
+                    doc_format = str(
+                        self._emulator._source_material_format_heuristic(  # noqa: SLF001
+                            str(row.get("sample_chunk") or "")
+                        )
+                    ).strip().lower()
