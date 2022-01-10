@@ -1797,3 +1797,114 @@ class ToolAwareGameLLM:
         ordered_embed_only = sorted(
             (v for v in embed_only_hits.values() if int(v.get("turn_id", 0)) not in keyword_ids),
             key=lambda row: (float(row.get("score", 0.0)), int(row.get("turn_id", 0))),
+            reverse=True,
+        )[:3]
+        ordered_narrator = ordered_keyword + ordered_embed_only
+        source_hits_flat: list[tuple[str, str, int, str, float]] = []
+        if self._emulator is not None and has_source_material and include_source_hits:
+            for query in queries[:4]:
+                search_q, required_terms = self._parse_required_terms(query)
+                for row in self._emulator.search_source_material(
+                    search_q,
+                    campaign_id,
+                    document_key=source_scope_key,
+                    top_k=10 if source_scope else 6,
+                    before_lines=source_before_lines,
+                    after_lines=source_after_lines,
+                ):
+                    if required_terms:
+                        chunk_lower = str(row[3] or "").lower()
+                        if not all(term in chunk_lower for term in required_terms):
+                            continue
+                    source_hits_flat.append(row)
+        source_hits_unique: list[tuple[str, str, int, str, float]] = []
+        seen_source = set()
+        for row in source_hits_flat:
+            row_key = (str(row[0] or ""), int(row[2] or 0))
+            if row_key in seen_source:
+                continue
+            seen_source.add(row_key)
+            source_hits_unique.append(row)
+        source_hits_unique = source_hits_unique[:12]
+
+        records: list[dict[str, Any]] = []
+        total_hits = 0
+        if include_turn_hits:
+            for hit in ordered_narrator:
+                total_hits += 1
+                turn_text = str(hit.get("content") or "")
+                records.append(
+                    {
+                        "kind": "memory_hit",
+                        "memory_type": "turn",
+                        "turn_id": int(hit.get("turn_id", 0) or 0),
+                        "relevance": round(float(hit.get("score", 0.0) or 0.0), 4),
+                        "actor_player_slug": str(hit.get("actor_player_slug") or "").strip(),
+                        "visibility_scope": str(hit.get("visibility_scope") or "public").strip(),
+                        "location_key": str(hit.get("location_key") or "").strip(),
+                        "text": self._memory_tool_text_value(turn_text, max_chars=900),
+                        **(
+                            {
+                                "full_text": self._memory_tool_text_value(
+                                    turn_text,
+                                    max_chars=12000,
+                                )
+                            }
+                            if full_text
+                            else {}
+                        ),
+                    }
+                )
+        if include_manual_hits:
+            for term, memory, score in curated_hits[:5]:
+                total_hits += 1
+                records.append(
+                    {
+                        "kind": "memory_hit",
+                        "memory_type": "manual",
+                        "term": str(term or "").strip(),
+                        "relevance": round(float(score or 0.0), 4),
+                        "text": self._memory_tool_text_value(memory or "", max_chars=700),
+                    }
+                )
+        for (
+            source_doc_key,
+            source_doc_label,
+            source_chunk_index,
+            source_chunk_text,
+            source_score,
+        ) in source_hits_unique:
+            if float(source_score) < 0.40:
+                continue
+            total_hits += 1
+            records.append(
+                {
+                    "kind": "memory_hit",
+                    "memory_type": "source",
+                    "document_key": str(source_doc_key or ""),
+                    "document_label": str(source_doc_label or ""),
+                    "chunk_index": int(source_chunk_index or 0),
+                    "relevance": round(float(source_score or 0.0), 4),
+                    "text": self._memory_tool_text_value(source_chunk_text or "", max_chars=1600),
+                }
+            )
+        records.insert(
+            0,
+            {
+                "kind": "memory_query_result",
+                "queries": queries[:4],
+                "category": category or "",
+                "hit_count": total_hits,
+                "full_text": full_text,
+                "search_within_turn_ids": search_within_turn_ids,
+                "excluded_recent_turn_count": len(excluded_recent_turn_ids),
+            },
+        )
+        if has_source_material:
+            total_snippets = 0
+            for row in source_docs:
+                try:
+                    total_snippets += int(row.get("chunk_count") or 0)
+                except Exception:
+                    continue
+            records.append(
