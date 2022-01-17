@@ -1908,3 +1908,115 @@ class ToolAwareGameLLM:
                 except Exception:
                     continue
             records.append(
+                {
+                    "kind": "source_index_meta",
+                    "document_count": len(source_docs),
+                    "snippet_count": total_snippets,
+                }
+            )
+            for row in source_docs[:5]:
+                row_format = str(row.get("format") or "").strip().lower() or source_doc_formats.get(
+                    str(row.get("document_key") or ""), "generic"
+                )
+                records.append(
+                    {
+                        "kind": "source_index_entry",
+                        "document_key": str(row.get("document_key") or ""),
+                        "document_label": str(row.get("document_label") or ""),
+                        "format": row_format,
+                        "snippet_count": row.get("chunk_count"),
+                    }
+                )
+        for hint in roster_hints[:6]:
+            if not isinstance(hint, dict):
+                continue
+            records.append(
+                {
+                    "kind": "memory_roster_hint",
+                    "term": str(hint.get("term") or hint.get("slug") or "").strip(),
+                    "slug": str(hint.get("slug") or "").strip(),
+                    "count": int(hint.get("count") or 0),
+                }
+            )
+        # When searching a specific category, proactively append available
+        # terms so the model knows what else is stored without a separate
+        # memory_terms call.
+        if category_scope and self._emulator is not None and not source_scope:
+            try:
+                all_terms = self._emulator.list_memory_terms(campaign_id, wildcard="%", limit=100)
+                category_terms = [
+                    t for t in all_terms
+                    if isinstance(t, dict) and str(t.get("category") or "").strip().lower() == category_scope
+                ]
+                for t in category_terms[:15]:
+                    records.append({
+                        "kind": "category_term",
+                        "category": str(t.get("category") or "").strip(),
+                        "term": str(t.get("term") or "").strip(),
+                        "count": t.get("count"),
+                    })
+            except Exception:
+                pass
+
+        if not records:
+            self._game_log(
+                f"MEMORY_SEARCH RESULT campaign={campaign_id}",
+                "No relevant memories found.",
+            )
+            return "MEMORY_RECALL: No relevant memories found."
+        result_jsonl = self._memory_tool_jsonl(records)
+        hit_count = sum(1 for r in records if r.get("kind") == "memory_hit")
+        self._game_log(
+            f"MEMORY_SEARCH RESULT campaign={campaign_id}",
+            f"hits={hit_count}  curated={len(curated_hits)}  "
+            f"narrator={len(ordered_narrator)}  source={len(source_hits_unique)}  "
+            f"roster_hints={len(roster_hints)}  excluded_recent={len(excluded_recent_turn_ids)}",
+        )
+        next_actions = [
+            "MEMORY_RECALL_NEXT_ACTIONS:",
+            '- Narrow within the last turn hits only: {"tool_call":"memory_search","search_within":"last_results","queries":["keyword"]}',
+            '- Request expanded turn text only after narrowing: {"tool_call":"memory_search","search_within":"last_results","queries":["exact wording"],"full_text":true}',
+            '- Prune prior memory-turn context you no longer need: {"tool_call":"memory_search","search_within":"last_results","queries":["keyword"],"keep_memory_turns":[123,456]}',
+            '- Retrieve one exact turn directly: {"tool_call":"memory_turn","turn_id":1234}',
+        ]
+        return "MEMORY_RECALL:\n" + result_jsonl + "\n" + "\n".join(next_actions)
+
+    def _tool_memory_terms(self, campaign_id: str, payload: dict[str, Any]) -> str:
+        wildcard_raw = payload.get("wildcard")
+        wildcard = (
+            wildcard_raw.strip()
+            if isinstance(wildcard_raw, str) and wildcard_raw.strip()
+            else "*"
+        )
+        wildcard_sql = wildcard.replace("*", "%")
+
+        terms: list[Any] = []
+        if self._emulator is not None:
+            terms = self._emulator.list_memory_terms(
+                campaign_id, wildcard=wildcard_sql, limit=50
+            )
+
+        if not terms:
+            fallback_rows = self._fallback_memory_state(campaign_id)
+            distinct = sorted(
+                {str(row.get("term") or "") for row in fallback_rows if row.get("term")}
+            )
+            terms = [term for term in distinct if term and fnmatch(term, wildcard)]
+
+        rows: list[dict[str, Any]] = []
+        if terms:
+            for row in terms[:40]:
+                if isinstance(row, dict):
+                    rows.append(
+                        {
+                            "kind": "memory_term",
+                            "category": str(row.get("category") or "").strip(),
+                            "term": str(row.get("term") or "").strip(),
+                            "count": row.get("count"),
+                            "last_at": row.get("last_at"),
+                        }
+                    )
+                else:
+                    rows.append(
+                        {
+                            "kind": "memory_term",
