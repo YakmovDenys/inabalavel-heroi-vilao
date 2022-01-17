@@ -2020,3 +2020,114 @@ class ToolAwareGameLLM:
                     rows.append(
                         {
                             "kind": "memory_term",
+                            "category": "",
+                            "term": str(row),
+                            "count": None,
+                            "last_at": None,
+                        }
+                    )
+        else:
+            rows.append(
+                {
+                    "kind": "memory_term",
+                    "category": "",
+                    "term": "",
+                    "count": 0,
+                    "last_at": None,
+                }
+            )
+        return "MEMORY_TERMS_RESULT:\n" + self._memory_tool_jsonl(rows)
+
+    def _tool_source_browse(self, campaign_id: str, payload: dict[str, Any]) -> str:
+        doc_key_raw = payload.get("document_key") or payload.get("document")
+        document_key = str(doc_key_raw).strip()[:120] if isinstance(doc_key_raw, str) else ""
+        wildcard_raw = payload.get("wildcard")
+        wildcard = str(wildcard_raw).strip()[:120] if isinstance(wildcard_raw, str) else ""
+        wildcard_provided = bool(wildcard)
+        wildcard = wildcard or "*"
+        wildcard_meta = f"wildcard={wildcard!r}"
+        if not wildcard_provided:
+            wildcard_meta = "wildcard=(omitted)"
+        limit = 60
+        try:
+            limit = max(1, min(120, int(payload.get("limit") or 60)))
+        except Exception:
+            pass
+
+        rows: list[str] = []
+        if self._emulator is not None:
+            browse = getattr(self._emulator, "browse_source_keys", None)
+            if callable(browse):
+                rows = browse(
+                    campaign_id,
+                    document_key=document_key or None,
+                    wildcard=wildcard,
+                    limit=limit,
+                )
+
+        if rows:
+            return (
+                f"SOURCE_BROWSE_RESULT "
+                f"(document_key={document_key or '*'!r}, "
+                f"{wildcard_meta}, "
+                f"showing {len(rows)}):\n" + "\n".join(str(row) for row in rows)
+            )
+        return (
+            f"SOURCE_BROWSE_RESULT "
+            f"(document_key={document_key or '*'!r}, "
+            f"{wildcard_meta}): no entries found"
+        )
+
+    def _tool_communication_rules(self, payload: dict[str, Any]) -> str:
+        if self._emulator is None:
+            return "COMMUNICATION_RULES_RESULT: unavailable"
+        raw_keys = payload.get("keys") or []
+        if isinstance(raw_keys, str):
+            raw_keys = [raw_keys]
+        requested_keys = [
+            str(key or "").strip().upper()
+            for key in raw_keys
+            if str(key or "").strip()
+        ][:8]
+        requested_set = set(requested_keys)
+        lines = [
+            f"{rule_key}: {rule_text}"
+            for rule_key, rule_text in self._emulator.DEFAULT_GM_COMMUNICATION_RULES.items()  # noqa: SLF001
+            if rule_key in requested_set
+        ]
+        if lines:
+            return "COMMUNICATION_RULES_RESULT:\n" + "\n".join(lines)
+        return (
+            "COMMUNICATION_RULES_RESULT: no matching keys found. Available keys: "
+            + ", ".join(self._emulator.COMMUNICATION_RULE_KEYS)  # noqa: SLF001
+        )
+
+    def _tool_autobiography_append(self, campaign_id: str, payload: dict[str, Any]) -> str:
+        emulator = self._emulator
+        if emulator is None:
+            return "AUTOBIOGRAPHY_APPEND_RESULT: unavailable"
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                return "AUTOBIOGRAPHY_APPEND_RESULT: campaign not found"
+            characters = emulator.get_campaign_characters(campaign)
+            state = self._parse_json(campaign.state_json, {})
+            game_time = state.get("game_time") if isinstance(state, dict) else {}
+            latest_turn_id = 0
+            turn_rows = (
+                session.query(Turn.id)
+                .filter(Turn.campaign_id == campaign_id)
+                .order_by(Turn.id.desc())
+                .limit(1)
+                .all()
+            )
+            if turn_rows:
+                latest_turn_id = int(turn_rows[0][0] or 0)
+            characters, applied_rows = emulator._apply_autobiography_update_to_characters(  # noqa: SLF001
+                characters,
+                payload,
+                current_turn=latest_turn_id,
+                game_time=game_time if isinstance(game_time, dict) else {},
+            )
+            if not applied_rows:
+                return (
