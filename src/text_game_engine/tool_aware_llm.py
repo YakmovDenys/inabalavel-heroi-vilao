@@ -2466,3 +2466,114 @@ class ToolAwareGameLLM:
             if not isinstance(visibility, dict):
                 return False
             scope = str(visibility.get("scope") or "").strip().lower()
+            if scope not in {"private", "limited"}:
+                return False
+            visible_player_slugs = {
+                self._emulator._player_slug_key(item)  # noqa: SLF001
+                for item in list(visibility.get("visible_player_slugs") or [])
+                if self._emulator._player_slug_key(item)  # noqa: SLF001
+            }
+            aware_npc_slugs = {
+                str(item or "").strip()
+                for item in list(visibility.get("aware_npc_slugs") or [])
+                if str(item or "").strip()
+            }
+            player_match = True
+            npc_match = True
+            if requested_player_slugs:
+                player_match = bool(visible_player_slugs.intersection(requested_player_slugs))
+            if requested_npc_slugs:
+                npc_match = bool(aware_npc_slugs.intersection(requested_npc_slugs))
+            return player_match and npc_match
+
+        rows: list[dict[str, Any]] = []
+        location_history: list[str] = []
+        visible_count = 0
+        for turn in turns:
+            visible = self._emulator._turn_visible_to_viewer(  # noqa: SLF001
+                turn,
+                actor_id,
+                viewer_slug,
+                viewer_location_key,
+            )
+            if (
+                not visible
+                and turn.actor_id == actor_id
+                and (requested_player_slugs or requested_npc_slugs)
+                and _turn_relevant_to_receivers(turn)
+            ):
+                visible = True
+            if not visible:
+                continue
+            visible_count += 1
+            meta = self._emulator._safe_turn_meta(turn)  # noqa: SLF001
+            visibility = meta.get("visibility") if isinstance(meta, dict) else {}
+            location_key = str(
+                (visibility or {}).get("location_key") or meta.get("location_key") or ""
+            ).strip()
+            if location_key:
+                location_history.append(location_key)
+            scene_output = meta.get("scene_output")
+            beats = scene_output.get("beats") if isinstance(scene_output, dict) else None
+            if isinstance(beats, list) and beats:
+                for index, beat in enumerate(beats):
+                    if not isinstance(beat, dict):
+                        continue
+                    reasoning = str(beat.get("reasoning") or "").strip()
+                    if reasoning.startswith("Compatibility fallback"):
+                        reasoning = ""
+                    rows.append(
+                        {
+                            "kind": "beat",
+                            "turn_id": int(turn.id),
+                            "index": index,
+                            "reasoning": reasoning,
+                            "type": str(beat.get("type") or "narration").strip(),
+                            "speaker": str(beat.get("speaker") or "narrator").strip(),
+                            "actors": list(beat.get("actors") or []),
+                            "listeners": list(beat.get("listeners") or []),
+                            "visibility": str(beat.get("visibility") or "local").strip(),
+                            "aware_actor_ids": list((beat.get("aware_actor_ids") or [])),
+                            "aware_npc_slugs": list((beat.get("aware_npc_slugs") or [])),
+                            "location_key": beat.get("location_key"),
+                            "context_key": beat.get("context_key"),
+                            "text": self._memory_tool_text_value(beat.get("text") or "", max_chars=2000),
+                        }
+                    )
+            else:
+                rows.append(
+                    {
+                        "kind": "beat",
+                        "turn_id": int(turn.id),
+                        "index": 0,
+                        "type": "player_action" if str(turn.kind or "") == "player" else "narration",
+                        "speaker": str(turn.actor_id or "narrator"),
+                        "actors": [str(turn.actor_id or "").strip()] if str(turn.kind or "") == "player" else [],
+                        "listeners": [],
+                        "visibility": str((visibility or {}).get("scope") or "public").strip().lower(),
+                        "aware_actor_ids": list((visibility or {}).get("visible_actor_ids") or []),
+                        "aware_npc_slugs": list((visibility or {}).get("aware_npc_slugs") or []),
+                        "location_key": location_key or None,
+                        "context_key": str(
+                            (visibility or {}).get("context_key") or meta.get("context_key") or ""
+                        ).strip()
+                        or None,
+                        "text": self._memory_tool_text_value(
+                            self._memory_turn_content_value(turn.content),
+                            max_chars=2000,
+                        ),
+                    }
+                )
+            if visible_count >= limit:
+                break
+
+        current_location = viewer_location_key or "unknown"
+        last_other = "none"
+        for key in reversed(location_history):
+            if key and key.lower() != current_location.lower():
+                last_other = key
+                break
+        header_lines = [
+            "RECENT_TURNS_LOADED: true",
+            "RECENT_TURNS_NOTE: Immediate visible continuity for the acting player.",
+            "Local continuity is room-scoped; older local turns from other rooms may be missing.",
