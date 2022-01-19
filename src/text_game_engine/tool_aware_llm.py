@@ -2689,3 +2689,114 @@ class ToolAwareGameLLM:
                         ),
                     }
                 ]
+            )
+        )
+
+    def _tool_memory_store(self, campaign_id: str, payload: dict[str, Any]) -> str:
+        category = payload.get("category")
+        term = payload.get("term")
+        memory = payload.get("memory")
+        if (
+            not isinstance(category, str)
+            or not category.strip()
+            or not isinstance(memory, str)
+            or not memory.strip()
+        ):
+            return "MEMORY_STORE_RESULT: invalid payload"
+
+        if self._emulator is not None:
+            ok, reason = self._emulator.store_memory(
+                campaign_id,
+                category=category.strip(),
+                term=term.strip() if isinstance(term, str) and term.strip() else None,
+                memory=memory.strip(),
+            )
+            if ok:
+                return f"MEMORY_STORE_RESULT: stored via memory_port ({reason})"
+
+        entries = self._fallback_memory_state(campaign_id)
+        entry = {
+            "id": len(entries) + 1,
+            "category": category.strip(),
+            "term": term.strip() if isinstance(term, str) and term.strip() else None,
+            "memory": memory.strip(),
+            "created_at": datetime.now(UTC).isoformat(),
+            "source": "webui_fallback",
+        }
+        entries.append(entry)
+        self._persist_fallback_memory_state(campaign_id, entries)
+        return "MEMORY_STORE_RESULT: stored via fallback memory state"
+
+    def _tool_sms_list(
+        self,
+        campaign_id: str,
+        payload: dict[str, Any],
+        *,
+        actor_id: str | None = None,
+    ) -> str:
+        wildcard_raw = payload.get("wildcard")
+        wildcard = (
+            wildcard_raw.strip()
+            if isinstance(wildcard_raw, str) and wildcard_raw.strip()
+            else "*"
+        )
+
+        rows = (
+            self._emulator.list_sms_threads(
+                campaign_id,
+                wildcard=wildcard,
+                limit=20,
+                viewer_actor_id=actor_id,
+            )
+            if self._emulator
+            else []
+        )
+        lines = ["SMS_LIST:"]
+        if rows:
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                label = str(row.get("label") or row.get("thread") or "unknown")
+                thread = str(row.get("thread") or "unknown")
+                count = int(row.get("count") or 0)
+                preview = str(row.get("last_preview") or "")
+                lines.append(f"- {label} [{thread}] count={count} preview={preview}")
+        else:
+            lines.append("- (none)")
+
+        lines.extend(
+            [
+                "NEXT_ACTIONS:",
+                '- {"tool_call": "sms_read", "thread": "contact-slug", "limit": 20}',
+                '- {"tool_call": "sms_write", "thread": "contact-slug", "from": "A", "to": "B", "message": "..."}',
+                '- {"tool_call": "sms_schedule", "thread": "contact-slug", "from": "NPC", "to": "Player", "message": "...", "delay_seconds": 120}',
+            ]
+        )
+        return "\n".join(lines)
+
+    def _tool_sms_read(
+        self,
+        campaign_id: str,
+        payload: dict[str, Any],
+        *,
+        actor_id: str | None = None,
+    ) -> str:
+        thread_raw = payload.get("thread")
+        limit_raw = payload.get("limit", 20)
+        thread = thread_raw.strip() if isinstance(thread_raw, str) and thread_raw.strip() else ""
+        try:
+            limit = max(1, min(40, int(limit_raw)))
+        except Exception:
+            limit = 20
+
+        if not thread:
+            return "SMS_READ_RESULT: invalid thread"
+
+        canonical, matched, messages = (
+            self._emulator.read_sms_thread(
+                campaign_id,
+                thread,
+                limit=limit,
+                viewer_actor_id=actor_id,
+            )
+            if self._emulator
