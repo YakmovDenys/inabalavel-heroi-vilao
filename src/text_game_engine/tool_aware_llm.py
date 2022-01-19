@@ -2354,3 +2354,115 @@ class ToolAwareGameLLM:
             campaign = session.get(Campaign, campaign_id)
             if campaign is None:
                 return "CHARACTER_CARDS_RESULT: campaign not found"
+            player = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign_id, Player.actor_id == actor_id)
+                .one_or_none()
+            )
+            if player is None:
+                return "CHARACTER_CARDS_RESULT: player not found"
+            player_state = emulator.get_player_state(player)
+            campaign_state = emulator.get_campaign_state(campaign)
+            characters = emulator.get_campaign_characters(campaign)
+
+        raw_character = str(
+            payload.get("character")
+            or payload.get("slug")
+            or payload.get("npc")
+            or payload.get("name")
+            or ""
+        ).strip()
+
+        if raw_character:
+            resolved_slug = emulator._resolve_existing_character_slug(characters, raw_character) or raw_character  # noqa: SLF001
+            source = dict(characters.get(resolved_slug) or {})
+            if not source:
+                return (
+                    "CHARACTER_CARDS_RESULT: character not found. "
+                    "Use an NPC slug from CHARACTER_INDEX / CHARACTER_CARDS."
+                )
+            source["_slug"] = resolved_slug
+            cards = emulator._build_character_cards_for_prompt(  # noqa: SLF001
+                [source],
+                characters=characters,
+                campaign_state=campaign_state,
+                player_state=player_state,
+                include_critical_fields=False,
+            )
+            return f"CHARACTER_CARDS_RESULT: {emulator._dump_json(cards)}"  # noqa: SLF001
+
+        player_registry = emulator._campaign_player_registry(campaign_id, self._session_factory)  # noqa: SLF001
+        excluded_character_keys = emulator._player_character_prompt_keys(  # noqa: SLF001
+            [],
+            player_registry=player_registry,
+        )
+        scene_characters = emulator._build_scene_characters_for_prompt(  # noqa: SLF001
+            characters,
+            player_state,
+            excluded_character_keys=excluded_character_keys,
+        )
+        scene_characters = scene_characters[: emulator.MAX_CHARACTERS_IN_PROMPT]  # noqa: SLF001
+        scene_characters = emulator._fit_characters_to_budget(  # noqa: SLF001
+            scene_characters,
+            emulator.MAX_CHARACTERS_CHARS,  # noqa: SLF001
+        )
+        cards = emulator._build_character_cards_for_prompt(  # noqa: SLF001
+            scene_characters,
+            characters=characters,
+            campaign_state=campaign_state,
+            player_state=player_state,
+            include_critical_fields=False,
+        )
+        return f"CHARACTER_CARDS_RESULT: {emulator._dump_json(cards)}"  # noqa: SLF001
+
+    def _tool_recent_turns(
+        self,
+        campaign_id: str,
+        payload: dict[str, Any],
+        *,
+        actor_id: str | None = None,
+    ) -> str:
+        if self._emulator is None or not actor_id:
+            return "RECENT_TURNS: unavailable"
+        try:
+            limit = max(1, min(40, int(payload.get("limit") or 24)))
+        except Exception:
+            limit = 24
+        raw_player_slugs = payload.get("player_slugs")
+        requested_player_slugs = {
+            self._emulator._player_slug_key(item)  # noqa: SLF001
+            for item in (raw_player_slugs if isinstance(raw_player_slugs, list) else [])
+            if self._emulator._player_slug_key(item)  # noqa: SLF001
+        }
+        raw_npc_slugs = payload.get("npc_slugs")
+        requested_npc_slugs = {
+            str(item or "").strip()
+            for item in (raw_npc_slugs if isinstance(raw_npc_slugs, list) else [])
+            if str(item or "").strip()
+        }
+
+        with self._session_factory() as session:
+            actor_row = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign_id)
+                .filter(Player.actor_id == actor_id)
+                .first()
+            )
+            turns = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == campaign_id)
+                .order_by(Turn.id.desc())
+                .limit(max(limit * 4, 40))
+                .all()
+            )
+        turns.reverse()
+        actor_state = self._parse_json(actor_row.state_json, {}) if actor_row is not None else {}
+        viewer_slug = self._emulator._player_visibility_slug(actor_id)  # noqa: SLF001
+        viewer_location_key = self._emulator._room_key_from_player_state(actor_state).lower()  # noqa: SLF001
+
+        def _turn_relevant_to_receivers(turn: Turn) -> bool:
+            meta = self._emulator._safe_turn_meta(turn)  # noqa: SLF001
+            visibility = meta.get("visibility")
+            if not isinstance(visibility, dict):
+                return False
+            scope = str(visibility.get("scope") or "").strip().lower()
