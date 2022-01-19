@@ -2131,3 +2131,115 @@ class ToolAwareGameLLM:
             )
             if not applied_rows:
                 return (
+                    "AUTOBIOGRAPHY_APPEND_RESULT: nothing stored. "
+                    "Use existing NPC slugs from CHARACTER_INDEX / WORLD_CHARACTERS and include a non-empty a/b/c delta."
+                )
+            campaign.characters_json = json.dumps(characters, ensure_ascii=True)
+            campaign.updated_at = datetime.now(UTC).replace(tzinfo=None)
+            session.commit()
+        lines = ["AUTOBIOGRAPHY_APPEND_RESULT:"]
+        for row in applied_rows[:8]:
+            suggestion = ""
+            if int(row.get("raw_count") or 0) >= emulator.AUTOBIOGRAPHY_COMPRESS_TRIGGER_COUNT:  # noqa: SLF001
+                suggestion = " [compression recommended]"
+            lines.append(
+                "- "
+                f"{row.get('character')}: {row.get('importance')} delta stored "
+                f"(raw_count={row.get('raw_count')}){suggestion}"
+            )
+        return "\n".join(lines)
+
+    async def _tool_autobiography_compress(self, campaign_id: str, payload: dict[str, Any]) -> str:
+        emulator = self._emulator
+        if emulator is None:
+            return "AUTOBIOGRAPHY_COMPRESS_RESULT: unavailable"
+        raw_slug = str(
+            payload.get("character")
+            or payload.get("slug")
+            or payload.get("npc")
+            or ""
+        ).strip()
+        if not raw_slug:
+            return "AUTOBIOGRAPHY_COMPRESS_RESULT: character not found. Use an existing NPC slug from CHARACTER_INDEX / WORLD_CHARACTERS."
+
+        # Phase 1: read character data and build the LLM prompt.
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                return "AUTOBIOGRAPHY_COMPRESS_RESULT: campaign not found"
+            characters = emulator.get_campaign_characters(campaign)
+            resolved_slug = emulator._resolve_existing_character_slug(characters, raw_slug) or raw_slug  # noqa: SLF001
+            character_row = dict(characters.get(resolved_slug) or {})
+            if not character_row:
+                return "AUTOBIOGRAPHY_COMPRESS_RESULT: character not found. Use an existing NPC slug from CHARACTER_INDEX / WORLD_CHARACTERS."
+            raw_entries = emulator._normalize_autobiography_raw_entries(  # noqa: SLF001
+                character_row.get(emulator.AUTOBIOGRAPHY_RAW_FIELD)  # noqa: SLF001
+            )
+            current_auto = str(character_row.get(emulator.AUTOBIOGRAPHY_FIELD) or "").strip()  # noqa: SLF001
+        if not raw_entries and not current_auto:
+            return f"AUTOBIOGRAPHY_COMPRESS_RESULT: {resolved_slug} has no autobiography material yet."
+        entry_lines: list[str] = []
+        for row in raw_entries[-16:]:
+            if not isinstance(row, dict):
+                continue
+            a_text = emulator._sanitize_autobiography_text(  # noqa: SLF001
+                row.get("a"),
+                max_chars=emulator.MAX_AUTOBIOGRAPHY_ENTRY_CHARS,  # noqa: SLF001
+            )
+            b_text = emulator._sanitize_autobiography_text(  # noqa: SLF001
+                row.get("b"),
+                max_chars=emulator.MAX_AUTOBIOGRAPHY_ENTRY_CHARS,  # noqa: SLF001
+            )
+            c_text = emulator._sanitize_autobiography_text(  # noqa: SLF001
+                row.get("c"),
+                max_chars=emulator.MAX_AUTOBIOGRAPHY_ENTRY_CHARS,  # noqa: SLF001
+            )
+            legacy_text = emulator._sanitize_autobiography_text(  # noqa: SLF001
+                row.get("text"),
+                max_chars=emulator.MAX_AUTOBIOGRAPHY_ENTRY_CHARS,  # noqa: SLF001
+            )
+            if not (a_text or b_text or c_text or legacy_text):
+                continue
+            stamp = ""
+            gt = row.get("game_time")
+            if isinstance(gt, dict):
+                day = max(0, emulator._coerce_int(gt.get("day"), 0))  # noqa: SLF001
+                hour = min(23, max(0, emulator._coerce_int(gt.get("hour"), 0)))  # noqa: SLF001
+                minute = min(59, max(0, emulator._coerce_int(gt.get("minute"), 0)))  # noqa: SLF001
+                if day > 0:
+                    stamp = f"Day {day} {hour:02d}:{minute:02d} "
+            importance = " ".join(str(row.get("importance") or "").strip().split())[:40]
+            trigger = " ".join(str(row.get("trigger") or "").strip().split())[:80]
+            raw_row: dict[str, str] = {}
+            if trigger:
+                raw_row["trigger"] = trigger
+            if importance:
+                raw_row["importance"] = importance
+            if a_text:
+                raw_row["a"] = a_text
+            if b_text:
+                raw_row["b"] = b_text
+            if c_text:
+                raw_row["c"] = c_text
+            if legacy_text and not raw_row.get("a") and not raw_row.get("b") and not raw_row.get("c"):
+                raw_row["text"] = legacy_text
+            entry_lines.append(f"- {stamp}{json.dumps(raw_row, ensure_ascii=True)}".strip())
+        system_prompt = (
+            "You are compressing a character autobiography. "
+            "Output ONLY the rewritten autobiography text, in first person, in the character's own voice. "
+            "Do not output JSON, labels, bullets, or explanation.\n"
+            "Rules:\n"
+            "- Preserve values, patterns, loyalties, and self-understanding the character still acts from.\n"
+            "- Preserve unresolved contradictions as tension; do not resolve them unless the story already did.\n"
+            "- Preserve relationship turns that changed the character's understanding of someone.\n"
+            "- Compress repetition. Keep only what future narration needs to write the character accurately.\n"
+            "- The autobiography is constitutional: growth is allowed, drift without reckoning is not.\n"
+        )
+        char_name = character_row.get("name") or resolved_slug
+        user_prompt = (
+            f"CHARACTER: {char_name} ({resolved_slug})\n"
+            f"CURRENT_AUTOBIOGRAPHY: {current_auto or '(none)'}\n"
+            "RAW_ENTRIES:\n"
+            f"{chr(10).join(entry_lines) or '(none)'}\n"
+            f"Write a compressed autobiography no longer than {emulator.MAX_AUTOBIOGRAPHY_TEXT_CHARS} characters."
+        )
