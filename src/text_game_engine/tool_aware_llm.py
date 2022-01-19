@@ -2243,3 +2243,114 @@ class ToolAwareGameLLM:
             f"{chr(10).join(entry_lines) or '(none)'}\n"
             f"Write a compressed autobiography no longer than {emulator.MAX_AUTOBIOGRAPHY_TEXT_CHARS} characters."
         )
+
+        # Phase 2: LLM call (no DB session held open).
+        response = await self._complete_research(
+            system_prompt,
+            user_prompt,
+            temperature=0.3,
+            max_tokens=min(self._max_tokens, 700),
+        )
+        cleaned = response or ""
+        cleaned = re.sub(r"^```[\w-]*\s*", "", cleaned).strip()
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+        compressed = emulator._sanitize_autobiography_text(  # noqa: SLF001
+            cleaned,
+            max_chars=emulator.MAX_AUTOBIOGRAPHY_TEXT_CHARS,  # noqa: SLF001
+        )
+        if not compressed:
+            return f"AUTOBIOGRAPHY_COMPRESS_RESULT: failed for {resolved_slug}."
+
+        # Phase 3: re-load campaign and persist the compressed autobiography.
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                return f"AUTOBIOGRAPHY_COMPRESS_RESULT: failed for {resolved_slug}."
+            characters = emulator.get_campaign_characters(campaign)
+            if resolved_slug not in characters:
+                return f"AUTOBIOGRAPHY_COMPRESS_RESULT: failed for {resolved_slug}."
+            latest_turn_id = 0
+            turn_rows = (
+                session.query(Turn.id)
+                .filter(Turn.campaign_id == campaign_id)
+                .order_by(Turn.id.desc())
+                .limit(1)
+                .all()
+            )
+            if turn_rows:
+                latest_turn_id = int(turn_rows[0][0] or 0)
+            characters, applied_row = emulator._apply_autobiography_compress_to_characters(  # noqa: SLF001
+                characters,
+                {"character": resolved_slug, "autobiography": compressed},
+                current_turn=latest_turn_id,
+            )
+            if not applied_row:
+                return f"AUTOBIOGRAPHY_COMPRESS_RESULT: failed for {resolved_slug}."
+            campaign.characters_json = json.dumps(characters, ensure_ascii=True)
+            campaign.updated_at = datetime.now(UTC).replace(tzinfo=None)
+            session.commit()
+        return (
+            "AUTOBIOGRAPHY_COMPRESS_RESULT:\n"
+            f"- character={resolved_slug}\n"
+            f"- raw_count={applied_row.get('raw_count')}\n"
+            f"- autobiography={compressed}"
+        )
+
+    def _tool_name_generate(self, campaign_id: str, payload: dict[str, Any]) -> str:
+        raw_origins = payload.get("origins") or []
+        if isinstance(raw_origins, str):
+            raw_origins = [raw_origins]
+        origins = [str(o).strip().lower() for o in raw_origins if str(o or "").strip()][
+            :4
+        ]
+        ng_gender = str(payload.get("gender") or "both").strip().lower()
+        ng_count = 5
+        try:
+            ng_count = max(1, min(6, int(payload.get("count") or 5)))
+        except (TypeError, ValueError):
+            pass
+        ng_context = str(payload.get("context") or "").strip()[:300]
+
+        names: list[str] = []
+        if self._emulator is not None:
+            fetch = getattr(self._emulator, "_fetch_random_names", None)
+            if callable(fetch):
+                names = fetch(origins=origins or None, gender=ng_gender, count=ng_count)
+
+        if names:
+            result = (
+                f"NAME_GENERATE_RESULT "
+                f"(origins={origins or 'any'}, "
+                f"gender={ng_gender}, "
+                f"count={len(names)}):\n"
+                + "\n".join(f"- {n}" for n in names)
+                + "\n\nEvaluate these against your character concept"
+            )
+            if ng_context:
+                result += f" ({ng_context})"
+            result += (
+                ". Pick the best fit, or call name_generate again "
+                "with different origins/gender for more options."
+            )
+            return result
+        return (
+            f"NAME_GENERATE_RESULT "
+            f"(origins={origins or 'any'}): no names returned — try broader origins "
+            "or fewer filters."
+        )
+
+    def _tool_character_cards(
+        self,
+        campaign_id: str,
+        payload: dict[str, Any],
+        *,
+        actor_id: str | None = None,
+    ) -> str:
+        emulator = self._emulator
+        if emulator is None or not actor_id:
+            return "CHARACTER_CARDS_RESULT: unavailable"
+
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                return "CHARACTER_CARDS_RESULT: campaign not found"
