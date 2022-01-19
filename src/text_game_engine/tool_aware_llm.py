@@ -2577,3 +2577,115 @@ class ToolAwareGameLLM:
             "RECENT_TURNS_LOADED: true",
             "RECENT_TURNS_NOTE: Immediate visible continuity for the acting player.",
             "Local continuity is room-scoped; older local turns from other rooms may be missing.",
+            f"RECENT_TURNS_LOCATIONS: current={current_location} last_other={last_other}",
+            f"RECENT_TURNS_RECEIVERS: players={sorted(requested_player_slugs)} npcs={sorted(requested_npc_slugs)}",
+            "RECENT_TURNS:",
+        ]
+        if not rows:
+            header_lines.append("None")
+            return "\n".join(header_lines)
+        cleaned_rows = [
+            self._prune_recent_turn_tool_row(row)
+            for row in rows
+            if isinstance(row, dict)
+        ]
+        body = self._emulator._strip_emotives_from_recent_turn_jsonl(  # noqa: SLF001
+            self._memory_tool_jsonl(cleaned_rows)
+        )
+        return "\n".join(header_lines) + "\n" + body
+
+    def _tool_memory_turn(
+        self,
+        campaign_id: str,
+        payload: dict[str, Any],
+        *,
+        actor_id: str | None = None,
+    ) -> str:
+        turn_id_raw = payload.get("turn_id")
+        try:
+            turn_id = int(turn_id_raw)
+        except Exception:
+            return (
+                "MEMORY_TURN_RESULT:\n"
+                + self._memory_tool_jsonl(
+                    [
+                        {
+                            "kind": "memory_turn_result",
+                            "status": "invalid_turn_id",
+                            "turn_id": str(turn_id_raw or ""),
+                        }
+                    ]
+                )
+            )
+
+        with self._session_factory() as session:
+            turn = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == campaign_id)
+                .filter(Turn.id == turn_id)
+                .first()
+            )
+            actor_row = None
+            if actor_id:
+                actor_row = (
+                    session.query(Player)
+                    .filter(Player.campaign_id == campaign_id)
+                    .filter(Player.actor_id == actor_id)
+                    .first()
+                )
+        if turn is None:
+            return (
+                "MEMORY_TURN_RESULT:\n"
+                + self._memory_tool_jsonl(
+                    [
+                        {
+                            "kind": "memory_turn_result",
+                            "status": "not_found",
+                            "turn_id": turn_id,
+                        }
+                    ]
+                )
+            )
+        if actor_id and self._emulator is not None:
+            actor_state = (
+                self._parse_json(actor_row.state_json, {})
+                if actor_row is not None
+                else {}
+            )
+            actor_slug = self._emulator._player_visibility_slug(actor_id)  # noqa: SLF001
+            actor_location_key = self._emulator._room_key_from_player_state(  # noqa: SLF001
+                actor_state
+            )
+            if not self._emulator._turn_visible_to_viewer(  # noqa: SLF001
+                turn, actor_id, actor_slug or "", actor_location_key.lower()
+            ):
+                return (
+                    "MEMORY_TURN_RESULT:\n"
+                    + self._memory_tool_jsonl(
+                        [
+                            {
+                                "kind": "memory_turn_result",
+                                "status": "not_visible",
+                                "turn_id": turn_id,
+                            }
+                        ]
+                    )
+                )
+
+        return (
+            "MEMORY_TURN_RESULT:\n"
+            + self._memory_tool_jsonl(
+                [
+                    {
+                        "kind": "memory_turn_result",
+                        "status": "ok",
+                        "turn_id": int(turn.id),
+                        "turn_kind": str(turn.kind or ""),
+                        "actor_id": str(turn.actor_id or ""),
+                        "created_at": turn.created_at.isoformat() if turn.created_at else None,
+                        "full_text": self._memory_tool_text_value(
+                            self._memory_turn_content_value(turn.content),
+                            max_chars=12000,
+                        ),
+                    }
+                ]
