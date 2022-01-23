@@ -2800,3 +2800,114 @@ class ToolAwareGameLLM:
                 viewer_actor_id=actor_id,
             )
             if self._emulator
+            else (None, None, [])
+        )
+        lines = [f"SMS_READ_RESULT: thread={canonical or thread} matched={matched}"]
+        if messages:
+            for msg in messages[-limit:]:
+                if not isinstance(msg, dict):
+                    continue
+                frm = str(msg.get("from") or "")
+                to = str(msg.get("to") or "")
+                text = str(msg.get("message") or "")
+                try:
+                    day = int(msg.get("day") or 0)
+                except Exception:
+                    day = 0
+                try:
+                    hour = max(0, min(23, int(msg.get("hour") or 0)))
+                except Exception:
+                    hour = 0
+                try:
+                    minute = max(0, min(59, int(msg.get("minute") or 0)))
+                except Exception:
+                    minute = 0
+                lines.append(
+                    f"- Day {day} {hour:02d}:{minute:02d} {frm} -> {to}: {text}"
+                )
+        else:
+            lines.append("- (no messages)")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _norm_sms_text(value: Any) -> str:
+        return " ".join(str(value or "").strip().lower().split())
+
+    def _sms_write_dedup_keys(self, payload: dict[str, Any]):
+        """Yield (recipient_key, content_key) tuples identifying each message in
+        an sms_write/sms_schedule payload, covering BOTH the single-message form
+        and the batched 'messages' array form.
+
+        The recipient key is the stable thread/recipient (not the per-message
+        'to'), so the same reply matches whether one round sent it batched and
+        another re-sent it singly. Used to dedup final inline tool_calls against
+        writes already executed during the research rounds.
+        """
+        recip = (
+            self._norm_sms_text(payload.get("recipient"))
+            or self._norm_sms_text(payload.get("thread"))
+            or self._norm_sms_text(payload.get("to"))
+        )
+        if not recip:
+            return
+        messages = payload.get("messages")
+        if isinstance(messages, list) and messages:
+            for msg in messages:
+                if not isinstance(msg, dict):
+                    continue
+                content = self._norm_sms_text(msg.get("text") or msg.get("message"))
+                if content:
+                    yield (recip, content)
+        else:
+            content = self._norm_sms_text(
+                payload.get("content") or payload.get("text") or payload.get("message")
+            )
+            if content:
+                yield (recip, content)
+
+    @staticmethod
+    def _sms_result_stored_something(result: Any) -> bool:
+        """True when an SMS_WRITE_RESULT string indicates at least one message
+        was persisted — covers single ('stored=True') and batch ('stored=2/3'),
+        while excluding failures ('stored=False', 'stored=0/3', 'invalid')."""
+        if not isinstance(result, str):
+            return False
+        return (
+            "stored=" in result
+            and "stored=False" not in result
+            and "stored=0/" not in result
+            and "invalid payload" not in result
+        )
+
+    def _tool_sms_write(
+        self,
+        campaign_id: str,
+        payload: dict[str, Any],
+        *,
+        actor_id: str | None = None,
+    ) -> str:
+        # Handle batched messages array format that LLMs sometimes produce:
+        #   {"tool_call": "sms_write", "thread": "elin", "messages": [
+        #       {"from": "player-123", "text": "hello"},
+        #       {"from": "elin-kivi", "text": "hi back"}]}
+        messages_raw = payload.get("messages")
+        if isinstance(messages_raw, list) and messages_raw:
+            return self._tool_sms_write_batch(campaign_id, payload, messages_raw, actor_id=actor_id)
+
+        thread_raw = payload.get("thread")
+        sender_raw = payload.get("from", payload.get("sender"))
+        recipient_raw = payload.get("to", payload.get("recipient"))
+        message_raw = payload.get("message") or payload.get("content") or payload.get("text")
+        direction_raw = str(payload.get("direction") or "").strip().lower()
+
+        thread = thread_raw.strip() if isinstance(thread_raw, str) and thread_raw.strip() else ""
+        sender = sender_raw.strip() if isinstance(sender_raw, str) and sender_raw.strip() else ""
+        recipient = (
+            recipient_raw.strip()
+            if isinstance(recipient_raw, str) and recipient_raw.strip()
+            else ""
+        )
+        message = message_raw.strip() if isinstance(message_raw, str) and message_raw.strip() else ""
+
+        # Handle "direction: incoming" from final tool_calls — the model puts
+        # the NPC in "recipient" but means the NPC is the *sender*.  Swap and
