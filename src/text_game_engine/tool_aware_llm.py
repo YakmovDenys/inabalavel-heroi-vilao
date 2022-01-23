@@ -2911,3 +2911,115 @@ class ToolAwareGameLLM:
 
         # Handle "direction: incoming" from final tool_calls — the model puts
         # the NPC in "recipient" but means the NPC is the *sender*.  Swap and
+        # resolve the actual recipient from actor_id.  Thread key must stay
+        # as the NPC name (the "other party"), not the player slug.
+        if direction_raw == "incoming" and recipient and not sender:
+            sender = recipient
+            if not thread:
+                thread = sender  # NPC name is the thread key
+            if actor_id:
+                emulator = self._emulator
+                if emulator is not None:
+                    player_slug = emulator._player_visibility_slug(actor_id)  # noqa: SLF001
+                    if player_slug:
+                        recipient = player_slug
+                    else:
+                        recipient = str(actor_id)
+                else:
+                    recipient = str(actor_id)
+            else:
+                recipient = ""
+
+        # LLMs sometimes omit the thread field; default to recipient (standard pattern).
+        if not thread:
+            thread = recipient or sender
+
+        if not thread or not sender or not recipient or not message:
+            return "SMS_WRITE_RESULT: invalid payload"
+
+        with self._session_factory() as session:
+            latest_turn = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == campaign_id)
+                .order_by(Turn.id.desc())
+                .first()
+            )
+            turn_id = int(latest_turn.id) if latest_turn is not None else 0
+
+        if self._emulator is None:
+            return "SMS_WRITE_RESULT: emulator unavailable"
+
+        ok, reason = self._emulator.write_sms_thread(
+            campaign_id,
+            thread=thread,
+            sender=sender,
+            recipient=recipient,
+            message=message,
+            turn_id=turn_id,
+            owner_actor_id=actor_id,
+        )
+        if not ok:
+            return f"SMS_WRITE_RESULT: stored=False reason={reason} thread={thread}"
+        # Echo the actual logged message back so the model can SEE what it just
+        # sent. Without this it only gets an opaque "stored=True" and, unable to
+        # confirm its reply landed, re-issues sms_write again and again.
+        return (
+            f"SMS_WRITE_RESULT: stored=True reason={reason} thread={thread} "
+            f"logged=[{sender} -> {recipient}: {message[:200]}] "
+            "(this message is now saved in the thread — do NOT write it again. "
+            "Only call sms_write again to send a genuinely different new message.)"
+        )
+
+    def _tool_sms_write_batch(
+        self,
+        campaign_id: str,
+        payload: dict[str, Any],
+        messages: list[Any],
+        *,
+        actor_id: str | None = None,
+    ) -> str:
+        thread_raw = payload.get("thread")
+        thread = thread_raw.strip() if isinstance(thread_raw, str) and thread_raw.strip() else ""
+        if not thread:
+            return "SMS_WRITE_RESULT: invalid payload (no thread for messages batch)"
+
+        with self._session_factory() as session:
+            latest_turn = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == campaign_id)
+                .order_by(Turn.id.desc())
+                .first()
+            )
+            turn_id = int(latest_turn.id) if latest_turn is not None else 0
+
+        if self._emulator is None:
+            return "SMS_WRITE_RESULT: emulator unavailable"
+
+        # Collect all unique senders to derive recipients when not specified.
+        senders: list[str] = []
+        for msg in messages:
+            if isinstance(msg, dict):
+                f = str(msg.get("from") or msg.get("sender") or "").strip()
+                if f and f not in senders:
+                    senders.append(f)
+
+        stored = 0
+        logged_lines: list[str] = []
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            sender = str(msg.get("from") or msg.get("sender") or "").strip()
+            text = str(msg.get("text") or msg.get("message") or "").strip()
+            recipient = str(msg.get("to") or msg.get("recipient") or "").strip()
+            if not recipient:
+                # Derive: the other participant, or fall back to thread name.
+                others = [s for s in senders if s != sender]
+                recipient = others[0] if others else thread
+            if not sender or not text:
+                continue
+            ok, _reason = self._emulator.write_sms_thread(
+                campaign_id,
+                thread=thread,
+                sender=sender,
+                recipient=recipient,
+                message=text,
