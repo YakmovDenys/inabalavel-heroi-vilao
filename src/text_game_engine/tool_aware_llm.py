@@ -3023,3 +3023,114 @@ class ToolAwareGameLLM:
                 sender=sender,
                 recipient=recipient,
                 message=text,
+                turn_id=turn_id,
+                owner_actor_id=actor_id,
+            )
+            if ok:
+                stored += 1
+                logged_lines.append(f"{sender} -> {recipient}: {text[:200]}")
+        # Echo the logged messages so the model can see exactly what landed and
+        # does not re-send them; an opaque count alone makes it write again.
+        logged_str = " | ".join(logged_lines) if logged_lines else "(none)"
+        return (
+            f"SMS_WRITE_RESULT: stored={stored}/{len(messages)} thread={thread} "
+            f"logged=[{logged_str}] "
+            "(these messages are now saved in the thread — do NOT write them again.)"
+        )
+
+    def _tool_sms_schedule(
+        self,
+        campaign_id: str,
+        payload: dict[str, Any],
+        *,
+        actor_id: str | None = None,
+    ) -> str:
+        thread_raw = payload.get("thread")
+        sender_raw = payload.get("from", payload.get("sender"))
+        recipient_raw = payload.get("to", payload.get("recipient"))
+        message_raw = payload.get("message")
+        delay_raw = payload.get("delay_seconds", payload.get("delay"))
+        delay_minutes_raw = payload.get("delay_minutes")
+
+        thread = thread_raw.strip() if isinstance(thread_raw, str) and thread_raw.strip() else ""
+        sender = sender_raw.strip() if isinstance(sender_raw, str) and sender_raw.strip() else ""
+        recipient = (
+            recipient_raw.strip()
+            if isinstance(recipient_raw, str) and recipient_raw.strip()
+            else ""
+        )
+        message = message_raw.strip() if isinstance(message_raw, str) and message_raw.strip() else ""
+
+        # LLMs sometimes omit the thread field; default to recipient (standard pattern).
+        if not thread:
+            thread = recipient or sender
+
+        if not thread or not sender or not recipient or not message:
+            return "SMS_SCHEDULE_RESULT: invalid payload"
+
+        if delay_raw is None and delay_minutes_raw is not None:
+            try:
+                delay_raw = int(delay_minutes_raw) * 60
+            except Exception:
+                delay_raw = None
+        try:
+            delay_seconds = int(delay_raw)
+        except Exception:
+            delay_seconds = 90
+
+        if self._emulator is None:
+            return "SMS_SCHEDULE_RESULT: emulator unavailable"
+
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                return "SMS_SCHEDULE_RESULT: campaign not found"
+            latest_turn = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == campaign_id)
+                .order_by(Turn.id.desc())
+                .first()
+            )
+        speed = self._emulator.get_timed_events_speed_multiplier(campaign) if campaign is not None else 1.0
+        if speed > 0:
+            delay_seconds = int(delay_seconds / speed)
+        delay_seconds = max(15, min(86_400, delay_seconds))
+        turn_id = int(latest_turn.id) if latest_turn is not None else 0
+        ok, reason, applied_delay = self._emulator.schedule_sms_thread_delivery(
+            campaign_id,
+            thread=thread,
+            sender=sender,
+            recipient=recipient,
+            message=message,
+            delay_seconds=delay_seconds,
+            turn_id=turn_id,
+            owner_actor_id=actor_id,
+        )
+        return (
+            "SMS_SCHEDULE_RESULT: "
+            f"scheduled={bool(ok)} reason={reason} "
+            f"thread={thread} delay_seconds={applied_delay if ok else delay_seconds} "
+            "delivery_visibility=hidden_until_delivery interruptible=false"
+        )
+
+    def _tool_story_outline(self, campaign_id: str, payload: dict[str, Any]) -> str:
+        chapter_key_raw = payload.get("chapter")
+        chapter_key = (
+            chapter_key_raw.strip().lower()
+            if isinstance(chapter_key_raw, str) and chapter_key_raw.strip()
+            else None
+        )
+
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                return "STORY_OUTLINE: campaign not found"
+            state = self._parse_json(campaign.state_json, {})
+
+        outline = state.get("story_outline") if isinstance(state, dict) else None
+        if not isinstance(outline, dict):
+            return "STORY_OUTLINE: none"
+
+        if chapter_key:
+            chapters = outline.get("chapters", [])
+            if isinstance(chapters, list):
