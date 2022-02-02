@@ -3134,3 +3134,115 @@ class ToolAwareGameLLM:
         if chapter_key:
             chapters = outline.get("chapters", [])
             if isinstance(chapters, list):
+                for index, chapter in enumerate(chapters):
+                    if not isinstance(chapter, dict):
+                        continue
+                    title = str(chapter.get("title") or "").strip()
+                    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+                    if chapter_key in {slug, str(index), str(index + 1)}:
+                        data = {"index": index, "chapter": chapter}
+                        return (
+                            "STORY_OUTLINE_CHAPTER:\n"
+                            f"{json.dumps(data, ensure_ascii=True)}"
+                        )
+            return "STORY_OUTLINE_CHAPTER: not found"
+
+        current = {
+            "current_chapter": state.get("current_chapter"),
+            "current_scene": state.get("current_scene"),
+            "story_outline": outline,
+        }
+        text = json.dumps(current, ensure_ascii=True)
+        if len(text) > 10000:
+            text = text[:9999] + "..."
+        return f"STORY_OUTLINE:\n{text}"
+
+    def _tool_plot_plan(self, campaign_id: str, payload: dict[str, Any]) -> str:
+        plans = payload.get("plans")
+        if isinstance(plans, dict):
+            plans = [plans]
+        if not isinstance(plans, list):
+            return "PLOT_PLAN_RESULT: invalid payload"
+
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                return "PLOT_PLAN_RESULT: campaign not found"
+            state = self._parse_json(campaign.state_json, {})
+            if not isinstance(state, dict):
+                state = {}
+            threads = state.get("_plot_threads")
+            if not isinstance(threads, dict):
+                threads = {}
+            updated = 0
+            removed = 0
+            for row in plans[:12]:
+                if not isinstance(row, dict):
+                    continue
+                slug_raw = row.get("thread") or row.get("slug")
+                slug = re.sub(r"[^a-z0-9]+", "-", str(slug_raw or "").strip().lower()).strip("-")[:80]
+                if not slug:
+                    continue
+                if bool(row.get("remove") or row.get("delete") or row.get("_delete")):
+                    if slug in threads:
+                        threads.pop(slug, None)
+                        removed += 1
+                    continue
+                item = dict(threads.get(slug) or {"thread": slug, "status": "active"})
+                for field in ("setup", "intended_payoff", "resolution"):
+                    if row.get(field) is not None:
+                        item[field] = " ".join(str(row.get(field) or "").split())[:260]
+                if row.get("target_turns") is not None:
+                    try:
+                        item["target_turns"] = max(1, min(250, int(row.get("target_turns"))))
+                    except Exception:
+                        item["target_turns"] = int(item.get("target_turns") or 8)
+                deps = row.get("dependencies")
+                if isinstance(deps, list):
+                    clean = []
+                    for dep in deps[:8]:
+                        text = " ".join(str(dep or "").split())[:120]
+                        if text:
+                            clean.append(text)
+                    item["dependencies"] = clean
+                status = str(row.get("status") or item.get("status") or "active").strip().lower()
+                if row.get("resolve"):
+                    status = "resolved"
+                if status not in {"active", "resolved"}:
+                    status = "active"
+                item["status"] = status
+                threads[slug] = item
+                updated += 1
+            state["_plot_threads"] = threads
+            campaign.state_json = json.dumps(state, ensure_ascii=True)
+            campaign.updated_at = datetime.now(UTC).replace(tzinfo=None)
+            session.commit()
+        return f"PLOT_PLAN_RESULT: updated={updated} removed={removed} total={len(threads)}"
+
+    def _tool_chapter_plan(self, campaign_id: str, payload: dict[str, Any]) -> str:
+        action = str(payload.get("action") or "create").strip().lower()
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                return "CHAPTER_PLAN_RESULT: campaign not found"
+            state = self._parse_json(campaign.state_json, {})
+            if not isinstance(state, dict):
+                state = {}
+            if bool(state.get("on_rails")):
+                return "CHAPTER_PLAN_RESULT: ignored (on_rails enabled)"
+            chapters = state.get("_chapter_plan")
+            if not isinstance(chapters, dict):
+                chapters = {}
+
+            chapter_obj = payload.get("chapter")
+            if isinstance(chapter_obj, dict):
+                slug_raw = chapter_obj.get("slug") or chapter_obj.get("title")
+            else:
+                slug_raw = payload.get("chapter") or payload.get("slug")
+            slug = re.sub(r"[^a-z0-9]+", "-", str(slug_raw or "").strip().lower()).strip("-")[:80]
+            changed = 0
+
+            if action in {"create", "update"}:
+                if not slug:
+                    return "CHAPTER_PLAN_RESULT: missing slug"
+                row = dict(chapters.get(slug) or {"slug": slug, "status": "active"})
