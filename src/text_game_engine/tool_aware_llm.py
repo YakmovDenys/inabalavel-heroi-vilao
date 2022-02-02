@@ -3246,3 +3246,114 @@ class ToolAwareGameLLM:
                 if not slug:
                     return "CHAPTER_PLAN_RESULT: missing slug"
                 row = dict(chapters.get(slug) or {"slug": slug, "status": "active"})
+                if isinstance(chapter_obj, dict):
+                    if chapter_obj.get("title") is not None:
+                        row["title"] = " ".join(str(chapter_obj.get("title") or "").split())[:120]
+                    if chapter_obj.get("summary") is not None:
+                        row["summary"] = " ".join(str(chapter_obj.get("summary") or "").split())[:260]
+                    scenes = chapter_obj.get("scenes")
+                    if isinstance(scenes, list):
+                        row["scenes"] = [
+                            re.sub(r"[^a-z0-9]+", "-", str(scene or "").strip().lower()).strip("-")[:80]
+                            for scene in scenes[:20]
+                            if str(scene or "").strip()
+                        ]
+                    if chapter_obj.get("current_scene") is not None:
+                        row["current_scene"] = re.sub(
+                            r"[^a-z0-9]+",
+                            "-",
+                            str(chapter_obj.get("current_scene") or "").strip().lower(),
+                        ).strip("-")[:80]
+                    if chapter_obj.get("active") is not None:
+                        row["status"] = (
+                            "active" if bool(chapter_obj.get("active")) else "resolved"
+                        )
+                chapters[slug] = row
+                changed += 1
+            elif action == "advance_scene":
+                if slug and slug in chapters:
+                    row = dict(chapters.get(slug) or {})
+                    to_scene = payload.get("to_scene") or payload.get("scene")
+                    scene_slug = re.sub(r"[^a-z0-9]+", "-", str(to_scene or "").strip().lower()).strip("-")[:80]
+                    if scene_slug:
+                        row["current_scene"] = scene_slug
+                        scenes = row.get("scenes")
+                        if not isinstance(scenes, list):
+                            scenes = []
+                        if scene_slug not in scenes:
+                            scenes.append(scene_slug)
+                        row["scenes"] = scenes[:20]
+                    row["status"] = "active"
+                    chapters[slug] = row
+                    changed += 1
+            elif action in {"resolve", "close"}:
+                if slug and slug in chapters:
+                    row = dict(chapters.get(slug) or {})
+                    row["status"] = "resolved"
+                    row["resolution"] = " ".join(str(payload.get("resolution") or "").split())[:260]
+                    chapters[slug] = row
+                    changed += 1
+
+            state["_chapter_plan"] = chapters
+            campaign.state_json = json.dumps(state, ensure_ascii=True)
+            campaign.updated_at = datetime.now(UTC).replace(tzinfo=None)
+            session.commit()
+        return f"CHAPTER_PLAN_RESULT: updated={changed} total={len(chapters)}"
+
+    def _tool_consequence_log(self, campaign_id: str, payload: dict[str, Any]) -> str:
+        def _iter_rows(value: Any) -> list[dict[str, Any]]:
+            if isinstance(value, dict):
+                return [value]
+            if isinstance(value, list):
+                return [row for row in value if isinstance(row, dict)]
+            return []
+
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, campaign_id)
+            if campaign is None:
+                return "CONSEQUENCE_LOG_RESULT: campaign not found"
+            state = self._parse_json(campaign.state_json, {})
+            if not isinstance(state, dict):
+                state = {}
+            rows = state.get("_consequences")
+            if not isinstance(rows, dict):
+                rows = {}
+
+            added = 0
+            resolved = 0
+            removed = 0
+            for entry in _iter_rows(payload.get("add")):
+                trigger = " ".join(str(entry.get("trigger") or "").split())[:240]
+                consequence = " ".join(str(entry.get("consequence") or "").split())[:300]
+                if not trigger or not consequence:
+                    continue
+                cid_raw = entry.get("id") or entry.get("slug") or trigger[:60]
+                cid = re.sub(r"[^a-z0-9]+", "-", str(cid_raw or "").strip().lower()).strip("-")[:90]
+                if not cid:
+                    continue
+                severity = str(entry.get("severity") or "low").strip().lower()
+                if severity not in {"low", "moderate", "high", "critical"}:
+                    severity = "low"
+                row = dict(rows.get(cid) or {})
+                row.update(
+                    {
+                        "id": cid,
+                        "trigger": trigger,
+                        "consequence": consequence,
+                        "severity": severity,
+                        "status": "active",
+                        "resolution": str(row.get("resolution") or "")[:260],
+                    }
+                )
+                rows[cid] = row
+                added += 1
+
+            for entry in _iter_rows(payload.get("resolve")):
+                cid_raw = entry.get("id") or entry.get("slug") or entry.get("trigger")
+                cid = re.sub(r"[^a-z0-9]+", "-", str(cid_raw or "").strip().lower()).strip("-")[:90]
+                if not cid or cid not in rows:
+                    continue
+                row = dict(rows.get(cid) or {})
+                row["status"] = "resolved"
+                row["resolution"] = " ".join(
+                    str(entry.get("resolution") or row.get("resolution") or "resolved").split()
