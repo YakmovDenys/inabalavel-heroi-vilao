@@ -3357,3 +3357,115 @@ class ToolAwareGameLLM:
                 row["status"] = "resolved"
                 row["resolution"] = " ".join(
                     str(entry.get("resolution") or row.get("resolution") or "resolved").split()
+                )[:260]
+                rows[cid] = row
+                resolved += 1
+
+            remove_keys = payload.get("remove")
+            if isinstance(remove_keys, list):
+                for raw in remove_keys:
+                    cid = re.sub(r"[^a-z0-9]+", "-", str(raw or "").strip().lower()).strip("-")[:90]
+                    if cid and cid in rows:
+                        rows.pop(cid, None)
+                        removed += 1
+
+            state["_consequences"] = rows
+            campaign.state_json = json.dumps(state, ensure_ascii=True)
+            campaign.updated_at = datetime.now(UTC).replace(tzinfo=None)
+            session.commit()
+        return f"CONSEQUENCE_LOG_RESULT: added={added} resolved={resolved} removed={removed} total={len(rows)}"
+
+    async def _tool_song_search(
+        self,
+        campaign_id: str,
+        payload: dict[str, Any],
+    ) -> str:
+        query = " ".join(
+            str(
+                payload.get("query")
+                or payload.get("song")
+                or payload.get("search")
+                or ""
+            ).split()
+        ).strip()
+        if not query:
+            return "SONG_SEARCH_RESULT: missing query"
+
+        search_task = asyncio.create_task(
+            asyncio.to_thread(_search_youtube_first_result, query)
+        )
+        try:
+            result = await asyncio.wait_for(
+                search_task,
+                timeout=10.0,
+            )
+        except asyncio.TimeoutError:
+            search_task.cancel()
+            logger.warning(
+                "song_search timeout for campaign=%s query=%r",
+                campaign_id,
+                query,
+            )
+            return f"SONG_SEARCH_RESULT: query={query!r} found=false delivered=false timeout=true"
+        if not isinstance(result, dict):
+            return f"SONG_SEARCH_RESULT: query={query!r} found=false delivered=false"
+
+        title = " ".join(str(result.get("title") or query).split()).strip()
+        url = str(result.get("url") or "").strip()
+        channel = " ".join(str(result.get("channel") or "").split()).strip()
+        if not url:
+            return f"SONG_SEARCH_RESULT: query={query!r} found=false delivered=false"
+
+        sender = _neutralize_discord_mentions(
+            payload.get("sender") or payload.get("from") or ""
+        )
+        message = _neutralize_discord_mentions(
+            payload.get("message") or payload.get("caption") or ""
+        )
+        lines = []
+        if sender:
+            lines.append(f"**[Song] {sender}**")
+        else:
+            lines.append("**[Song]**")
+        if message:
+            lines.append(message)
+        title_line = title
+        if channel:
+            title_line = f"{title_line} - {channel}"
+        if title_line and title_line != url:
+            lines.append(title_line)
+        lines.append(url)
+        delivery_text = "\n".join(line for line in lines if line).strip()
+
+        delivered = False
+        emulator = self._emulator
+        notification_port = emulator.notification_port if emulator is not None else None
+        if notification_port is not None:
+            try:
+                await notification_port.send_channel_message(
+                    campaign_id=str(campaign_id),
+                    message=delivery_text,
+                )
+                delivered = True
+            except Exception:
+                logger.debug(
+                    "song_search delivery failed for campaign=%s query=%r",
+                    campaign_id,
+                    query,
+                    exc_info=True,
+                )
+
+        title_json = json.dumps(title, ensure_ascii=True)
+        channel_json = json.dumps(channel, ensure_ascii=True)
+        url_json = json.dumps(url, ensure_ascii=True)
+        return (
+            "SONG_SEARCH_RESULT: "
+            f'{{"query":{json.dumps(query, ensure_ascii=True)},"title":{title_json},"channel":{channel_json},'
+            f'"url":{url_json},"delivered":{str(delivered).lower()}}}'
+        )
+
+    async def _execute_tool_call(
+        self,
+        campaign_id: str,
+        payload: dict[str, Any],
+        *,
