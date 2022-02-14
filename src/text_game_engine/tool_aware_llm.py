@@ -3580,3 +3580,115 @@ class ToolAwareGameLLM:
                     "no commentary, no prose.  Begin with {{ and end with }}."
                 )
                 retry_temp = max(0.1, self._temperature - 0.15 * attempt)
+                retry_resp = await self._complete_research(
+                    system_prompt,
+                    retry_prompt,
+                    temperature=retry_temp,
+                    max_tokens=self._max_tokens,
+                )
+                self._game_log(
+                    f"PARSE RETRY RESPONSE campaign={campaign_id} attempt={attempt}",
+                    retry_resp or "(empty)",
+                )
+                payload = self._parse_model_payload(retry_resp)
+                if payload is not None:
+                    break
+            if payload is None:
+                logger.warning(
+                    "_resolve_payload: all %d JSON retries failed (campaign=%s) — returning None",
+                    max_json_retries, campaign_id,
+                )
+                return None
+
+        tool_history = ""
+        tool_history_entries: list[dict[str, str]] = []
+        used_tool_names: set[str] = set()
+        seen_tool_signatures: set[str] = set()
+        research_sms_writes: list[tuple[str, str]] = []  # (recipient_norm, content_norm)
+        memory_obligation_met = False
+        last_memory_turn_ids: list[int] = []
+        emulator = self._emulator
+        if emulator is None:
+            logger.warning("_resolve_payload: emulator is None (second check)")
+            return None
+
+        def _refresh_tool_history() -> None:
+            nonlocal tool_history
+            tool_history = "".join(
+                f"\n\n{str(entry.get('text') or '').strip()}"
+                for entry in tool_history_entries
+                if str(entry.get("text") or "").strip()
+            )
+
+        def _append_tool_history_entry(tool_name: str, text: str) -> None:
+            nonlocal last_memory_turn_ids
+            tool_key = str(tool_name or "").strip().lower()
+            tool_history_entries.append(
+                {
+                    "tool_name": tool_key,
+                    "text": str(text or "").strip(),
+                }
+            )
+            candidate_turn_ids = self._memory_tool_turn_ids_from_text(text)
+            if tool_key in {"memory_search", "memory_turn"}:
+                last_memory_turn_ids = candidate_turn_ids
+            elif candidate_turn_ids:
+                last_memory_turn_ids = candidate_turn_ids
+            _refresh_tool_history()
+
+        def _apply_keep_memory_turns(keep_turn_ids: list[int]) -> None:
+            nonlocal tool_history_entries, last_memory_turn_ids
+            keep_set = {turn_id for turn_id in keep_turn_ids if turn_id > 0}
+            if not keep_set:
+                return
+            pruned_entries: list[dict[str, str]] = []
+            for entry in tool_history_entries:
+                entry_tool = str(entry.get("tool_name") or "").strip().lower()
+                entry_text = str(entry.get("text") or "")
+                if entry_tool in {"memory_search", "memory_turn"}:
+                    pruned_text = self._pruned_memory_tool_text(
+                        entry_tool,
+                        entry_text,
+                        keep_set,
+                    )
+                    if pruned_text:
+                        pruned_entries.append(
+                            {"tool_name": entry_tool, "text": pruned_text}
+                        )
+                    continue
+                pruned_entries.append(
+                    {
+                        "tool_name": entry_tool,
+                        "text": entry_text.strip(),
+                    }
+                )
+            tool_history_entries = pruned_entries
+            last_memory_turn_ids = [
+                turn_id for turn_id in last_memory_turn_ids if turn_id in keep_set
+            ]
+            _refresh_tool_history()
+
+        is_initial_tool_call = emulator._is_tool_call(payload)  # noqa: SLF001
+        logger.debug(
+            "_resolve_payload: initial parse ok — is_tool_call=%s tool=%s has_narration=%s keys=%s",
+            is_initial_tool_call,
+            payload.get("tool_call", "(none)"),
+            bool(payload.get("narration")),
+            list(payload.keys())[:8],
+        )
+        memory_lookup_enabled = "memory_lookup_enabled: true" in user_prompt.lower()
+        if (
+            not emulator._is_tool_call(payload)  # noqa: SLF001
+            and memory_lookup_enabled
+            and self._should_force_auto_memory_search(action_text)
+        ):
+            forced_queries = self._derive_auto_memory_queries(
+                campaign_id,
+                actor_id,
+                action_text,
+                limit=4,
+            )
+            if forced_queries:
+                tool_payload = {"tool_call": "memory_search", "queries": forced_queries}
+                tool_result = await self._execute_tool_call(
+                    campaign_id, tool_payload, actor_id=actor_id
