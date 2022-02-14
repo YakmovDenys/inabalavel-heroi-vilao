@@ -3692,3 +3692,114 @@ class ToolAwareGameLLM:
                 tool_payload = {"tool_call": "memory_search", "queries": forced_queries}
                 tool_result = await self._execute_tool_call(
                     campaign_id, tool_payload, actor_id=actor_id
+                )
+                _append_tool_history_entry("memory_search", tool_result)
+                memory_obligation_met = True
+                augmented_prompt = (
+                    f"{user_prompt}\n"
+                    f"{tool_history}\n\n"
+                    'Use the memory results above. Continue with your next {"tool_call": "..."} or, if research is complete, '
+                    'return {"tool_call": "ready_to_write", "speakers": [...], "listeners": [...]}. '
+                    "Do NOT return final narration/state JSON during research."
+                )
+                self._game_log(f"FORCED MEMORY SEARCH campaign={campaign_id}", augmented_prompt)
+                nxt = await self._complete_research(
+                    system_prompt,
+                    augmented_prompt,
+                    temperature=max(0.1, self._temperature - 0.2),
+                    max_tokens=self._max_tokens,
+                )
+                self._game_log(f"FORCED MEMORY SEARCH RESPONSE campaign={campaign_id}", nxt or "(empty)")
+                payload = self._parse_model_payload(nxt)
+                self._bump_auto_fix_counter(campaign_id, "forced_memory_search")
+                if payload is None:
+                    logger.warning("_resolve_payload: forced memory search response unparseable")
+                    return None
+
+        for _round_idx in range(max(0, self._max_tool_rounds)):
+            if not emulator._is_tool_call(payload):  # noqa: SLF001
+                logger.debug("_resolve_payload: round %d — not a tool call, breaking loop", _round_idx)
+                break
+            tool_name = str(payload.get("tool_call") or "").strip().lower()
+            logger.debug("_resolve_payload: round %d — tool_call=%s keys=%s", _round_idx, tool_name, list(payload.keys())[:8])
+            if tool_name:
+                used_tool_names.add(tool_name)
+            if tool_name == "ready_to_write":
+                break
+            if not memory_lookup_enabled and tool_name.startswith("memory_"):
+                _append_tool_history_entry(
+                    "system_note",
+                    "\n\nMEMORY_TOOLS_DISABLED: Long-term memory lookup is disabled for this turn "
+                    "(early campaign context still fits prompt budget). "
+                    "Do NOT call memory_* tools; continue with direct context or non-memory tools."
+                )
+                augmented_prompt = (
+                    f"{user_prompt}\n"
+                    f"{tool_history}\n\n"
+                    'Continue with a non-memory {"tool_call": "..."} or, if research is complete, '
+                    'return {"tool_call": "ready_to_write", "speakers": [...], "listeners": [...]}. '
+                    "Do NOT return final narration/state JSON during research."
+                )
+                self._game_log(f"MEMORY TOOL DISABLED AUGMENTED RESPONSE campaign={campaign_id}", augmented_prompt)
+                nxt = await self._complete_research(
+                    system_prompt,
+                    augmented_prompt,
+                    temperature=max(0.1, self._temperature - 0.2),
+                    max_tokens=self._max_tokens,
+                )
+                self._game_log(f"MEMORY TOOL DISABLED RESPONSE campaign={campaign_id}", nxt or "(empty)")
+                payload = self._parse_model_payload(nxt)
+                if payload is None:
+                    logger.warning("_resolve_payload: memory-disabled retry unparseable")
+                    return None
+                continue
+            tool_signature = self._tool_call_signature(payload)
+            if tool_signature and tool_signature in seen_tool_signatures:
+                _append_tool_history_entry(
+                    "system_note",
+                    "\n\nTOOL_DEDUP_RESULT: duplicate tool_call payload already executed this turn; skipped. "
+                    "Do NOT repeat identical tool calls. Use a distinct tool/payload or "
+                    'return {"tool_call": "ready_to_write", "speakers": [...], "listeners": [...]} to proceed.'
+                )
+                augmented_prompt = (
+                    f"{user_prompt}\n"
+                    f"{tool_history}\n\n"
+                    'Use a distinct {"tool_call": "..."} or, if research is complete, '
+                    'return {"tool_call": "ready_to_write", "speakers": [...], "listeners": [...]}. '
+                    "Do NOT return final narration/state JSON during research."
+                )
+                self._game_log(f"TOOL DEDUP AUGMENTED RESPONSE campaign={campaign_id}", augmented_prompt)
+                nxt = await self._complete_research(
+                    system_prompt,
+                    augmented_prompt,
+                    temperature=max(0.1, self._temperature - 0.2),
+                    max_tokens=self._max_tokens,
+                )
+                self._game_log(f"TOOL DEDUP RESPONSE campaign={campaign_id}", nxt or "(empty)")
+                payload = self._parse_model_payload(nxt)
+                if payload is None:
+                    logger.warning("_resolve_payload: dedup retry unparseable")
+                    return None
+                continue
+            if tool_signature:
+                seen_tool_signatures.add(tool_signature)
+            if tool_name == "memory_search":
+                search_within = str(payload.get("search_within") or "").strip().lower()
+                if search_within == "last_results" and last_memory_turn_ids:
+                    payload = dict(payload)
+                    payload["search_within_turn_ids"] = list(last_memory_turn_ids)
+                elif search_within == "last_results" and not last_memory_turn_ids:
+                    _append_tool_history_entry(
+                        "system_note",
+                        "MEMORY_SEARCH_WITHIN_RESULT: no previous turn hits are available to narrow within yet; search ran without last_results scoping.",
+                    )
+            await _notify_progress(progress, "tool_call", {"tool": tool_name})
+            self._game_log(f"TOOL CALL campaign={campaign_id}", f"tool={tool_name}\npayload={json.dumps(payload, default=str)}")
+            tool_result = await self._execute_tool_call(
+                campaign_id,
+                payload,
+                actor_id=actor_id,
+            )
+            self._game_log(f"TOOL RESULT campaign={campaign_id}", f"tool={tool_name}\nresult={str(tool_result)}")
+            # Track sms_write calls executed during research for dedup against
+            # final inline tool_calls (models often re-include the outgoing SMS).
