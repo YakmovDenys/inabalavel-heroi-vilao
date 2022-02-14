@@ -3469,3 +3469,114 @@ class ToolAwareGameLLM:
         campaign_id: str,
         payload: dict[str, Any],
         *,
+        actor_id: str | None = None,
+    ) -> str:
+        tool = payload.get("tool_call")
+        if not isinstance(tool, str):
+            return "TOOL_ERROR: missing tool_call"
+        name = tool.strip().lower()
+
+        if name == "memory_search":
+            return await asyncio.to_thread(
+                self._tool_memory_search, campaign_id, payload, actor_id=actor_id,
+            )
+        if name == "memory_terms":
+            return self._tool_memory_terms(campaign_id, payload)
+        if name == "source_browse":
+            return self._tool_source_browse(campaign_id, payload)
+        if name.startswith("source") and name != "source_browse":
+            # Catch all hallucinated source_* tool names and redirect to the real tools.
+            # If the payload has a document_key, treat it as a source_browse.
+            if payload.get("document_key"):
+                return self._tool_source_browse(campaign_id, payload)
+            # Otherwise treat as memory_search with source scope.
+            queries = payload.get("queries") or payload.get("query") or payload.get("key")
+            if isinstance(queries, str):
+                queries = [queries]
+            if not isinstance(queries, list) or not queries:
+                queries = [str(payload.get("keyword") or payload.get("term") or "")]
+            redirected = {"tool_call": "memory_search", "category": "source", "queries": queries}
+            return await asyncio.to_thread(
+                self._tool_memory_search, campaign_id, redirected, actor_id=actor_id,
+            )
+        if name == "communication_rules":
+            return self._tool_communication_rules(payload)
+        if name in {"autobiography_append", "autobiography_update"}:
+            return self._tool_autobiography_append(campaign_id, payload)
+        if name == "autobiography_compress":
+            return await self._tool_autobiography_compress(campaign_id, payload)
+        if name == "name_generate":
+            return self._tool_name_generate(campaign_id, payload)
+        if name == "character_cards":
+            return self._tool_character_cards(campaign_id, payload, actor_id=actor_id)
+        if name == "memory_turn":
+            return self._tool_memory_turn(campaign_id, payload, actor_id=actor_id)
+        if name == "memory_store":
+            return self._tool_memory_store(campaign_id, payload)
+        if name == "sms_list":
+            return self._tool_sms_list(campaign_id, payload, actor_id=actor_id)
+        if name == "sms_read":
+            return self._tool_sms_read(campaign_id, payload, actor_id=actor_id)
+        if name == "sms_write":
+            return self._tool_sms_write(campaign_id, payload, actor_id=actor_id)
+        if name == "sms_schedule":
+            return self._tool_sms_schedule(campaign_id, payload, actor_id=actor_id)
+        if name == "story_outline":
+            return self._tool_story_outline(campaign_id, payload)
+        if name == "plot_plan":
+            return self._tool_plot_plan(campaign_id, payload)
+        if name == "chapter_plan":
+            return self._tool_chapter_plan(campaign_id, payload)
+        if name == "consequence_log":
+            return self._tool_consequence_log(campaign_id, payload)
+        if name == "song_search":
+            return await self._tool_song_search(campaign_id, payload)
+        if name == "ready_to_write":
+            return "READY_TO_WRITE_ACK"
+        if name == "recent_turns":
+            return self._tool_recent_turns(campaign_id, payload, actor_id=actor_id)
+        return f"TOOL_ERROR: unsupported tool_call '{name}'"
+
+    async def _resolve_payload(
+        self,
+        campaign_id: str,
+        actor_id: str,
+        action_text: str,
+        system_prompt: str,
+        user_prompt: str,
+        final_system_prompt: str,
+        final_user_prompt: str,
+        *,
+        progress: ProgressCallback | None = None,
+    ) -> dict[str, Any] | None:
+        await _notify_progress(progress, "thinking")
+        logger.debug("_resolve_payload: sending initial LLM request for campaign=%s actor=%s", campaign_id, actor_id)
+        self._game_log(
+            f"RESEARCH REQUEST campaign={campaign_id}",
+            f"SYSTEM:\n{system_prompt}\n\nUSER:\n{user_prompt}",
+        )
+        first = await self._complete_research(
+            system_prompt,
+            user_prompt,
+            temperature=self._temperature,
+            max_tokens=self._max_tokens,
+        )
+        logger.debug("_resolve_payload: initial LLM response length=%d", len(first or ""))
+        self._game_log(f"RESEARCH RESPONSE campaign={campaign_id}", first or "(empty)")
+        payload = self._parse_model_payload(first)
+        if payload is None:
+            max_json_retries = 3
+            for attempt in range(1, max_json_retries + 1):
+                logger.warning(
+                    "_resolve_payload: payload parse failed → JSON retry %d/%d (campaign=%s)",
+                    attempt, max_json_retries, campaign_id,
+                )
+                self._game_log(f"PARSE FAILED campaign={campaign_id} attempt={attempt}", first or "(empty)")
+                await _notify_progress(progress, "refining")
+                retry_prompt = (
+                    f"{user_prompt}\n\n"
+                    "IMPORTANT: Your previous response was not valid JSON.  "
+                    "Return ONLY a single JSON object with no markdown fences, "
+                    "no commentary, no prose.  Begin with {{ and end with }}."
+                )
+                retry_temp = max(0.1, self._temperature - 0.15 * attempt)
