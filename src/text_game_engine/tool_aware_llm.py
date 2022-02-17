@@ -3803,3 +3803,114 @@ class ToolAwareGameLLM:
             self._game_log(f"TOOL RESULT campaign={campaign_id}", f"tool={tool_name}\nresult={str(tool_result)}")
             # Track sms_write calls executed during research for dedup against
             # final inline tool_calls (models often re-include the outgoing SMS).
+            # Handles both single and batched ('messages' array) writes.
+            if tool_name in ("sms_write", "sms_schedule") and self._sms_result_stored_something(tool_result):
+                for _sms_recipient, _sms_content in self._sms_write_dedup_keys(payload):
+                    research_sms_writes.append((_sms_recipient, _sms_content))
+            _append_tool_history_entry(tool_name, tool_result)
+            keep_memory_turns = self._memory_tool_turn_id_list(
+                payload.get("keep_memory_turns")
+            )
+            if keep_memory_turns:
+                _apply_keep_memory_turns(keep_memory_turns)
+            if not memory_obligation_met and tool_name in (
+                "recent_turns",
+                "memory_search",
+            ):
+                memory_obligation_met = True
+                # Strip MEMORY_RECALL_NEXT_ACTIONS from the tool result we just
+                # appended — the memory-tool JSON examples tempt the model into
+                # calling them again instead of proceeding to ready_to_write.
+                for entry in tool_history_entries:
+                    text = str(entry.get("text") or "")
+                    marker = "MEMORY_RECALL_NEXT_ACTIONS:"
+                    if marker in text:
+                        entry["text"] = text[: text.index(marker)].rstrip()
+                _refresh_tool_history()
+                _append_tool_history_entry(
+                    "system_note",
+                    "\n\n[MEMORY OBLIGATION MET — you have satisfied the mandatory memory lookup for this turn. "
+                    "Do not call additional memory tools unless you genuinely need specific older information. "
+                    "You may now proceed to ready_to_write or use non-memory tools.]"
+                )
+            augmented_prompt = (
+                f"{user_prompt}\n"
+                f"{tool_history}\n\n"
+                'Use the tool results above. Continue with your next {"tool_call": "..."} or, if research is complete, '
+                'return {"tool_call": "ready_to_write", "speakers": [...], "listeners": [...]}. '
+                "Do NOT return final narration/state JSON during research."
+            )
+            self._game_log(f"AUGMENTED API REQUEST campaign={campaign_id} tool={tool_name}", augmented_prompt)
+            nxt = await self._complete_research(
+                system_prompt,
+                augmented_prompt,
+                temperature=max(0.1, self._temperature - 0.2),
+                max_tokens=self._max_tokens,
+            )
+            self._game_log(f"AUGMENTED API RESPONSE campaign={campaign_id} tool={tool_name}", nxt or "(empty)")
+            payload = self._parse_model_payload(nxt)
+            if payload is None:
+                for _post_tool_retry in range(1, 4):
+                    logger.warning(
+                        "_resolve_payload: post-tool response unparseable (tool=%s) — retry %d/3",
+                        tool_name, _post_tool_retry,
+                    )
+                    retry_prompt = (
+                        f"{augmented_prompt}\n\n"
+                        "IMPORTANT: Your previous response was not valid JSON.  "
+                        "Return ONLY a single JSON object with no markdown fences, "
+                        "no commentary, no prose.  Begin with {{ and end with }}."
+                    )
+                    nxt = await self._complete_research(
+                        system_prompt,
+                        retry_prompt,
+                        temperature=max(0.1, self._temperature - 0.15 * (_post_tool_retry + 1)),
+                        max_tokens=self._max_tokens,
+                    )
+                    payload = self._parse_model_payload(nxt)
+                    if payload is not None:
+                        break
+                if payload is None:
+                    logger.warning(
+                        "_resolve_payload: post-tool response unrecoverable after 3 retries (tool=%s)",
+                        tool_name,
+                    )
+                    return None
+            if not emulator._is_tool_call(payload):  # noqa: SLF001
+                self._game_log(
+                    f"RESEARCH PHASE PROTOCOL VIOLATION campaign={campaign_id}",
+                    "Model returned final JSON during research; requesting ready_to_write restage.",
+                )
+                restaged_payload: dict[str, Any] | None = None
+                for attempt in range(2):
+                    restage_prompt = (
+                        f"{user_prompt}\n"
+                        f"{tool_history}\n\n"
+                        "RESEARCH_PHASE_PROTOCOL_VIOLATION: You returned final narration/state JSON during research.\n"
+                        'Do NOT narrate yet. Return ONLY {"tool_call":"ready_to_write","speakers":[...],"listeners":[...]} now.\n'
+                        "speakers = only characters who will actually speak or take meaningful visible action.\n"
+                        "listeners = only the direct recipients/observers whose shared knowledge matters for those beats.\n"
+                    )
+                    self._game_log(
+                        f"RESEARCH RESTAGE REQUEST campaign={campaign_id} attempt={attempt + 1}",
+                        restage_prompt,
+                    )
+                    restage_response = await self._complete_research(
+                        system_prompt,
+                        restage_prompt,
+                        temperature=max(0.1, self._temperature - 0.2),
+                        max_tokens=self._max_tokens,
+                    )
+                    self._game_log(
+                        f"RESEARCH RESTAGE RESPONSE campaign={campaign_id} attempt={attempt + 1}",
+                        restage_response or "(empty)",
+                    )
+                    candidate = self._parse_model_payload(restage_response)
+                    if (
+                        isinstance(candidate, dict)
+                        and emulator._is_tool_call(candidate)  # noqa: SLF001
+                        and str(candidate.get("tool_call") or "").strip().lower()
+                        == "ready_to_write"
+                    ):
+                        restaged_payload = candidate
+                        break
