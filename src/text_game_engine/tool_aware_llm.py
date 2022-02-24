@@ -3914,3 +3914,115 @@ class ToolAwareGameLLM:
                     ):
                         restaged_payload = candidate
                         break
+                if restaged_payload is None:
+                    logger.warning("_resolve_payload: model refused ready_to_write restage after tool=%s", tool_name)
+                    return None
+                payload = restaged_payload
+
+        if emulator._is_tool_call(payload) and str(payload.get("tool_call") or "").strip().lower() != "ready_to_write":  # noqa: E501, SLF001
+            pending_tool_name = str(payload.get("tool_call") or "").strip().lower()
+            logger.warning(
+                "_resolve_payload: max tool rounds exceeded, still has tool_call=%s; forcing finalization",
+                payload.get("tool_call"),
+            )
+            pending_tool_json = json.dumps(payload, ensure_ascii=False, default=str)
+            _append_tool_history_entry(
+                "system_note",
+                "\n\nTOOL_ROUND_LIMIT_REACHED: Research/tool rounds are exhausted. "
+                "Do NOT call any more research tools. Proceed to final narration/state JSON now. "
+                "If the pending action is appropriate for final inline tool_calls "
+                "(sms_write, sms_schedule, plot_plan, chapter_plan), move it under final JSON tool_calls instead of returning a standalone tool_call.\n"
+                f"PENDING_TOOL_CALL: {pending_tool_json}",
+            )
+            payload = {
+                "tool_call": "ready_to_write",
+                "speakers": [],
+                "listeners": [],
+                "_forced_after_tool_round_limit": pending_tool_name or "unknown",
+            }
+
+        # Dedicated ready_to_write finalization: the payload is the tool call
+        # itself (no narration), so issue the actual writing call with craft guidance.
+        if emulator._is_tool_call(payload) and str(payload.get("tool_call") or "").strip().lower() == "ready_to_write":  # noqa: E501, SLF001
+            await _notify_progress(progress, "writing")
+            _pc_names = emulator.get_pc_names(campaign_id)
+            _pc_reminder = ""
+            if _pc_names:
+                _pc_reminder = (
+                    "\nPLAYER_CHARACTERS (real humans — do NOT write their dialogue, actions, decisions, "
+                    f"emotional reactions, facial expressions, or movement): {', '.join(_pc_names)}\n"
+                )
+            _ready_speakers = payload.get("speakers") or []
+            _ready_listeners = payload.get("listeners") or []
+            if isinstance(_ready_speakers, str):
+                _ready_speakers = [_ready_speakers]
+            if isinstance(_ready_listeners, str):
+                _ready_listeners = [_ready_listeners]
+            # Auto-inject SMS recipient as speaker when action is an SMS.
+            _sms_intent = emulator._extract_inline_sms_intent(action_text)  # noqa: SLF001
+            if _sms_intent is not None:
+                _sms_recipient_slug = emulator._player_slug_key(_sms_intent[0])  # noqa: SLF001
+                if _sms_recipient_slug:
+                    _all_ready = [
+                        emulator._player_slug_key(s) for s in list(_ready_speakers) + list(_ready_listeners)  # noqa: SLF001
+                    ]
+                    if _sms_recipient_slug not in _all_ready:
+                        _ready_speakers = list(_ready_speakers) + [_sms_intent[0]]
+            _shared_context_block = ""
+            _speaker_continuity_block = ""
+            _final_character_cards_block = ""
+            _final_location_cards_block = ""
+            _final_prompt_body, _final_prompt_tail = emulator._split_prompt_tail(final_user_prompt)  # noqa: SLF001
+            _clean_final_user_prompt = emulator._strip_recent_turns_prompt_sections(_final_prompt_body)  # noqa: SLF001
+            _clean_tool_history = emulator._strip_recent_turns_prompt_sections(tool_history)  # noqa: SLF001
+            with emulator._session_factory() as session:  # noqa: SLF001
+                campaign = session.get(Campaign, str(campaign_id))
+            player = emulator.get_or_create_player(campaign_id, actor_id)
+            if campaign is not None and player is not None:
+                campaign_state = emulator.get_campaign_state(campaign)  # noqa: SLF001
+                reasoning_history_enabled = emulator._reasoning_history_enabled(campaign_state)  # noqa: SLF001
+                campaign_characters = emulator.get_campaign_characters(campaign)  # noqa: SLF001
+                player_state = emulator.get_player_state(player)
+                viewer_location_key = emulator._room_key_from_player_state(player_state).lower()  # noqa: SLF001
+                viewer_private_context = emulator._active_private_context_from_state(player_state)  # noqa: SLF001
+                viewer_private_context_key = str(
+                    (viewer_private_context or {}).get("context_key") or ""
+                ).strip()
+                registry = emulator._campaign_player_registry(campaign_id, emulator._session_factory)  # noqa: SLF001
+                viewer_slug = str(
+                    (registry.get("by_actor_id", {}).get(actor_id) or {}).get("slug")
+                    or emulator._player_visibility_slug(actor_id)  # noqa: SLF001
+                ).strip()
+                player_alias_to_slug: dict[str, str] = {}
+                for raw_actor_id, info in registry.get("by_actor_id", {}).items():
+                    if not isinstance(info, dict):
+                        continue
+                    canonical_slug = (
+                        emulator._player_slug_key(info.get("name"))  # noqa: SLF001
+                        or emulator._player_slug_key(info.get("slug"))  # noqa: SLF001
+                        or emulator._player_visibility_slug(raw_actor_id)  # noqa: SLF001
+                    )
+                    if not canonical_slug:
+                        continue
+                    alias_values = [
+                        info.get("slug"),
+                        info.get("name"),
+                        raw_actor_id,
+                        emulator._player_visibility_slug(raw_actor_id),  # noqa: SLF001
+                    ]
+                    name_text = str(info.get("name") or "").strip()
+                    if name_text:
+                        alias_values.extend(part for part in re.split(r"[\s\-]+", name_text) if len(part) >= 3)
+                    for raw_alias in alias_values:
+                        alias_slug = emulator._player_slug_key(raw_alias)  # noqa: SLF001
+                        if alias_slug:
+                            player_alias_to_slug[alias_slug] = canonical_slug
+                participant_aliases = emulator._participant_aliases_for_lcd(  # noqa: SLF001
+                    str(campaign_id),
+                    characters=campaign_characters,
+                )
+                player_slugs = set(player_alias_to_slug.values())
+
+                def _canonical_participant_slug(raw: object) -> str:
+                    slug = emulator._player_slug_key(raw)  # noqa: SLF001
+                    return participant_aliases.get(slug, slug)
