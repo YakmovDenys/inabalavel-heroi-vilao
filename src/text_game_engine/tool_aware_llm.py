@@ -4026,3 +4026,114 @@ class ToolAwareGameLLM:
                 def _canonical_participant_slug(raw: object) -> str:
                     slug = emulator._player_slug_key(raw)  # noqa: SLF001
                     return participant_aliases.get(slug, slug)
+
+                player_alias_slugs = set(player_alias_to_slug.keys())
+                speaker_npc_slugs = {
+                    _canonical_participant_slug(raw_slug)
+                    for raw_slug in list(_ready_speakers)
+                    if _canonical_participant_slug(raw_slug)
+                }
+                speaker_npc_slugs = {
+                    slug for slug in speaker_npc_slugs if slug and slug not in player_alias_slugs and slug not in player_slugs and slug != viewer_slug
+                }
+                listener_npc_slugs = {
+                    _canonical_participant_slug(raw_slug)
+                    for raw_slug in list(_ready_listeners)
+                    if _canonical_participant_slug(raw_slug)
+                }
+                listener_npc_slugs = {
+                    slug for slug in listener_npc_slugs if slug and slug not in player_alias_slugs and slug not in player_slugs and slug != viewer_slug
+                }
+                scene_npc_slugs = speaker_npc_slugs.union(listener_npc_slugs)
+                # All participant slugs (NPCs + players) for summary/recent-turns LCD filtering.
+                _all_speaker_slugs = {
+                    _canonical_participant_slug(raw_slug)
+                    for raw_slug in list(_ready_speakers)
+                    if _canonical_participant_slug(raw_slug)
+                }
+                _all_listener_slugs = {
+                    _canonical_participant_slug(raw_slug)
+                    for raw_slug in list(_ready_listeners)
+                    if _canonical_participant_slug(raw_slug)
+                }
+                scene_participant_slugs = _all_speaker_slugs.union(_all_listener_slugs)
+                # Always include the viewer so their own turns pass the filter.
+                viewer_character_slug = emulator._player_slug_key(  # noqa: SLF001
+                    player_state.get("character_name")
+                    or player_state.get("name")
+                    or player_state.get("display_name")
+                    or ""
+                )
+                if (
+                    viewer_slug
+                    and viewer_slug not in scene_participant_slugs
+                    and (
+                        not viewer_character_slug
+                        or viewer_character_slug not in scene_participant_slugs
+                    )
+                ):
+                    scene_participant_slugs.add(viewer_slug)
+                if scene_participant_slugs:
+                    _filtered_tool_history = self._final_tool_history_for_lcd(
+                        tool_history_entries,
+                        campaign_id=str(campaign_id),
+                        actor_id=str(actor_id),
+                        scene_lcd_slugs=scene_participant_slugs,
+                        viewer_location_key=viewer_location_key,
+                    )
+                    _clean_tool_history = emulator._strip_recent_turns_prompt_sections(  # noqa: SLF001
+                        _filtered_tool_history
+                    )
+                final_character_entries: list[dict[str, Any]] = []
+                for slug in sorted(scene_npc_slugs):
+                    row = campaign_characters.get(slug) if isinstance(campaign_characters, dict) else None
+                    if not isinstance(row, dict):
+                        continue
+                    prompt_row = dict(row)
+                    prompt_row["_slug"] = slug
+                    final_character_entries.append(prompt_row)
+                if final_character_entries:
+                    final_character_cards = emulator._build_character_cards_for_prompt(  # noqa: SLF001
+                        final_character_entries,
+                        characters=campaign_characters,
+                        campaign_state=campaign_state,
+                        player_state=player_state,
+                        include_critical_fields=True,
+                        fully_expand=True,
+                    )
+                    if final_character_cards:
+                        _final_character_cards_block = (
+                            "\nFINAL_CHARACTER_CARDS: "
+                            f"{emulator._dump_json(final_character_cards)}\n"  # noqa: SLF001
+                        )
+                location_cards_map = emulator._location_cards_from_state(campaign_state, player_state)  # noqa: SLF001
+                final_location_cards = emulator._build_location_cards_for_prompt(  # noqa: SLF001
+                    location_cards_map,
+                    player_state=player_state,
+                    include_active_location=True,
+                )
+                if final_location_cards:
+                    active_location = str(player_state.get("location") or "").strip().lower()
+                    narrowed_location_cards = [
+                        row for row in final_location_cards
+                        if str(row.get("slug") or "").strip().lower() == active_location
+                    ]
+                    if not narrowed_location_cards:
+                        narrowed_location_cards = final_location_cards[:1]
+                    _final_location_cards_block = (
+                        "\nFINAL_LOCATION_CARDS: "
+                        f"{emulator._dump_json(narrowed_location_cards)}\n"  # noqa: SLF001
+                    )
+                turns = emulator.get_recent_turns(campaign_id, limit=0)
+                # Use full participant set (NPCs + players) for summary/recent-turns
+                # LCD filtering so the narration agent only sees events all scene
+                # participants would plausibly know about.
+                _lcd_slugs = scene_participant_slugs or scene_npc_slugs or None
+                shared_summary = emulator._compose_world_summary(  # noqa: SLF001
+                    campaign,
+                    campaign_state,
+                    turns=turns,
+                    viewer_actor_id=actor_id,
+                    viewer_slug=viewer_slug,
+                    viewer_location_key=viewer_location_key,
+                    viewer_private_context_key=viewer_private_context_key,
