@@ -12,3 +12,6 @@ __all__ = [
     "BackendTextCompletionPort",
     "ChatMessage",
     "ClaudeCLIBackend",
+    "CompletionRequest",
+    "CompletionResult",
+    "CodexCLIBackend",
