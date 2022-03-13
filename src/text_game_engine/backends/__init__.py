@@ -15,3 +15,6 @@ __all__ = [
     "CompletionRequest",
     "CompletionResult",
     "CodexCLIBackend",
+    "GeminiCLIBackend",
+    "ModelBackend",
+    "OpenCodeBackend",
