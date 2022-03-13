@@ -9,3 +9,6 @@ from .ollama import OllamaBackend
 from .zai import ZAIBackend
 
 __all__ = [
+    "BackendTextCompletionPort",
+    "ChatMessage",
+    "ClaudeCLIBackend",
