@@ -12,3 +12,8 @@ class BackendTextCompletionPort:
 
     def __init__(self, backend: ModelBackend, *, model: str | None = None):
         self._backend = backend
+        self._model = model
+
+    async def complete(
+        self,
+        system_prompt: str,
