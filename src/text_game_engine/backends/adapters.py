@@ -7,3 +7,8 @@ from .base import ChatMessage, CompletionRequest, ModelBackend
 logger = logging.getLogger(__name__)
 
 
+class BackendTextCompletionPort:
+    """Adapt a backend-level chat client onto the emulator completion port."""
+
+    def __init__(self, backend: ModelBackend, *, model: str | None = None):
+        self._backend = backend
