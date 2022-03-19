@@ -22,3 +22,9 @@ class BackendTextCompletionPort:
         temperature: float = 0.8,
         max_tokens: int = 2048,
     ) -> str | None:
+        messages = []
+        if system_prompt:
+            messages.append(ChatMessage(role="system", content=system_prompt))
+        messages.append(ChatMessage(role="user", content=prompt))
+        logger.warning(
+            "BackendTextCompletionPort.complete: backend=%s model=%s msgs=%d temp=%.2f max_tokens=%d",
