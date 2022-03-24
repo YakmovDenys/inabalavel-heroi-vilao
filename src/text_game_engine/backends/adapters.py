@@ -28,3 +28,8 @@ class BackendTextCompletionPort:
         messages.append(ChatMessage(role="user", content=prompt))
         logger.warning(
             "BackendTextCompletionPort.complete: backend=%s model=%s msgs=%d temp=%.2f max_tokens=%d",
+            type(self._backend).__name__,
+            self._model,
+            len(messages),
+            temperature,
+            max_tokens,
