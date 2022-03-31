@@ -33,3 +33,8 @@ class BackendTextCompletionPort:
             len(messages),
             temperature,
             max_tokens,
+        )
+        result = await self._backend.complete(
+            CompletionRequest(
+                messages=messages,
+                model=self._model,
