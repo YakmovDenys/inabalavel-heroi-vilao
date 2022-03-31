@@ -6,3 +6,7 @@ from typing import Any, Literal, Protocol
 
 ChatRole = Literal["system", "user", "assistant"]
 
+
+@dataclass(frozen=True)
+class ChatMessage:
+    role: ChatRole
