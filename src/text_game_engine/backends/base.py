@@ -14,3 +14,8 @@ class ChatMessage:
 
 
 @dataclass(frozen=True)
+class CompletionRequest:
+    messages: list[ChatMessage]
+    model: str | None = None
+    temperature: float = 0.8
+    max_tokens: int = 2048
