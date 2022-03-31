@@ -19,3 +19,7 @@ class CompletionRequest:
     model: str | None = None
     temperature: float = 0.8
     max_tokens: int = 2048
+    stop: list[str] | None = None
+    json_mode: bool = False
+    provider_options: dict[str, Any] = field(default_factory=dict)
+
