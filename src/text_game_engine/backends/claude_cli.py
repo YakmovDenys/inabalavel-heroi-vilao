@@ -14,3 +14,15 @@ from .prompt_formatting import (
 class ClaudeCLIBackend:
     """Claude Code CLI backend using `--print` JSON output."""
 
+    def __init__(
+        self,
+        *,
+        model: str | None = None,
+        claude_bin: str = "claude",
+        cd: str | None = None,
+        request_timeout: float = 180.0,
+        permission_mode: str = "dontAsk",
+        tools: str | None = "",
+        extra_args: list[str] | None = None,
+    ):
+        self._model = model
