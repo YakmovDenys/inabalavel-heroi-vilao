@@ -23,3 +23,7 @@ class CompletionRequest:
     json_mode: bool = False
     provider_options: dict[str, Any] = field(default_factory=dict)
 
+
+@dataclass(frozen=True)
+class CompletionResult:
+    text: str
