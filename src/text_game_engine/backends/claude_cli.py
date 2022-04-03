@@ -49,3 +49,14 @@ class ClaudeCLIBackend:
             finish_reason="stop",
             usage=self._extract_usage(payload),
             raw_response=payload,
+        )
+
+    def _build_command(self, request: CompletionRequest) -> list[str]:
+        system_prompt = "\n\n".join(
+            message.content.strip()
+            for message in request.messages
+            if message.role == "system" and message.content.strip()
+        )
+        prompt = self._build_prompt(request.messages)
+        model = request.model or self._model
+        command = [
