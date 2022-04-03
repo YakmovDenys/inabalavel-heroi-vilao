@@ -37,3 +37,15 @@ class ClaudeCLIBackend:
         command = self._build_command(request)
         returncode, stdout, stderr = await self._run_command(command)
         if returncode != 0:
+            detail = stderr.strip() or stdout.strip() or f"exit code {returncode}"
+            raise RuntimeError(f"Claude CLI request failed: {detail}")
+        payload = self._extract_last_json_object(stdout)
+        if not isinstance(payload, dict):
+            raise RuntimeError("Claude CLI returned no JSON result payload")
+        if payload.get("is_error") is True:
+            raise RuntimeError(f"Claude CLI request failed: {payload.get('result') or payload}")
+        return CompletionResult(
+            text=str(payload.get("result") or "").strip(),
+            finish_reason="stop",
+            usage=self._extract_usage(payload),
+            raw_response=payload,
