@@ -83,3 +83,15 @@ class ClaudeCLIBackend:
                             "Respond directly to the prompt content only."
                         ),
                         system_prompt=system_prompt,
+                    ),
+                ]
+            )
+        extra_args = request.provider_options.get("extra_args")
+        if isinstance(extra_args, list):
+            command.extend(str(item) for item in extra_args if str(item).strip())
+        command.extend(self._extra_args)
+        return command
+
+    async def _run_command(self, command: list[str]) -> tuple[int, str, str]:
+        proc = await asyncio.create_subprocess_exec(
+            *command,
