@@ -95,3 +95,14 @@ class ClaudeCLIBackend:
     async def _run_command(self, command: list[str]) -> tuple[int, str, str]:
         proc = await asyncio.create_subprocess_exec(
             *command,
+            cwd=self._cd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(
+            proc.communicate(),
+            timeout=self._request_timeout,
+        )
+        return proc.returncode, stdout.decode("utf-8", errors="replace"), stderr.decode(
+            "utf-8", errors="replace"
+        )
