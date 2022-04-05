@@ -60,3 +60,15 @@ class ClaudeCLIBackend:
         prompt = self._build_prompt(request.messages)
         model = request.model or self._model
         command = [
+            self._claude_bin,
+            "-p",
+            prompt,
+            "--output-format",
+            "json",
+            "--permission-mode",
+            str(request.provider_options.get("permission_mode") or self._permission_mode),
+        ]
+        if model:
+            command.extend(["--model", model])
+        tools = request.provider_options.get("tools", self._tools)
+        if tools is not None:
