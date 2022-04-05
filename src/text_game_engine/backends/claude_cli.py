@@ -72,3 +72,14 @@ class ClaudeCLIBackend:
             command.extend(["--model", model])
         tools = request.provider_options.get("tools", self._tools)
         if tools is not None:
+            command.extend(["--tools", str(tools)])
+        if system_prompt:
+            command.extend(
+                [
+                    "--system-prompt",
+                    build_claude_structured_system_instructions(
+                        base_instructions=(
+                            "You are being used as a text-completion backend, not as a coding agent. "
+                            "Respond directly to the prompt content only."
+                        ),
+                        system_prompt=system_prompt,
