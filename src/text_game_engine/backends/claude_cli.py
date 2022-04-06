@@ -118,3 +118,14 @@ class ClaudeCLIBackend:
                 return value
             if isinstance(value, list):
                 dict_events = [item for item in value if isinstance(item, dict)]
+                for item in reversed(dict_events):
+                    if item.get("type") == "result":
+                        return item
+                if dict_events:
+                    return dict_events[-1]
+            return None
+
+        try:
+            payload = result_payload(json.loads(stdout))
+        except json.JSONDecodeError:
+            payload = None
