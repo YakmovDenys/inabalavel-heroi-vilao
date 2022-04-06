@@ -129,3 +129,15 @@ class ClaudeCLIBackend:
             payload = result_payload(json.loads(stdout))
         except json.JSONDecodeError:
             payload = None
+        if payload is not None:
+            return payload
+
+        lines = stdout.splitlines()
+        for idx in range(len(lines) - 1, -1, -1):
+            candidate = "\n".join(lines[idx:]).strip()
+            if not candidate.startswith(("{", "[")):
+                continue
+            try:
+                value = json.loads(candidate)
+            except json.JSONDecodeError:
+                continue
