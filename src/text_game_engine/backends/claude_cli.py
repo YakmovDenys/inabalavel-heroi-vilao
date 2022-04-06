@@ -106,3 +106,15 @@ class ClaudeCLIBackend:
         return proc.returncode, stdout.decode("utf-8", errors="replace"), stderr.decode(
             "utf-8", errors="replace"
         )
+
+    @staticmethod
+    def _build_prompt(messages: list[ChatMessage]) -> str:
+        return build_claude_structured_user_prompt(messages)
+
+    @staticmethod
+    def _extract_last_json_object(stdout: str) -> dict[str, Any] | None:
+        def result_payload(value: Any) -> dict[str, Any] | None:
+            if isinstance(value, dict):
+                return value
+            if isinstance(value, list):
+                dict_events = [item for item in value if isinstance(item, dict)]
