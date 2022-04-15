@@ -21,3 +21,18 @@ class CodexCLIBackend:
         "Respond directly to the prompt content only."
     )
 
+    def __init__(
+        self,
+        *,
+        model: str | None = None,
+        codex_bin: str = "codex",
+        cd: str | None = None,
+        sandbox: str = "read-only",
+        profile: str | None = None,
+        request_timeout: float = 300.0,
+        skip_git_repo_check: bool = True,
+        ephemeral: bool = True,
+        config: dict[str, Any] | None = None,
+        add_dirs: list[str] | None = None,
+        extra_args: list[str] | None = None,
+    ):
