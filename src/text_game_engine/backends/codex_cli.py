@@ -36,3 +36,18 @@ class CodexCLIBackend:
         add_dirs: list[str] | None = None,
         extra_args: list[str] | None = None,
     ):
+        self._model = model
+        self._codex_bin = codex_bin
+        self._cd = cd
+        self._sandbox = sandbox
+        self._profile = profile
+        self._request_timeout = float(request_timeout)
+        self._skip_git_repo_check = bool(skip_git_repo_check)
+        self._ephemeral = bool(ephemeral)
+        self._config = dict(config or {})
+        self._add_dirs = [str(item) for item in (add_dirs or []) if str(item).strip()]
+        self._extra_args = [str(item) for item in (extra_args or []) if str(item).strip()]
+
+    async def complete(self, request: CompletionRequest) -> CompletionResult:
+        command, prompt = self._build_exec_command(request)
+        returncode, stdout, stderr = await self._run_exec_command(command, prompt)
