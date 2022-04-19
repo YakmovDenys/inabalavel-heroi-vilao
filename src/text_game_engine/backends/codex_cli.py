@@ -51,3 +51,18 @@ class CodexCLIBackend:
     async def complete(self, request: CompletionRequest) -> CompletionResult:
         command, prompt = self._build_exec_command(request)
         returncode, stdout, stderr = await self._run_exec_command(command, prompt)
+        parsed = self._parse_exec_output(stdout)
+        error_message = parsed["error_message"]
+        if returncode != 0:
+            detail = error_message or stderr.strip() or stdout.strip() or f"exit code {returncode}"
+            raise RuntimeError(f"Codex CLI request failed: {detail}")
+        if error_message:
+            raise RuntimeError(f"Codex CLI request failed: {error_message}")
+        return CompletionResult(
+            text=str(parsed["text"] or "").strip(),
+            finish_reason=parsed["finish_reason"],
+            usage=parsed["usage"],
+            raw_response={"events": parsed["events"], "stderr": stderr},
+        )
+
+    def _build_exec_command(self, request: CompletionRequest) -> tuple[list[str], str]:
