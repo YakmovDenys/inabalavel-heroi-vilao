@@ -66,3 +66,18 @@ class CodexCLIBackend:
         )
 
     def _build_exec_command(self, request: CompletionRequest) -> tuple[list[str], str]:
+        model = request.model or self._model
+        system_prompt = "\n\n".join(
+            message.content.strip()
+            for message in request.messages
+            if message.role == "system" and message.content.strip()
+        )
+        command = [
+            self._codex_bin,
+            "exec",
+            "--json",
+            "-s",
+            self._sandbox,
+        ]
+        if self._ephemeral:
+            command.append("--ephemeral")
