@@ -96,3 +96,18 @@ class CodexCLIBackend:
             base_instructions=self._TEXT_COMPLETION_INSTRUCTIONS,
             system_prompt=system_prompt,
         )
+        # `user_instructions` is the closest separate instructions channel that
+        # `codex exec` exposes for the emulator's system/developer prompt.
+        config_pairs["user_instructions"] = user_instructions
+        provider_config = request.provider_options.get("config")
+        if isinstance(provider_config, dict):
+            self._flatten_config("", provider_config, config_pairs)
+        for key, value in config_pairs.items():
+            if value is None:
+                continue
+            command.extend(["-c", f"{key}={self._toml_literal(value)}"])
+        extra_args = request.provider_options.get("extra_args")
+        if isinstance(extra_args, list):
+            command.extend(str(item) for item in extra_args if str(item).strip())
+        command.extend(self._extra_args)
+        prompt = self._build_prompt(request.messages)
