@@ -126,3 +126,18 @@ class CodexCLIBackend:
         )
         return proc.returncode, stdout.decode("utf-8", errors="replace"), stderr.decode(
             "utf-8", errors="replace"
+        )
+
+    @classmethod
+    def _build_prompt(cls, messages: list[ChatMessage]) -> str:
+        return build_codex_structured_user_prompt(messages)
+
+    @classmethod
+    def _parse_exec_output(cls, stdout: str) -> dict[str, Any]:
+        events: list[dict[str, Any]] = []
+        messages: list[str] = []
+        usage: dict[str, int] | None = None
+        finish_reason: str | None = None
+        error_message: str | None = None
+        for raw_line in stdout.splitlines():
+            line = raw_line.strip()
