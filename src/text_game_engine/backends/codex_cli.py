@@ -111,3 +111,18 @@ class CodexCLIBackend:
             command.extend(str(item) for item in extra_args if str(item).strip())
         command.extend(self._extra_args)
         prompt = self._build_prompt(request.messages)
+        return command, prompt
+
+    async def _run_exec_command(self, command: list[str], prompt: str) -> tuple[int, str, str]:
+        proc = await asyncio.create_subprocess_exec(
+            *command,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(
+            proc.communicate(prompt.encode("utf-8")),
+            timeout=self._request_timeout,
+        )
+        return proc.returncode, stdout.decode("utf-8", errors="replace"), stderr.decode(
+            "utf-8", errors="replace"
