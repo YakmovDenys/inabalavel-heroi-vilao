@@ -81,3 +81,18 @@ class CodexCLIBackend:
         ]
         if self._ephemeral:
             command.append("--ephemeral")
+        if self._skip_git_repo_check:
+            command.append("--skip-git-repo-check")
+        if self._cd:
+            command.extend(["-C", self._cd])
+        if self._profile:
+            command.extend(["-p", self._profile])
+        if model:
+            command.extend(["-m", model])
+        for directory in self._add_dirs:
+            command.extend(["--add-dir", directory])
+        config_pairs = dict(self._config)
+        user_instructions = build_codex_structured_system_instructions(
+            base_instructions=self._TEXT_COMPLETION_INSTRUCTIONS,
+            system_prompt=system_prompt,
+        )
