@@ -171,3 +171,18 @@ class CodexCLIBackend:
             "finish_reason": finish_reason,
             "error_message": error_message,
         }
+
+    @classmethod
+    def _extract_error_message(cls, event: dict[str, Any]) -> str | None:
+        direct = cls._coerce_text(event.get("message"))
+        if direct:
+            return direct
+        payload = event.get("error")
+        if isinstance(payload, dict):
+            nested = cls._coerce_text(payload.get("message"))
+            if nested:
+                return nested
+        return None
+
+    @staticmethod
+    def _coerce_usage(value: object) -> dict[str, int] | None:
