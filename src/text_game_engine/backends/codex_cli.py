@@ -141,3 +141,18 @@ class CodexCLIBackend:
         error_message: str | None = None
         for raw_line in stdout.splitlines():
             line = raw_line.strip()
+            if not line or not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            events.append(event)
+            event_type = str(event.get("type") or "").strip()
+            if event_type == "item.completed":
+                item = event.get("item")
+                if isinstance(item, dict) and str(item.get("type") or "") == "agent_message":
+                    text = str(item.get("text") or "").strip()
+                    if text:
