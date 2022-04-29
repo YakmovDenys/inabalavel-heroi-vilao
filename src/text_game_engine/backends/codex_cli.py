@@ -156,3 +156,18 @@ class CodexCLIBackend:
                 if isinstance(item, dict) and str(item.get("type") or "") == "agent_message":
                     text = str(item.get("text") or "").strip()
                     if text:
+                        messages.append(text)
+            elif event_type == "turn.completed":
+                usage = cls._coerce_usage(event.get("usage"))
+                finish_reason = "stop"
+            elif event_type in {"error", "turn.failed"}:
+                extracted = cls._extract_error_message(event)
+                if extracted:
+                    error_message = extracted
+        return {
+            "events": events,
+            "text": messages[-1] if messages else "",
+            "usage": usage,
+            "finish_reason": finish_reason,
+            "error_message": error_message,
+        }
