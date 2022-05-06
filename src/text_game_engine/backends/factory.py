@@ -15,3 +15,6 @@ from .zai import ZAIBackend
 def build_backend(provider: str, **config: Any) -> ModelBackend:
     normalized = str(provider or "").strip().lower()
     if normalized == "ollama":
+        return OllamaBackend(**config)
+    if normalized == "gemini":
+        return GeminiCLIBackend(**config)
