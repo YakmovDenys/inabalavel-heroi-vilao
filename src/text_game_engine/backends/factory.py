@@ -11,3 +11,7 @@ from .opencode_cli import OpenCodeCLIBackend
 from .ollama import OllamaBackend
 from .zai import ZAIBackend
 
+
+def build_backend(provider: str, **config: Any) -> ModelBackend:
+    normalized = str(provider or "").strip().lower()
+    if normalized == "ollama":
