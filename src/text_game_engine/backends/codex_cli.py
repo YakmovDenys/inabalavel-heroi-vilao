@@ -186,3 +186,18 @@ class CodexCLIBackend:
 
     @staticmethod
     def _coerce_usage(value: object) -> dict[str, int] | None:
+        if not isinstance(value, dict):
+            return None
+        usage: dict[str, int] = {}
+        for key in ("input_tokens", "cached_input_tokens", "output_tokens"):
+            raw = value.get(key)
+            if isinstance(raw, int):
+                usage[key] = raw
+        total = 0
+        if "input_tokens" in usage:
+            total += usage["input_tokens"]
+        if "output_tokens" in usage:
+            total += usage["output_tokens"]
+        if total:
+            usage["total_tokens"] = total
+        return usage or None
