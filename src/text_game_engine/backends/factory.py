@@ -8,3 +8,6 @@ from .claude_cli import ClaudeCLIBackend
 from .codex_cli import CodexCLIBackend
 from .gemini_cli import GeminiCLIBackend
 from .opencode_cli import OpenCodeCLIBackend
+from .ollama import OllamaBackend
+from .zai import ZAIBackend
+
