@@ -22,3 +22,6 @@ def build_backend(provider: str, **config: Any) -> ModelBackend:
         return ClaudeCLIBackend(**config)
     if normalized == "opencode":
         return OpenCodeCLIBackend(**config)
+    if normalized in {"codex", "codex-cli", "codex_cli"}:
+        return CodexCLIBackend(**config)
+    if normalized == "zai":
