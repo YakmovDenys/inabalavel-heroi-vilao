@@ -18,3 +18,7 @@ def build_backend(provider: str, **config: Any) -> ModelBackend:
         return OllamaBackend(**config)
     if normalized == "gemini":
         return GeminiCLIBackend(**config)
+    if normalized == "claude":
+        return ClaudeCLIBackend(**config)
+    if normalized == "opencode":
+        return OpenCodeCLIBackend(**config)
