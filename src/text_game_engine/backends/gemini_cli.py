@@ -14,3 +14,14 @@ from .prompt_formatting import (
 class GeminiCLIBackend:
     """Gemini CLI backend using non-interactive JSON output."""
 
+    _TEXT_COMPLETION_INSTRUCTIONS = (
+        "You are being used as a text-completion backend, not as a coding agent. "
+        "Do not inspect the workspace, read files, run shell commands, or infer hidden tasks "
+        "from nearby repositories unless the prompt explicitly asks for that. Respond directly "
+        "to the prompt content only."
+    )
+
+    def __init__(
+        self,
+        *,
+        model: str | None = None,
