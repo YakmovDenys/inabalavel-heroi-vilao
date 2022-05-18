@@ -36,3 +36,14 @@ class GeminiCLIBackend:
         self._model = model
         self._gemini_bin = gemini_bin
         self._cd = cd
+        self._request_timeout = float(request_timeout)
+        self._sandbox = sandbox
+        self._yolo = yolo
+        self._approval_mode = approval_mode
+        self._extra_args = [str(item) for item in (extra_args or []) if str(item).strip()]
+
+    async def complete(self, request: CompletionRequest) -> CompletionResult:
+        command = self._build_command(request)
+        returncode, stdout, stderr = await self._run_command(command)
+        if returncode != 0:
+            detail = stderr.strip() or stdout.strip() or f"exit code {returncode}"
