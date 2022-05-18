@@ -25,3 +25,14 @@ class GeminiCLIBackend:
         self,
         *,
         model: str | None = None,
+        gemini_bin: str = "gemini",
+        cd: str | None = None,
+        request_timeout: float = 180.0,
+        sandbox: bool | None = None,
+        yolo: bool | None = None,
+        approval_mode: str | None = None,
+        extra_args: list[str] | None = None,
+    ):
+        self._model = model
+        self._gemini_bin = gemini_bin
+        self._cd = cd
