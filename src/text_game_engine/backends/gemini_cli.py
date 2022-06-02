@@ -91,3 +91,14 @@ class GeminiCLIBackend:
             cwd=self._cd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(
+            proc.communicate(),
+            timeout=self._request_timeout,
+        )
+        return proc.returncode, stdout.decode("utf-8", errors="replace"), stderr.decode(
+            "utf-8", errors="replace"
+        )
+
+    @classmethod
+    def _build_prompt(cls, messages: list[ChatMessage]) -> str:
