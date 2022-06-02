@@ -58,3 +58,14 @@ class GeminiCLIBackend:
             usage=self._extract_usage(payload),
             raw_response=payload,
         )
+
+    def _build_command(self, request: CompletionRequest) -> list[str]:
+        prompt = self._build_prompt(request.messages)
+        model = request.model or self._model
+        command = [
+            self._gemini_bin,
+            "-o",
+            "json",
+        ]
+        if model:
+            command.extend(["-m", model])
