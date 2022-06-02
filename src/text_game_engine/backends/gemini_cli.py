@@ -80,3 +80,14 @@ class GeminiCLIBackend:
             command.extend(["--approval-mode", str(approval_mode)])
         extra_args = request.provider_options.get("extra_args")
         if isinstance(extra_args, list):
+            command.extend(str(item) for item in extra_args if str(item).strip())
+        command.extend(self._extra_args)
+        command.append(prompt)
+        return command
+
+    async def _run_command(self, command: list[str]) -> tuple[int, str, str]:
+        proc = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=self._cd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
