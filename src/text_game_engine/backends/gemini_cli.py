@@ -69,3 +69,14 @@ class GeminiCLIBackend:
         ]
         if model:
             command.extend(["-m", model])
+        sandbox = request.provider_options.get("sandbox", self._sandbox)
+        if sandbox is True:
+            command.append("--sandbox")
+        yolo = request.provider_options.get("yolo", self._yolo)
+        if yolo is True:
+            command.append("--yolo")
+        approval_mode = request.provider_options.get("approval_mode", self._approval_mode)
+        if approval_mode:
+            command.extend(["--approval-mode", str(approval_mode)])
+        extra_args = request.provider_options.get("extra_args")
+        if isinstance(extra_args, list):
