@@ -47,3 +47,14 @@ class GeminiCLIBackend:
         returncode, stdout, stderr = await self._run_command(command)
         if returncode != 0:
             detail = stderr.strip() or stdout.strip() or f"exit code {returncode}"
+            raise RuntimeError(f"Gemini CLI request failed: {detail}")
+        payload = self._extract_last_json_object(stdout)
+        if not isinstance(payload, dict):
+            raise RuntimeError("Gemini CLI returned no JSON response payload")
+        text = str(payload.get("response") or "").strip()
+        return CompletionResult(
+            text=text,
+            finish_reason="stop" if text else None,
+            usage=self._extract_usage(payload),
+            raw_response=payload,
+        )
