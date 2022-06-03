@@ -124,3 +124,14 @@ class GeminiCLIBackend:
             try:
                 value = json.loads(candidate)
             except json.JSONDecodeError:
+                continue
+            if isinstance(value, dict):
+                return value
+        return None
+
+    @staticmethod
+    def _extract_usage(payload: dict[str, Any]) -> dict[str, int] | None:
+        stats = payload.get("stats")
+        if not isinstance(stats, dict):
+            return None
+        models = stats.get("models")
