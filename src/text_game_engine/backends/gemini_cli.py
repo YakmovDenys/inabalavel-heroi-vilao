@@ -113,3 +113,14 @@ class GeminiCLIBackend:
         )
         user_block = build_structured_user_prompt(messages)
         return "\n\n".join(part for part in [system_block, user_block] if part.strip()).strip()
+
+    @staticmethod
+    def _extract_last_json_object(stdout: str) -> dict[str, Any] | None:
+        lines = stdout.splitlines()
+        for idx in range(len(lines) - 1, -1, -1):
+            candidate = "\n".join(lines[idx:]).strip()
+            if not candidate.startswith("{"):
+                continue
+            try:
+                value = json.loads(candidate)
+            except json.JSONDecodeError:
