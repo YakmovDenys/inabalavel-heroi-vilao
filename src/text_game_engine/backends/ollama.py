@@ -32,3 +32,19 @@ def _reasoning_log_level() -> int:
     if raw in ("1", "true", "yes", "on"):
         return logging.INFO
     resolved = logging.getLevelName(raw.upper())
+    return resolved if isinstance(resolved, int) else logging.DEBUG
+
+
+class OllamaBackend:
+    """Native Ollama chat backend using `/api/chat`."""
+
+    _RESERVED_PROVIDER_FIELDS = {"model", "messages", "stream", "options"}
+
+    def __init__(
+        self,
+        *,
+        model: str | None = None,
+        base_url: str = "http://127.0.0.1:11434",
+        request_timeout: float = 300.0,
+        keep_alive: str | None = None,
+        options: dict[str, Any] | None = None,
