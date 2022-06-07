@@ -48,3 +48,20 @@ class OllamaBackend:
         request_timeout: float = 300.0,
         keep_alive: str | None = None,
         options: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        think: bool | str = False,
+    ):
+        self._model = model
+        self._base_url = base_url.rstrip("/")
+        self._request_timeout = request_timeout
+        self._keep_alive = keep_alive
+        self._options = dict(options or {})
+        self._headers = dict(headers or {})
+        self._think = self._normalize_think(think)
+
+    # Thinking models need headroom: num_predict caps TOTAL generation including
+    # reasoning tokens, so a normal cap starves the final content.
+    _THINKING_NUM_PREDICT_FLOOR: int = 10_000
+    # When done_reason=length, add this many tokens and retry, up to _MAX_LENGTH_BOOSTS times.
+    _LENGTH_BOOST_TOKENS: int = 5_000
+    _MAX_LENGTH_BOOSTS: int = 3
