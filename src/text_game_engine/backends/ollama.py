@@ -65,3 +65,19 @@ class OllamaBackend:
     # When done_reason=length, add this many tokens and retry, up to _MAX_LENGTH_BOOSTS times.
     _LENGTH_BOOST_TOKENS: int = 5_000
     _MAX_LENGTH_BOOSTS: int = 3
+
+    async def complete(self, request: CompletionRequest) -> CompletionResult:
+        model = request.model or self._model
+        if not model:
+            raise ValueError("OllamaBackend requires a model name")
+        payload = self._build_payload(request, model=model)
+        logger.warning(
+            "OllamaBackend.complete: model=%s think=%s num_predict=%s base_url=%s",
+            model,
+            payload.get("think", False),
+            payload.get("options", {}).get("num_predict"),
+            self._base_url,
+        )
+
+        delay = 2.0
+        max_delay = 120.0
