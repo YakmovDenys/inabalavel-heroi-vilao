@@ -81,3 +81,20 @@ class OllamaBackend:
 
         delay = 2.0
         max_delay = 120.0
+        length_boosts = 0
+        while True:
+            try:
+                data = await asyncio.to_thread(self._post_streaming, "/api/chat", payload)
+            except OSError as exc:
+                logger.warning(
+                    "Ollama request failed (%s: %s) — retrying in %.0fs",
+                    type(exc).__name__,
+                    exc,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, max_delay)
+                continue
+            except RuntimeError as exc:
+                exc_str = str(exc)
+                # Retry on 429 (rate limit) and 5xx (server-side transient errors).
