@@ -131,3 +131,19 @@ class OllamaBackend:
                     "boosting to %d and retrying (%d/%d)",
                     current_predict,
                     len(text),
+                    new_predict,
+                    length_boosts,
+                    self._MAX_LENGTH_BOOSTS,
+                )
+                continue
+
+            # Empty content on a non-length reason: transient, retry as before.
+            if not text and not hit_length_limit:
+                logger.warning("Ollama returned empty response — retrying in %.0fs", delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, max_delay)
+                continue
+
+            if hit_length_limit:
+                logger.warning(
+                    "Ollama length limit reached after %d boost(s); returning truncated "
