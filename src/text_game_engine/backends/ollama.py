@@ -98,3 +98,19 @@ class OllamaBackend:
             except RuntimeError as exc:
                 exc_str = str(exc)
                 # Retry on 429 (rate limit) and 5xx (server-side transient errors).
+                if any(f"HTTP {code}" in exc_str for code in ("429", "500", "502", "503", "504")):
+                    logger.warning("Ollama %s — retrying in %.0fs", exc_str[:100], delay)
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, max_delay)
+                    continue
+                raise
+
+            message = data.get("message")
+            text = ""
+            if isinstance(message, dict):
+                text = str(message.get("content") or "").strip()
+            if not text:
+                text = str(data.get("response") or "").strip()
+            # Strip <think>...</think> blocks from the visible output.
+            if text:
+                text = _RE_THINK_BLOCK.sub("", text).strip()
