@@ -114,3 +114,20 @@ class OllamaBackend:
             # Strip <think>...</think> blocks from the visible output.
             if text:
                 text = _RE_THINK_BLOCK.sub("", text).strip()
+
+            done_reason = str(data.get("done_reason") or "").strip().lower()
+            hit_length_limit = done_reason == "length"
+
+            # Generation ran out of num_predict budget. Boost and retry so the
+            # model can actually produce content after its thinking chain.
+            if hit_length_limit and length_boosts < self._MAX_LENGTH_BOOSTS:
+                options = payload.setdefault("options", {})
+                current_predict = int(options.get("num_predict") or request.max_tokens or 0)
+                new_predict = current_predict + self._LENGTH_BOOST_TOKENS
+                options["num_predict"] = new_predict
+                length_boosts += 1
+                logger.warning(
+                    "Ollama hit length limit (num_predict=%d, content_chars=%d) — "
+                    "boosting to %d and retrying (%d/%d)",
+                    current_predict,
+                    len(text),
