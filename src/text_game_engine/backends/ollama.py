@@ -147,3 +147,20 @@ class OllamaBackend:
             if hit_length_limit:
                 logger.warning(
                     "Ollama length limit reached after %d boost(s); returning truncated "
+                    "response (content_chars=%d)",
+                    length_boosts,
+                    len(text),
+                )
+
+            usage = self._extract_usage(data)
+            return CompletionResult(
+                text=text,
+                finish_reason=self._coerce_text(data.get("done_reason")),
+                usage=usage,
+                raw_response=data,
+            )
+
+    def _build_payload(self, request: CompletionRequest, *, model: str) -> dict[str, Any]:
+        provider_options = dict(request.provider_options or {})
+        think_value = self._normalize_think(provider_options.pop("think", self._think))
+        payload: dict[str, Any] = {
