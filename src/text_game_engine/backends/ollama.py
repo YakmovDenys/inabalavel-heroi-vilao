@@ -164,3 +164,19 @@ class OllamaBackend:
         provider_options = dict(request.provider_options or {})
         think_value = self._normalize_think(provider_options.pop("think", self._think))
         payload: dict[str, Any] = {
+            "model": model,
+            "messages": [self._message_payload(message) for message in request.messages],
+            "stream": True,
+            "think": think_value,
+        }
+        payload_options = dict(self._options)
+        payload_options.setdefault("temperature", request.temperature)
+        # When thinking is enabled, num_predict caps TOTAL generation including
+        # reasoning tokens. A typical 3200-token cap starves the final content,
+        # so floor the budget at _THINKING_NUM_PREDICT_FLOOR for thinking runs.
+        base_num_predict = max(1, int(request.max_tokens))
+        if self._thinking_requested(think_value):
+            base_num_predict = max(base_num_predict, self._THINKING_NUM_PREDICT_FLOOR)
+        payload_options.setdefault("num_predict", base_num_predict)
+        if request.stop:
+            payload_options["stop"] = list(request.stop)
