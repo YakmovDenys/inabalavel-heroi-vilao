@@ -213,3 +213,20 @@ class OllamaBackend:
         }
 
     def _post_streaming(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Send a streaming request and accumulate the response.
+
+        Each streamed chunk resets the socket read timeout, so the model can
+        think for arbitrarily long as long as tokens keep arriving within the
+        timeout window.  The final chunk (``done: true``) carries the full
+        metadata (usage counts, done_reason, etc.).
+        """
+        data = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/x-ndjson",
+            **self._headers,
+        }
+        req = urllib_request.Request(
+            f"{self._base_url}{path}",
+            data=data,
+            headers=headers,
