@@ -180,3 +180,20 @@ class OllamaBackend:
         payload_options.setdefault("num_predict", base_num_predict)
         if request.stop:
             payload_options["stop"] = list(request.stop)
+        provider_specific_options = provider_options.pop("options", None)
+        if isinstance(provider_specific_options, dict):
+            payload_options.update(provider_specific_options)
+        if payload_options:
+            payload["options"] = payload_options
+
+        format_value = provider_options.pop("format", None)
+        if request.json_mode and format_value is None:
+            format_value = "json"
+        if format_value is not None:
+            payload["format"] = format_value
+
+        keep_alive = provider_options.pop("keep_alive", self._keep_alive)
+        if keep_alive is not None:
+            payload["keep_alive"] = keep_alive
+
+        reserved = self._RESERVED_PROVIDER_FIELDS.intersection(provider_options)
