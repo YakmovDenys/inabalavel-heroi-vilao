@@ -197,3 +197,19 @@ class OllamaBackend:
             payload["keep_alive"] = keep_alive
 
         reserved = self._RESERVED_PROVIDER_FIELDS.intersection(provider_options)
+        if reserved:
+            names = ", ".join(sorted(reserved))
+            raise ValueError(
+                f"Ollama provider_options cannot override reserved payload fields: {names}"
+            )
+        payload.update(provider_options)
+        return payload
+
+    @staticmethod
+    def _message_payload(message: ChatMessage) -> dict[str, str]:
+        return {
+            "role": str(message.role),
+            "content": str(message.content),
+        }
+
+    def _post_streaming(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
