@@ -230,3 +230,19 @@ class OllamaBackend:
             f"{self._base_url}{path}",
             data=data,
             headers=headers,
+            method="POST",
+        )
+        try:
+            resp = urllib_request.urlopen(req, timeout=self._request_timeout)
+        except urllib_error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise RuntimeError(
+                f"Ollama request failed with HTTP {exc.code}: {detail.strip()}"
+            ) from exc
+        except urllib_error.URLError as exc:
+            raise RuntimeError(f"Ollama request failed: {exc.reason}") from exc
+
+        content_parts: list[str] = []
+        think_requested = self._thinking_requested(payload.get("think"))
+        thinking_parts: list[str] = []
+        final_chunk: dict[str, Any] = {}
