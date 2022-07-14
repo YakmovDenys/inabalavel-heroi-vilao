@@ -246,3 +246,20 @@ class OllamaBackend:
         think_requested = self._thinking_requested(payload.get("think"))
         thinking_parts: list[str] = []
         final_chunk: dict[str, Any] = {}
+        try:
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    chunk = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(chunk, dict):
+                    continue
+                # Accumulate content and thinking from streamed message fragments.
+                msg = chunk.get("message")
+                if isinstance(msg, dict):
+                    part = msg.get("content")
+                    if part:
+                        content_parts.append(str(part))
