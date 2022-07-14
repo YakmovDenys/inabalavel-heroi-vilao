@@ -263,3 +263,19 @@ class OllamaBackend:
                     part = msg.get("content")
                     if part:
                         content_parts.append(str(part))
+                    thinking_part = msg.get("thinking")
+                    if think_requested and thinking_part:
+                        thinking_parts.append(str(thinking_part))
+                # The final chunk has done=true and carries metadata.
+                if chunk.get("done"):
+                    final_chunk = chunk
+        finally:
+            resp.close()
+
+        # Build a merged response that looks like a non-streaming response.
+        assembled_text = "".join(content_parts)
+        assembled_thinking = "".join(thinking_parts)
+        result: dict[str, Any] = dict(final_chunk)
+        message_payload: dict[str, Any] = {"role": "assistant", "content": assembled_text}
+        if assembled_thinking:
+            message_payload["thinking"] = assembled_thinking
