@@ -279,3 +279,20 @@ class OllamaBackend:
         message_payload: dict[str, Any] = {"role": "assistant", "content": assembled_text}
         if assembled_thinking:
             message_payload["thinking"] = assembled_thinking
+        result["message"] = message_payload
+        # Keep .response for legacy callers that check it.
+        result["response"] = assembled_text
+
+        # Diagnostic: did native thinking actually run?
+        eval_count = result.get("eval_count")
+        logger.warning(
+            "OllamaBackend.stream: think_requested=%s thinking_chars=%d content_chars=%d eval_count=%s",
+            think_requested,
+            len(assembled_thinking),
+            len(assembled_text),
+            eval_count,
+        )
+        if assembled_thinking:
+            preview = assembled_thinking if len(assembled_thinking) <= 4000 else (
+                assembled_thinking[:2000] + "\n...[truncated]...\n" + assembled_thinking[-1500:]
+            )
