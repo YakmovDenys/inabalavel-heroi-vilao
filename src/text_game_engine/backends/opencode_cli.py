@@ -24,3 +24,14 @@ class OpenCodeCLIBackend:
         self,
         *,
         model: str | None = None,
+        opencode_bin: str = "opencode",
+        cd: str | None = None,
+        request_timeout: float = 180.0,
+        agent: str | None = None,
+        variant: str | None = None,
+        extra_args: list[str] | None = None,
+    ):
+        self._model = model
+        self._opencode_bin = opencode_bin
+        self._cd = cd
+        self._request_timeout = float(request_timeout)
