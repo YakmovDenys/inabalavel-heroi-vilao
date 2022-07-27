@@ -35,3 +35,14 @@ class OpenCodeCLIBackend:
         self._opencode_bin = opencode_bin
         self._cd = cd
         self._request_timeout = float(request_timeout)
+        self._agent = agent
+        self._variant = variant
+        self._extra_args = [str(item) for item in (extra_args or []) if str(item).strip()]
+
+    async def complete(self, request: CompletionRequest) -> CompletionResult:
+        command = self._build_command(request)
+        returncode, stdout, stderr = await self._run_command(command)
+        parsed = self._parse_output(stdout)
+        if returncode != 0:
+            detail = stderr.strip() or stdout.strip() or f"exit code {returncode}"
+            raise RuntimeError(f"OpenCode request failed: {detail}")
