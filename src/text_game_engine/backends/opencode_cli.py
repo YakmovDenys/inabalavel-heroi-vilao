@@ -57,3 +57,14 @@ class OpenCodeCLIBackend:
 
     def _build_command(self, request: CompletionRequest) -> list[str]:
         prompt = self._build_prompt(request.messages)
+        model = request.model or self._model
+        command = [
+            self._opencode_bin,
+            "run",
+            "--format",
+            "json",
+        ]
+        if model:
+            command.extend(["-m", model])
+        agent = request.provider_options.get("agent", self._agent)
+        if agent:
