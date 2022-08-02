@@ -46,3 +46,14 @@ class OpenCodeCLIBackend:
         if returncode != 0:
             detail = stderr.strip() or stdout.strip() or f"exit code {returncode}"
             raise RuntimeError(f"OpenCode request failed: {detail}")
+        if parsed["error_message"]:
+            raise RuntimeError(f"OpenCode request failed: {parsed['error_message']}")
+        return CompletionResult(
+            text=str(parsed["text"] or "").strip(),
+            finish_reason=parsed["finish_reason"],
+            usage=parsed["usage"],
+            raw_response={"events": parsed["events"], "stderr": stderr},
+        )
+
+    def _build_command(self, request: CompletionRequest) -> list[str]:
+        prompt = self._build_prompt(request.messages)
