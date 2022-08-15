@@ -68,3 +68,14 @@ class OpenCodeCLIBackend:
             command.extend(["-m", model])
         agent = request.provider_options.get("agent", self._agent)
         if agent:
+            command.extend(["--agent", str(agent)])
+        variant = request.provider_options.get("variant", self._variant)
+        if variant:
+            command.extend(["--variant", str(variant)])
+        extra_args = request.provider_options.get("extra_args")
+        if isinstance(extra_args, list):
+            command.extend(str(item) for item in extra_args if str(item).strip())
+        command.extend(self._extra_args)
+        command.append(prompt)
+        return command
+
