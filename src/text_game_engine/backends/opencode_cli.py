@@ -89,3 +89,14 @@ class OpenCodeCLIBackend:
         stdout, stderr = await asyncio.wait_for(
             proc.communicate(),
             timeout=self._request_timeout,
+        )
+        return proc.returncode, stdout.decode("utf-8", errors="replace"), stderr.decode(
+            "utf-8", errors="replace"
+        )
+
+    @classmethod
+    def _build_prompt(cls, messages: list[ChatMessage]) -> str:
+        system_prompt = "\n\n".join(
+            message.content.strip()
+            for message in messages
+            if message.role == "system" and message.content.strip()
