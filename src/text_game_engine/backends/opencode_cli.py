@@ -122,3 +122,14 @@ class OpenCodeCLIBackend:
             try:
                 event = json.loads(line)
             except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            events.append(event)
+            if str(event.get("type") or "") == "text":
+                part = event.get("part")
+                if isinstance(part, dict):
+                    text = str(part.get("text") or "").strip()
+                    if text:
+                        texts.append(text)
+            elif str(event.get("type") or "") == "step_finish":
