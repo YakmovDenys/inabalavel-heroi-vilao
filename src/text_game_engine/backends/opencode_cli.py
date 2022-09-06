@@ -111,3 +111,14 @@ class OpenCodeCLIBackend:
     @staticmethod
     def _parse_output(stdout: str) -> dict[str, Any]:
         events: list[dict[str, Any]] = []
+        texts: list[str] = []
+        usage: dict[str, int] | None = None
+        finish_reason: str | None = None
+        error_message: str | None = None
+        for raw_line in stdout.splitlines():
+            line = raw_line.strip()
+            if not line or not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
