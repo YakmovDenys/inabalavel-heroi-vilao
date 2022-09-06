@@ -100,3 +100,14 @@ class OpenCodeCLIBackend:
             message.content.strip()
             for message in messages
             if message.role == "system" and message.content.strip()
+        )
+        system_block = build_structured_system_instructions(
+            base_instructions=cls._TEXT_COMPLETION_INSTRUCTIONS,
+            system_prompt=system_prompt,
+        )
+        user_block = build_structured_user_prompt(messages)
+        return "\n\n".join(part for part in [system_block, user_block] if part.strip()).strip()
+
+    @staticmethod
+    def _parse_output(stdout: str) -> dict[str, Any]:
+        events: list[dict[str, Any]] = []
