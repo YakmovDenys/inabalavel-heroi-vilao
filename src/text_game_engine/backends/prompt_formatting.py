@@ -26,3 +26,20 @@ def build_structured_system_instructions(
     parts.append(
         "<verbosity_controls>\n"
         "- Prefer concise, information-dense writing.\n"
+        "- Avoid repeating the user's request.\n"
+        "</verbosity_controls>"
+    )
+    parts.append(
+        "<tool_boundary>\n"
+        "- This call is a text-completion request, not an autonomous coding task.\n"
+        "- Do not claim to inspect files, run commands, or use tools unless the prompt explicitly requires it.\n"
+        "</tool_boundary>"
+    )
+    prompt = str(system_prompt or "").strip()
+    lower_prompt = prompt.lower()
+    if prompt and (
+        "json" in lower_prompt
+        or "reasoning" in lower_prompt
+        or "first key" in lower_prompt
+    ):
+        parts.append(
