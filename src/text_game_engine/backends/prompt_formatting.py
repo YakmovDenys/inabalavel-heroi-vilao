@@ -43,3 +43,20 @@ def build_structured_system_instructions(
         or "first key" in lower_prompt
     ):
         parts.append(
+            "<structured_output_contract>\n"
+            "- If SYSTEM_INSTRUCTIONS requires JSON, output exactly one JSON object and nothing else.\n"
+            "- Never omit a required key just because it feels internal.\n"
+            "- If SYSTEM_INSTRUCTIONS requires a reasoning field, include reasoning in every final JSON response.\n"
+            "- If SYSTEM_INSTRUCTIONS specifies key order, preserve that order in the final JSON.\n"
+            "</structured_output_contract>"
+        )
+    if prompt:
+        parts.append(f"<system_instructions>\n{prompt}\n</system_instructions>")
+    return "\n\n".join(part.strip() for part in parts if part and part.strip()).strip()
+
+
+def build_codex_structured_system_instructions(
+    *,
+    base_instructions: str,
+    system_prompt: str,
+) -> str:
