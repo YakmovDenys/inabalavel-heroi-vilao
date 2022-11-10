@@ -161,3 +161,19 @@ def build_structured_user_prompt(messages: list[ChatMessage]) -> str:
         return f"<user_request>\n{non_system[0].content.strip()}\n</user_request>".strip()
 
     lines = [
+        "<conversation>",
+        "<response_rule>Respond to the latest user message while using earlier messages only as relevant context.</response_rule>",
+    ]
+    for message in non_system:
+        role = str(message.role).strip().lower() or "user"
+        lines.append(f"<{role}_message>")
+        lines.append(str(message.content or "").strip())
+        lines.append(f"</{role}_message>")
+    lines.append("</conversation>")
+    return "\n".join(lines).strip()
+
+
+def build_codex_structured_user_prompt(messages: list[ChatMessage]) -> str:
+    non_system = [message for message in messages if message.role != "system"]
+    if len(non_system) == 1 and non_system[0].role == "user":
+        wrapped = _wrap_examples_for_claude(non_system[0].content)
