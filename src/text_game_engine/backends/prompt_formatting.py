@@ -228,3 +228,20 @@ def _wrap_prompt_sections_as_xml(text: str) -> str:
 
     if not blocks:
         return str(text or "").strip()
+
+    out: list[str] = []
+    for tag, lines in blocks:
+        content = _wrap_examples_for_claude("\n".join(lines).strip())
+        if not content:
+            out.append(f"<{tag} />")
+            continue
+        out.append(f"<{tag}>")
+        out.append(content)
+        out.append(f"</{tag}>")
+    return "\n".join(out).strip()
+
+
+def _section_tag_name(key: str) -> str:
+    text = re.sub(r"[^a-z0-9]+", "_", str(key or "").strip().lower()).strip("_")
+    return text or "section"
+
