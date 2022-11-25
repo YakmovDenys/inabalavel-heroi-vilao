@@ -194,3 +194,20 @@ def build_codex_structured_user_prompt(messages: list[ChatMessage]) -> str:
 def build_claude_structured_user_prompt(messages: list[ChatMessage]) -> str:
     non_system = [message for message in messages if message.role != "system"]
     if len(non_system) == 1 and non_system[0].role == "user":
+        wrapped = _wrap_prompt_sections_as_xml(non_system[0].content)
+        return f"<user_request>\n{wrapped}\n</user_request>".strip()
+    return build_structured_user_prompt(messages)
+
+
+def _wrap_prompt_sections_as_xml(text: str) -> str:
+    raw_lines = str(text or "").splitlines()
+    if not raw_lines:
+        return ""
+
+    blocks: list[tuple[str, list[str]]] = []
+    current_tag = "free_text"
+    current_lines: list[str] = []
+
+    def flush() -> None:
+        nonlocal current_tag, current_lines
+        if current_lines:
