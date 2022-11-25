@@ -211,3 +211,20 @@ def _wrap_prompt_sections_as_xml(text: str) -> str:
     def flush() -> None:
         nonlocal current_tag, current_lines
         if current_lines:
+            blocks.append((current_tag, current_lines[:]))
+        current_tag = "free_text"
+        current_lines = []
+
+    for line in raw_lines:
+        match = _PROMPT_SECTION_RE.match(line)
+        if match:
+            flush()
+            current_tag = _section_tag_name(match.group(1))
+            first_line = str(match.group(2) or "").strip()
+            current_lines = [first_line] if first_line else []
+            continue
+        current_lines.append(line)
+    flush()
+
+    if not blocks:
+        return str(text or "").strip()
