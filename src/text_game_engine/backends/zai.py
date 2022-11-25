@@ -41,3 +41,20 @@ class ZAIBackend:
         self._thinking_enabled = thinking_enabled
 
     # ------------------------------------------------------------------
+    # ModelBackend protocol
+    # ------------------------------------------------------------------
+
+    async def complete(self, request: CompletionRequest) -> CompletionResult:
+        model = request.model or self._model
+        messages = self._prepare_messages(request.messages)
+
+        delay = 2.0
+        max_delay = 120.0
+        while True:
+            try:
+                stream = await asyncio.to_thread(
+                    self._open_stream,
+                    messages,
+                    model=model,
+                    temperature=request.temperature,
+                    max_tokens=request.max_tokens,
