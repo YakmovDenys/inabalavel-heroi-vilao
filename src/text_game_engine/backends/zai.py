@@ -1,0 +1,26 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from typing import Any
+
+from .base import ChatMessage, CompletionRequest, CompletionResult
+
+logger = logging.getLogger(__name__)
+
+_DEFAULT_BASE_URL = "https://api.z.ai/api/coding/paas/v4"
+_DEFAULT_MODEL = "glm-5-turbo"
+_OPENCODE_VERSION = "1.4.3"
+
+
+class _RateLimited(Exception):
+    """Raised when the ZAI endpoint returns 429."""
+
+
+class ZAIBackend:
+    """ZAI backend using the OpenAI-compatible coding endpoint.
+
+    Sends standard ``/chat/completions`` requests via ``requests`` and
+    supports early tool-call detection so that ``{"tool_call": ...}``
+    payloads are returned as soon as the JSON object closes, without
