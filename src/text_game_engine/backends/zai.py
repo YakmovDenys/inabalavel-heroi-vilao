@@ -58,3 +58,20 @@ class ZAIBackend:
                     model=model,
                     temperature=request.temperature,
                     max_tokens=request.max_tokens,
+                )
+            except _RateLimited:
+                logger.warning("ZAI 429 rate-limited — retrying in %.0fs", delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, max_delay)
+                continue
+            except Exception as exc:
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                if status in (405, 503):
+                    logger.warning("ZAI %s — retrying in %.0fs", status, delay)
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, max_delay)
+                    continue
+                raise
+
+            text = await asyncio.to_thread(self._consume_stream, stream)
+            if not text:
