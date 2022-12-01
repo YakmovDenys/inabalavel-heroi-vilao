@@ -92,3 +92,20 @@ class ZAIBackend:
     @staticmethod
     def _prepare_messages(
         messages: list[ChatMessage],
+    ) -> list[dict[str, str]]:
+        """Map ChatMessages to OpenAI-compatible dicts."""
+        out: list[dict[str, str]] = []
+        for msg in messages:
+            out.append({"role": msg.role, "content": msg.content})
+        return out
+
+    def _open_stream(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        model: str,
+        temperature: float,
+        max_tokens: int,
+    ) -> Any:
+        try:
+            import requests as _requests
