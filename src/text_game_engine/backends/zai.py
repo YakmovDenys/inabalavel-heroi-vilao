@@ -75,3 +75,20 @@ class ZAIBackend:
 
             text = await asyncio.to_thread(self._consume_stream, stream)
             if not text:
+                logger.warning("ZAI returned empty answer — retrying in %.0fs", delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, max_delay)
+                continue
+
+            return CompletionResult(
+                text=text,
+                finish_reason="stop",
+            )
+
+    # ------------------------------------------------------------------
+    # Internals
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _prepare_messages(
+        messages: list[ChatMessage],
