@@ -109,3 +109,20 @@ class ZAIBackend:
     ) -> Any:
         try:
             import requests as _requests
+        except ImportError as exc:  # pragma: no cover
+            raise RuntimeError(
+                "ZAI backend requires the 'requests' package."
+            ) from exc
+
+        url = f"{self._base_url}/chat/completions"
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": True,
+        }
+
+        import uuid as _uuid
+        session_id = str(_uuid.uuid4())
+        headers: dict[str, str] = {
