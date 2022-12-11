@@ -126,3 +126,20 @@ class ZAIBackend:
         import uuid as _uuid
         session_id = str(_uuid.uuid4())
         headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "User-Agent": f"opencode/{_OPENCODE_VERSION}",
+            "x-session-affinity": session_id,
+        }
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+
+        logger.warning(
+            "ZAI request: url=%s model=%s msgs=%d",
+            url, model, len(messages),
+        )
+
+        resp = _requests.post(
+            url,
+            headers=headers,
+            json=body,
