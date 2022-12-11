@@ -143,3 +143,20 @@ class ZAIBackend:
             url,
             headers=headers,
             json=body,
+            stream=True,
+            timeout=300,
+        )
+
+        logger.warning(
+            "ZAI response: status=%d",
+            resp.status_code,
+        )
+
+        if resp.status_code == 429:
+            resp.close()
+            raise _RateLimited("ZAI 429")
+        if not resp.ok:
+            try:
+                err_body = resp.text
+            except Exception:
+                err_body = "(unreadable)"
