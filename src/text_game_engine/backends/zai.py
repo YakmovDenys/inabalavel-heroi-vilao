@@ -160,3 +160,19 @@ class ZAIBackend:
                 err_body = resp.text
             except Exception:
                 err_body = "(unreadable)"
+            logger.warning("ZAI error response body: %s", err_body[:2000])
+            resp.raise_for_status()
+        return resp
+
+    @staticmethod
+    def _consume_stream(resp: Any) -> str | None:
+        """Consume an OpenAI-compatible SSE stream.
+
+        Parses ``data: {...}`` lines with ``choices[0].delta.content``.
+        Tracks JSON brace depth so that tool-call responses are returned
+        as soon as the top-level JSON object closes.
+        """
+        chunks: list[str] = []
+        raw_lines: list[str] = []
+        brace_depth = 0
+        in_json = False
