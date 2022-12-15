@@ -193,3 +193,20 @@ class ZAIBackend:
                 else:
                     continue
 
+                line = line.strip()
+                if not line or line == "[DONE]":
+                    continue
+
+                try:
+                    event = json.loads(line)
+                except (json.JSONDecodeError, ValueError):
+                    continue
+
+                # OpenAI-style {"choices": [{"delta": {"content": "..."}}]}
+                if isinstance(event, dict) and "choices" in event:
+                    choices = event.get("choices") or []
+                    if not choices:
+                        continue
+                    delta_obj = choices[0].get("delta") or {}
+                    text = delta_obj.get("content")
+                    if not text:
