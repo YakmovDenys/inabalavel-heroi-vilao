@@ -176,3 +176,20 @@ class ZAIBackend:
         raw_lines: list[str] = []
         brace_depth = 0
         in_json = False
+        found_tool_call = False
+        in_string = False
+        escape_next = False
+
+        try:
+            for raw_line in resp.iter_lines(decode_unicode=True):
+                if not raw_line:
+                    continue
+                raw_lines.append(raw_line)
+                line = raw_line
+                if line.startswith("data: "):
+                    line = line[6:]
+                elif line.startswith("data:"):
+                    line = line[5:]
+                else:
+                    continue
+
