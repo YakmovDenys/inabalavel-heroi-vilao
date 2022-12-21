@@ -210,3 +210,20 @@ class ZAIBackend:
                     delta_obj = choices[0].get("delta") or {}
                     text = delta_obj.get("content")
                     if not text:
+                        continue
+                else:
+                    continue
+
+                chunks.append(text)
+
+                for ch in text:
+                    if escape_next:
+                        escape_next = False
+                        continue
+                    if ch == "\\" and in_string:
+                        escape_next = True
+                        continue
+                    if ch == '"':
+                        in_string = not in_string
+                        continue
+                    if in_string:
