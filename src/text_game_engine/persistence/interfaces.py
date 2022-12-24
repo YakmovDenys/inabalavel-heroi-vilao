@@ -43,3 +43,20 @@ class SnapshotRepo(Protocol):
     def get_by_turn_id(self, turn_id: int): ...
     def get_by_campaign_turn_id(self, campaign_id: str, turn_id: int): ...
     def delete_after_turn(self, campaign_id: str, turn_id: int) -> int: ...
+
+
+class TimerRepo(Protocol):
+    def get_active_for_campaign(self, campaign_id: str): ...
+    def schedule(
+        self,
+        campaign_id: str,
+        session_id: str | None,
+        due_at: datetime,
+        event_text: str,
+        interruptible: bool,
+        interrupt_action: str | None,
+    ): ...
+    def attach_message(
+        self,
+        timer_id: str,
+        external_message_id: str,
