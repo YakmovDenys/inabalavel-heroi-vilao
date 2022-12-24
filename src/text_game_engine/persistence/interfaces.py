@@ -10,3 +10,19 @@ class CampaignRepo(Protocol):
 
 
 class PlayerRepo(Protocol):
+    def get_by_campaign_actor(self, campaign_id: str, actor_id: str): ...
+    def create(self, campaign_id: str, actor_id: str, state_json: str = "{}"): ...
+    def list_by_campaign(self, campaign_id: str): ...
+
+
+class TurnRepo(Protocol):
+    def add(
+        self,
+        campaign_id: str,
+        session_id: str | None,
+        actor_id: str | None,
+        kind: str,
+        content: str,
+        meta_json: str = "{}",
+    ): ...
+    def recent(self, campaign_id: str, limit: int): ...
