@@ -60,3 +60,19 @@ class TimerRepo(Protocol):
         self,
         timer_id: str,
         external_message_id: str,
+        external_channel_id: str | None,
+        external_thread_id: str | None,
+    ) -> bool: ...
+    def cancel_active(self, campaign_id: str, cancelled_at: datetime) -> int: ...
+    def mark_expired(self, timer_id: str, fired_at: datetime) -> bool: ...
+    def mark_consumed(self, timer_id: str, consumed_at: datetime) -> bool: ...
+
+
+class InflightTurnRepo(Protocol):
+    def acquire_or_steal(
+        self,
+        campaign_id: str,
+        actor_id: str,
+        claim_token: str,
+        now: datetime,
+        expires_at: datetime,
