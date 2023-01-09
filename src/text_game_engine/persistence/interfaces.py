@@ -76,3 +76,20 @@ class InflightTurnRepo(Protocol):
         claim_token: str,
         now: datetime,
         expires_at: datetime,
+    ) -> bool: ...
+    def validate_token(
+        self,
+        campaign_id: str,
+        actor_id: str,
+        claim_token: str,
+        now: datetime,
+    ) -> bool: ...
+    def heartbeat(
+        self,
+        campaign_id: str,
+        actor_id: str,
+        claim_token: str,
+        now: datetime,
+        expires_at: datetime,
+    ) -> bool: ...
+    def release(self, campaign_id: str, actor_id: str, claim_token: str) -> int: ...
