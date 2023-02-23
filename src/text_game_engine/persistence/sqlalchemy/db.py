@@ -22,3 +22,10 @@ def build_engine(url: str) -> Engine:
         @event.listens_for(engine, "connect")
         def _set_sqlite_pragma(dbapi_connection, _connection_record):
             cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+    return engine
+
+
+def build_session_factory(engine: Engine) -> sessionmaker[Session]:
