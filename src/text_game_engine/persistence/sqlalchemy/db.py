@@ -15,3 +15,10 @@ def build_engine(url: str) -> Engine:
             connect_args={"check_same_thread": False},
             poolclass=StaticPool,
         )
+    else:
+        engine = create_engine(url, future=True)
+
+    if url.startswith("sqlite"):
+        @event.listens_for(engine, "connect")
+        def _set_sqlite_pragma(dbapi_connection, _connection_record):
+            cursor = dbapi_connection.cursor()
