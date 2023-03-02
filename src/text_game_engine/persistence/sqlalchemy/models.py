@@ -74,3 +74,20 @@ class Actor(TimestampMixin, Base):
 
 
 class ActorExternalRef(TimestampMixin, Base):
+    __tablename__ = "tge_actor_external_refs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    actor_id: Mapped[str] = mapped_column(String(36), ForeignKey("tge_actors.id"), nullable=False)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    external_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    metadata_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+
+    __table_args__ = (
+        UniqueConstraint("provider", "external_id", name="uq_tge_actor_external_ref_provider_external"),
+        UniqueConstraint("actor_id", "provider", "external_id", name="uq_tge_actor_external_ref_actor_provider_external"),
+    )
+
+
+class Player(TimestampMixin, Base):
+    __tablename__ = "tge_players"
+
