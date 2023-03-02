@@ -57,3 +57,20 @@ class Session(TimestampMixin, Base):
     surface: Mapped[str] = mapped_column(String(32), nullable=False)
     surface_key: Mapped[str] = mapped_column(String(256), nullable=False, unique=True)
     surface_guild_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    surface_channel_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    surface_thread_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    metadata_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+
+
+class Actor(TimestampMixin, Base):
+    __tablename__ = "tge_actors"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    display_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    kind: Mapped[str] = mapped_column(String(24), nullable=False, default="human")
+    metadata_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+
+
+class ActorExternalRef(TimestampMixin, Base):
