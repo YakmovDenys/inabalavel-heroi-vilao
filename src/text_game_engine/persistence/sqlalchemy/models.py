@@ -24,3 +24,20 @@ from .base import Base, TimestampMixin, _utc_now
 
 
 TurnIDType = BigInteger().with_variant(Integer, "sqlite")
+
+
+class Campaign(TimestampMixin, Base):
+    __tablename__ = "tge_campaigns"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    namespace: Mapped[str] = mapped_column(String(64), nullable=False, default="default")
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    name_normalized: Mapped[str] = mapped_column(String(128), nullable=False)
+    created_by_actor_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("tge_actors.id"), nullable=True)
+
+    summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    state_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    characters_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    last_narration: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    memory_visible_max_turn_id: Mapped[int | None] = mapped_column(TurnIDType, nullable=True)
