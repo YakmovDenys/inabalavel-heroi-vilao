@@ -41,3 +41,19 @@ class Campaign(TimestampMixin, Base):
     last_narration: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     memory_visible_max_turn_id: Mapped[int | None] = mapped_column(TurnIDType, nullable=True)
+    row_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+
+    __table_args__ = (
+        UniqueConstraint("namespace", "name_normalized", name="uq_tge_campaign_namespace_name_norm"),
+    )
+
+
+class Session(TimestampMixin, Base):
+    __tablename__ = "tge_sessions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    campaign_id: Mapped[str] = mapped_column(String(36), ForeignKey("tge_campaigns.id"), nullable=False)
+
+    surface: Mapped[str] = mapped_column(String(32), nullable=False)
+    surface_key: Mapped[str] = mapped_column(String(256), nullable=False, unique=True)
+    surface_guild_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
