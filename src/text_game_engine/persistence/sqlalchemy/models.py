@@ -91,3 +91,19 @@ class ActorExternalRef(TimestampMixin, Base):
 class Player(TimestampMixin, Base):
     __tablename__ = "tge_players"
 
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    campaign_id: Mapped[str] = mapped_column(String(36), ForeignKey("tge_campaigns.id"), nullable=False)
+    actor_id: Mapped[str] = mapped_column(String(36), ForeignKey("tge_actors.id"), nullable=False)
+
+    level: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    xp: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    attributes_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    state_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    last_active_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("campaign_id", "actor_id", name="uq_tge_player_campaign_actor"),
+    )
+
+
+class Turn(Base):
