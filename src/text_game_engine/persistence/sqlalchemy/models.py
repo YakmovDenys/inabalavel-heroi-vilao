@@ -107,3 +107,20 @@ class Player(TimestampMixin, Base):
 
 
 class Turn(Base):
+    __tablename__ = "tge_turns"
+
+    id: Mapped[int] = mapped_column(TurnIDType, primary_key=True, autoincrement=True)
+    campaign_id: Mapped[str] = mapped_column(String(36), ForeignKey("tge_campaigns.id"), nullable=False)
+    session_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("tge_sessions.id"), nullable=True)
+    actor_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("tge_actors.id"), nullable=True)
+
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    meta_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+
+    external_message_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    external_user_message_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=_utc_now)
+
+
