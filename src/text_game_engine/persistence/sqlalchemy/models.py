@@ -124,3 +124,19 @@ class Turn(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=_utc_now)
 
 
+Index("ix_tge_turn_campaign_id_desc", Turn.campaign_id, Turn.id.desc())
+Index("ix_tge_turn_campaign_external_msg", Turn.campaign_id, Turn.external_message_id)
+
+
+class Snapshot(Base):
+    __tablename__ = "tge_snapshots"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    turn_id: Mapped[int] = mapped_column(TurnIDType, ForeignKey("tge_turns.id"), nullable=False, unique=True)
+    campaign_id: Mapped[str] = mapped_column(String(36), ForeignKey("tge_campaigns.id"), nullable=False)
+
+    campaign_state_json: Mapped[str] = mapped_column(Text, nullable=False)
+    campaign_characters_json: Mapped[str] = mapped_column(Text, nullable=False)
+    campaign_summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    campaign_last_narration: Mapped[str | None] = mapped_column(Text, nullable=True)
+    players_json: Mapped[str] = mapped_column(Text, nullable=False)
