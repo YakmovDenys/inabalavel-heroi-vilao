@@ -140,3 +140,20 @@ class Snapshot(Base):
     campaign_summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
     campaign_last_narration: Mapped[str | None] = mapped_column(Text, nullable=True)
     players_json: Mapped[str] = mapped_column(Text, nullable=False)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=_utc_now)
+
+
+Index("ix_tge_snapshot_campaign_turn", Snapshot.campaign_id, Snapshot.turn_id.desc())
+
+
+class Timer(TimestampMixin, Base):
+    __tablename__ = "tge_timers"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    campaign_id: Mapped[str] = mapped_column(String(36), ForeignKey("tge_campaigns.id"), nullable=False)
+    session_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("tge_sessions.id"), nullable=True)
+
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="scheduled_unbound")
+    event_text: Mapped[str] = mapped_column(Text, nullable=False)
+    interruptible: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
