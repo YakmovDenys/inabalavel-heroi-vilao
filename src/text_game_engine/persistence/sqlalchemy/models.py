@@ -157,3 +157,20 @@ class Timer(TimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="scheduled_unbound")
     event_text: Mapped[str] = mapped_column(Text, nullable=False)
     interruptible: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    interrupt_action: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    due_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    fired_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    external_message_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    external_channel_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    external_thread_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+
+    meta_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('scheduled_unbound','scheduled_bound','cancelled','expired','consumed')",
+            name="timer_status_valid",
+        ),
