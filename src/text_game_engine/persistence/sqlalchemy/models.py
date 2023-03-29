@@ -190,3 +190,20 @@ Index(
 class InflightTurn(Base):
     __tablename__ = "tge_inflight_turns"
 
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    campaign_id: Mapped[str] = mapped_column(String(36), ForeignKey("tge_campaigns.id"), nullable=False)
+    actor_id: Mapped[str] = mapped_column(String(36), ForeignKey("tge_actors.id"), nullable=False)
+    claim_token: Mapped[str] = mapped_column(String(64), nullable=False)
+    claimed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    heartbeat_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("campaign_id", "actor_id", name="uq_tge_inflight_campaign_actor"),
+    )
+
+
+Index("ix_tge_inflight_expiry", InflightTurn.expires_at)
+
+
+class MediaRef(TimestampMixin, Base):
