@@ -174,3 +174,19 @@ class Timer(TimestampMixin, Base):
             "status IN ('scheduled_unbound','scheduled_bound','cancelled','expired','consumed')",
             name="timer_status_valid",
         ),
+    )
+
+
+Index("ix_tge_timer_campaign_status_due", Timer.campaign_id, Timer.status, Timer.due_at)
+Index(
+    "uq_tge_timer_one_active_per_campaign",
+    Timer.campaign_id,
+    unique=True,
+    sqlite_where=text("status IN ('scheduled_unbound','scheduled_bound')"),
+    postgresql_where=text("status IN ('scheduled_unbound','scheduled_bound')"),
+)
+
+
+class InflightTurn(Base):
+    __tablename__ = "tge_inflight_turns"
+
