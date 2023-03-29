@@ -207,3 +207,20 @@ Index("ix_tge_inflight_expiry", InflightTurn.expires_at)
 
 
 class MediaRef(TimestampMixin, Base):
+    __tablename__ = "tge_media_refs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    campaign_id: Mapped[str] = mapped_column(String(36), ForeignKey("tge_campaigns.id"), nullable=False)
+    player_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("tge_players.id"), nullable=True)
+
+    ref_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    room_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    metadata_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+
+
+class Embedding(Base):
+    __tablename__ = "tge_embeddings"
+
+    turn_id: Mapped[int] = mapped_column(TurnIDType, ForeignKey("tge_turns.id"), primary_key=True)
