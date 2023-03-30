@@ -60,3 +60,27 @@ class PlayerRepo:
     def get_by_campaign_actor(self, campaign_id: str, actor_id: str) -> Player | None:
         stmt = (
             select(Player)
+            .where(Player.campaign_id == campaign_id)
+            .where(Player.actor_id == actor_id)
+            .limit(1)
+        )
+        return self.session.execute(stmt).scalar_one_or_none()
+
+    def create(self, campaign_id: str, actor_id: str, state_json: str = "{}") -> Player:
+        row = Player(campaign_id=campaign_id, actor_id=actor_id, state_json=state_json)
+        self.session.add(row)
+        self.session.flush()
+        return row
+
+    def list_by_campaign(self, campaign_id: str) -> list[Player]:
+        stmt = select(Player).where(Player.campaign_id == campaign_id)
+        return list(self.session.execute(stmt).scalars().all())
+
+
+class TurnRepo:
+    def __init__(self, session: Session):
+        self.session = session
+
+    def add(
+        self,
+        campaign_id: str,
