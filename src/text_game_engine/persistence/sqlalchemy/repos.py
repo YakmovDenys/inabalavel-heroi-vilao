@@ -36,3 +36,27 @@ class CampaignRepo:
 
     def cas_apply_update(
         self,
+        campaign_id: str,
+        expected_row_version: int,
+        values: dict[str, object],
+    ) -> bool:
+        update_values = dict(values)
+        update_values["row_version"] = Campaign.row_version + 1
+        update_values["updated_at"] = datetime.now(timezone.utc).replace(tzinfo=None)
+        stmt = (
+            update(Campaign)
+            .where(Campaign.id == campaign_id)
+            .where(Campaign.row_version == expected_row_version)
+            .values(**update_values)
+        )
+        result = self.session.execute(stmt)
+        return result.rowcount == 1
+
+
+class PlayerRepo:
+    def __init__(self, session: Session):
+        self.session = session
+
+    def get_by_campaign_actor(self, campaign_id: str, actor_id: str) -> Player | None:
+        stmt = (
+            select(Player)
