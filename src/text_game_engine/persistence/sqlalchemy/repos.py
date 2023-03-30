@@ -84,3 +84,27 @@ class TurnRepo:
     def add(
         self,
         campaign_id: str,
+        session_id: str | None,
+        actor_id: str | None,
+        kind: str,
+        content: str,
+        meta_json: str = "{}",
+    ) -> Turn:
+        row = Turn(
+            campaign_id=campaign_id,
+            session_id=session_id,
+            actor_id=actor_id,
+            kind=kind,
+            content=content,
+            meta_json=meta_json,
+        )
+        self.session.add(row)
+        self.session.flush()
+        return row
+
+    def recent(self, campaign_id: str, limit: int) -> list[Turn]:
+        stmt = (
+            select(Turn)
+            .where(Turn.campaign_id == campaign_id)
+            .order_by(Turn.id.desc())
+            .limit(limit)
