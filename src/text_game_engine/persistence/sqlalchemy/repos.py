@@ -108,3 +108,27 @@ class TurnRepo:
             .where(Turn.campaign_id == campaign_id)
             .order_by(Turn.id.desc())
             .limit(limit)
+        )
+        rows = list(self.session.execute(stmt).scalars().all())
+        rows.reverse()
+        return rows
+
+    def delete_after(self, campaign_id: str, turn_id: int) -> int:
+        stmt = delete(Turn).where(Turn.campaign_id == campaign_id).where(Turn.id > turn_id)
+        return self.session.execute(stmt).rowcount or 0
+
+
+class SnapshotRepo:
+    def __init__(self, session: Session):
+        self.session = session
+
+    def add(
+        self,
+        turn_id: int,
+        campaign_id: str,
+        campaign_state_json: str,
+        campaign_characters_json: str,
+        campaign_summary: str,
+        campaign_last_narration: str | None,
+        players_json: str,
+    ) -> Snapshot:
