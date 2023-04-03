@@ -132,3 +132,28 @@ class SnapshotRepo:
         campaign_last_narration: str | None,
         players_json: str,
     ) -> Snapshot:
+        row = Snapshot(
+            turn_id=turn_id,
+            campaign_id=campaign_id,
+            campaign_state_json=campaign_state_json,
+            campaign_characters_json=campaign_characters_json,
+            campaign_summary=campaign_summary,
+            campaign_last_narration=campaign_last_narration,
+            players_json=players_json,
+        )
+        self.session.add(row)
+        self.session.flush()
+        return row
+
+    def get_by_turn_id(self, turn_id: int) -> Snapshot | None:
+        stmt = select(Snapshot).where(Snapshot.turn_id == turn_id).limit(1)
+        return self.session.execute(stmt).scalar_one_or_none()
+
+    def get_by_campaign_turn_id(self, campaign_id: str, turn_id: int) -> Snapshot | None:
+        stmt = (
+            select(Snapshot)
+            .where(Snapshot.campaign_id == campaign_id)
+            .where(Snapshot.turn_id == turn_id)
+            .limit(1)
+        )
+        return self.session.execute(stmt).scalar_one_or_none()
