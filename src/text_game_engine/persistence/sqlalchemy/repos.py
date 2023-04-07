@@ -157,3 +157,27 @@ class SnapshotRepo:
             .limit(1)
         )
         return self.session.execute(stmt).scalar_one_or_none()
+
+    def delete_after_turn(self, campaign_id: str, turn_id: int) -> int:
+        subq = select(Turn.id).where(Turn.campaign_id == campaign_id).where(Turn.id > turn_id)
+        stmt = delete(Snapshot).where(Snapshot.turn_id.in_(subq))
+        return self.session.execute(stmt).rowcount or 0
+
+
+class TimerRepo:
+    ACTIVE = ("scheduled_unbound", "scheduled_bound")
+
+    def __init__(self, session: Session):
+        self.session = session
+
+    def get_active_for_campaign(self, campaign_id: str) -> Timer | None:
+        stmt = (
+            select(Timer)
+            .where(Timer.campaign_id == campaign_id)
+            .where(Timer.status.in_(self.ACTIVE))
+            .order_by(Timer.created_at.desc())
+            .limit(1)
+        )
+        return self.session.execute(stmt).scalar_one_or_none()
+
+    def schedule(
