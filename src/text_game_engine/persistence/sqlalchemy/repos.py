@@ -229,3 +229,27 @@ class TimerRepo:
             update(Timer)
             .where(Timer.campaign_id == campaign_id)
             .where(Timer.status.in_(self.ACTIVE))
+            .values(status="cancelled", cancelled_at=cancelled_at, updated_at=cancelled_at)
+        )
+        return self.session.execute(stmt).rowcount or 0
+
+    def mark_expired(self, timer_id: str, fired_at: datetime) -> bool:
+        stmt = (
+            update(Timer)
+            .where(Timer.id == timer_id)
+            .where(Timer.status.in_(self.ACTIVE))
+            .values(status="expired", fired_at=fired_at, updated_at=fired_at)
+        )
+        return (self.session.execute(stmt).rowcount or 0) == 1
+
+    def mark_consumed(self, timer_id: str, consumed_at: datetime) -> bool:
+        stmt = (
+            update(Timer)
+            .where(Timer.id == timer_id)
+            .where(Timer.status == "expired")
+            .values(status="consumed", updated_at=consumed_at)
+        )
+        return (self.session.execute(stmt).rowcount or 0) == 1
+
+
+class InflightTurnRepo:
