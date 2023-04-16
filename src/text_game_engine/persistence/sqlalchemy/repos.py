@@ -205,3 +205,27 @@ class TimerRepo:
     def attach_message(
         self,
         timer_id: str,
+        external_message_id: str,
+        external_channel_id: str | None,
+        external_thread_id: str | None,
+    ) -> bool:
+        stmt = (
+            update(Timer)
+            .where(Timer.id == timer_id)
+            .where(Timer.status.in_(self.ACTIVE))
+            .values(
+                status="scheduled_bound",
+                external_message_id=external_message_id,
+                external_channel_id=external_channel_id,
+                external_thread_id=external_thread_id,
+                updated_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            )
+        )
+        result = self.session.execute(stmt)
+        return result.rowcount == 1
+
+    def cancel_active(self, campaign_id: str, cancelled_at: datetime) -> int:
+        stmt = (
+            update(Timer)
+            .where(Timer.campaign_id == campaign_id)
+            .where(Timer.status.in_(self.ACTIVE))
