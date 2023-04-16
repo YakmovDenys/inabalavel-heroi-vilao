@@ -181,3 +181,27 @@ class TimerRepo:
         return self.session.execute(stmt).scalar_one_or_none()
 
     def schedule(
+        self,
+        campaign_id: str,
+        session_id: str | None,
+        due_at: datetime,
+        event_text: str,
+        interruptible: bool,
+        interrupt_action: str | None,
+    ) -> Timer:
+        row = Timer(
+            campaign_id=campaign_id,
+            session_id=session_id,
+            due_at=due_at,
+            event_text=event_text,
+            interruptible=interruptible,
+            interrupt_action=interrupt_action,
+            status="scheduled_unbound",
+        )
+        self.session.add(row)
+        self.session.flush()
+        return row
+
+    def attach_message(
+        self,
+        timer_id: str,
