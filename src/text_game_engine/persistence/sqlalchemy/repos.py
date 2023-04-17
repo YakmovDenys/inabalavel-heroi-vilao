@@ -253,3 +253,27 @@ class TimerRepo:
 
 
 class InflightTurnRepo:
+    def __init__(self, session: Session):
+        self.session = session
+
+    def acquire_or_steal(
+        self,
+        campaign_id: str,
+        actor_id: str,
+        claim_token: str,
+        now: datetime,
+        expires_at: datetime,
+    ) -> bool:
+        try:
+            with self.session.begin_nested():
+                row = InflightTurn(
+                    campaign_id=campaign_id,
+                    actor_id=actor_id,
+                    claim_token=claim_token,
+                    claimed_at=now,
+                    heartbeat_at=now,
+                    expires_at=expires_at,
+                )
+                self.session.add(row)
+                self.session.flush()
+                return True
