@@ -277,3 +277,28 @@ class InflightTurnRepo:
                 self.session.add(row)
                 self.session.flush()
                 return True
+        except IntegrityError as exc:
+            message = str(exc).lower()
+            if (
+                "uq_tge_inflight_campaign_actor" in message
+                or "tge_inflight_turns.campaign_id, tge_inflight_turns.actor_id" in message
+            ):
+                pass
+            else:
+                raise
+
+        stmt = (
+            update(InflightTurn)
+            .where(InflightTurn.campaign_id == campaign_id)
+            .where(InflightTurn.actor_id == actor_id)
+            .where(InflightTurn.expires_at < now)
+            .values(
+                claim_token=claim_token,
+                claimed_at=now,
+                heartbeat_at=now,
+                expires_at=expires_at,
+            )
+        )
+        return (self.session.execute(stmt).rowcount or 0) == 1
+
+    def validate_token(
