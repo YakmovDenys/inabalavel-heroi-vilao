@@ -302,3 +302,27 @@ class InflightTurnRepo:
         return (self.session.execute(stmt).rowcount or 0) == 1
 
     def validate_token(
+        self,
+        campaign_id: str,
+        actor_id: str,
+        claim_token: str,
+        now: datetime,
+    ) -> bool:
+        stmt = (
+            select(InflightTurn)
+            .where(InflightTurn.campaign_id == campaign_id)
+            .where(InflightTurn.actor_id == actor_id)
+            .where(InflightTurn.claim_token == claim_token)
+            .limit(1)
+        )
+        row = self.session.execute(stmt).scalar_one_or_none()
+        if row is None:
+            return False
+        return row.expires_at >= now
+
+    def heartbeat(
+        self,
+        campaign_id: str,
+        actor_id: str,
+        claim_token: str,
+        now: datetime,
