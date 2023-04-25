@@ -20,3 +20,10 @@ class SQLAlchemyUnitOfWork:
 
     def __enter__(self) -> "SQLAlchemyUnitOfWork":
         self.session = self._session_factory()
+        self.campaigns = CampaignRepo(self.session)
+        self.players = PlayerRepo(self.session)
+        self.turns = TurnRepo(self.session)
+        self.snapshots = SnapshotRepo(self.session)
+        self.timers = TimerRepo(self.session)
+        self.inflight = InflightTurnRepo(self.session)
+        self.outbox = OutboxRepo(self.session)
