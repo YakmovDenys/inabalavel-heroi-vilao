@@ -27,3 +27,9 @@ class SQLAlchemyUnitOfWork:
         self.timers = TimerRepo(self.session)
         self.inflight = InflightTurnRepo(self.session)
         self.outbox = OutboxRepo(self.session)
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self.session is None:
+            return
+        if exc_type is not None:
