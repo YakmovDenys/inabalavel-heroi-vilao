@@ -9,3 +9,6 @@ PYTHONPATH=src python examples/attachment_processing.py
 ```
 
 Files:
+
+- `minimal_engine_turn.py`: direct `GameEngine` turn resolution with persisted state inspection.
+- `game_emulator_session.py`: standalone `GameEmulator` flow (`play_action` + inventory-decorated narration).
