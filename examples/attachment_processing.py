@@ -15,3 +15,14 @@ class InMemoryAttachment:
         self._data = data
         self.size = len(data)
 
+    async def read(self) -> bytes:
+        return self._data
+
+
+class StubCompletion:
+    async def complete(
+        self,
+        system_prompt: str,
+        prompt: str,
+        *,
+        max_tokens: int,
