@@ -36,3 +36,14 @@ class StubCompletion:
 
 async def main() -> None:
     raw_text = (
+        "Captain Mirel reaches the frost gate at dawn.\n\n"
+        "The scouts report that the river crossing is blocked by ice and broken carts.\n\n"
+        "A courier arrives with a warning that the city gate closes on Day 4.\n\n"
+        "The group debates whether to risk the bridge or take the forest road."
+    )
+    attachment = InMemoryAttachment("chronicle.txt", raw_text.encode("utf-8"))
+
+    extracted = await extract_attachment_text([attachment])
+    if extracted is None:
+        print("No text extracted.")
+        return
