@@ -47,3 +47,13 @@ async def main() -> None:
     if extracted is None:
         print("No text extracted.")
         return
+    if extracted.startswith("ERROR:"):
+        print(extracted)
+        return
+
+    processor = AttachmentTextProcessor(
+        completion=StubCompletion(),
+        token_count=lambda text: max(1, len(text.split())),
+        config=AttachmentProcessingConfig(
+            attachment_chunk_tokens=6,
+            attachment_model_ctx_tokens=30,
