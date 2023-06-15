@@ -20,3 +20,15 @@ class StoryLLM:
             return LLMTurnOutput(
                 narration="The bronze door groans open, revealing a lantern-lit stair.",
                 player_state_update={
+                    "room_title": "Service Stairwell",
+                    "room_summary": "A narrow stairwell descending into the keep.",
+                    "location": "service stairwell",
+                    "exits": ["downstairs", "back to hallway"],
+                },
+                state_update={"last_discovery": "service stairwell"},
+                summary_update="A hidden stairwell was discovered behind the bronze door.",
+                xp_awarded=3,
+                scene_image_prompt=(
+                    "A lantern-lit medieval stone stairwell behind an opened bronze door, "
+                    "dust in the air, narrow steps descending into shadow."
+                ),
