@@ -45,3 +45,16 @@ class StoryLLM:
             summary_update="The party reached a hallway with a sealed bronze door.",
             xp_awarded=1,
         )
+
+
+def build_runtime():
+    engine = build_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    session_factory = build_session_factory(engine)
+
+    def uow_factory():
+        return SQLAlchemyUnitOfWork(session_factory)
+
+    game_engine = GameEngine(uow_factory=uow_factory, llm=StoryLLM())
+    emulator = GameEmulator(game_engine=game_engine, session_factory=session_factory)
+    return emulator
