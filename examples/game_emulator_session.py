@@ -32,3 +32,16 @@ class StoryLLM:
                     "A lantern-lit medieval stone stairwell behind an opened bronze door, "
                     "dust in the air, narrow steps descending into shadow."
                 ),
+            )
+        return LLMTurnOutput(
+            narration="You stand in a marble hallway lined with bronze reliefs.",
+            player_state_update={
+                "room_title": "Marble Hallway",
+                "room_summary": "A cold hall with a sealed bronze door.",
+                "location": "marble hallway",
+                "exits": ["inspect bronze door", "return to courtyard"],
+            },
+            state_update={"current_location": "marble hallway"},
+            summary_update="The party reached a hallway with a sealed bronze door.",
+            xp_awarded=1,
+        )
