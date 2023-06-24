@@ -22,3 +22,17 @@ class DemoLLM:
             narration=f"You scout the old road. The story advances to Day {current_day + 1}.",
             state_update={
                 "game_time": {
+                    "day": current_day + 1,
+                    "hour": 18,
+                    "period": "Evening",
+                    "date_label": f"Day {current_day + 1}, Evening",
+                },
+                "calendar_update": {
+                    "add": [
+                        {
+                            "name": "City gate closes",
+                            "time_remaining": 2,
+                            "time_unit": "days",
+                            "description": "After this day, entry requires forged papers.",
+                        }
+                    ]
