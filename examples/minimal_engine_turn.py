@@ -8,3 +8,17 @@ from text_game_engine.core.types import LLMTurnOutput, ResolveTurnInput
 from text_game_engine.persistence.sqlalchemy import (
     SQLAlchemyUnitOfWork,
     build_engine,
+    build_session_factory,
+    create_schema,
+)
+from text_game_engine.persistence.sqlalchemy.models import Actor, Campaign
+
+
+class DemoLLM:
+    async def complete_turn(self, context):
+        game_time = context.campaign_state.get("game_time", {})
+        current_day = int(game_time.get("day", 1))
+        return LLMTurnOutput(
+            narration=f"You scout the old road. The story advances to Day {current_day + 1}.",
+            state_update={
+                "game_time": {
