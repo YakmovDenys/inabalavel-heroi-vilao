@@ -58,3 +58,15 @@ def build_runtime():
     game_engine = GameEngine(uow_factory=uow_factory, llm=StoryLLM())
     emulator = GameEmulator(game_engine=game_engine, session_factory=session_factory)
     return emulator
+
+
+async def main() -> None:
+    emulator = build_runtime()
+
+    actor = emulator.get_or_create_actor("actor-1", display_name="Player One")
+    campaign = emulator.get_or_create_campaign(
+        namespace="demo",
+        name="castle-run",
+        created_by_actor_id=actor.id,
+    )
+    emulator.get_or_create_player(campaign.id, actor.id)
