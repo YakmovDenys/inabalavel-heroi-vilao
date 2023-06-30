@@ -36,3 +36,17 @@ class DemoLLM:
                             "description": "After this day, entry requires forged papers.",
                         }
                     ]
+                },
+            },
+            summary_update="The party moved closer to the city and noted an upcoming gate deadline.",
+            xp_awarded=2,
+            player_state_update={"location": "old road"},
+        )
+
+
+def make_uow_factory():
+    engine = build_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    session_factory = build_session_factory(engine)
+
+    with session_factory() as session:
