@@ -50,3 +50,17 @@ def make_uow_factory():
     session_factory = build_session_factory(engine)
 
     with session_factory() as session:
+        actor = Actor(id="actor-1", display_name="Player One", kind="human", metadata_json="{}")
+        campaign = Campaign(
+            id="campaign-1",
+            namespace="demo",
+            name="city-escape",
+            name_normalized="city-escape",
+            created_by_actor_id=actor.id,
+            summary="",
+            state_json=json.dumps(
+                {
+                    "game_time": {"day": 1, "hour": 8, "period": "Morning", "date_label": "Day 1, Morning"},
+                    "calendar": [],
+                }
+            ),
