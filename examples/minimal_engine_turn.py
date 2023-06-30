@@ -64,3 +64,17 @@ def make_uow_factory():
                     "calendar": [],
                 }
             ),
+            characters_json="{}",
+            row_version=1,
+        )
+        session.add(actor)
+        session.add(campaign)
+        session.commit()
+
+    def _uow_factory():
+        return SQLAlchemyUnitOfWork(session_factory)
+
+    return _uow_factory, session_factory
+
+
+async def main() -> None:
