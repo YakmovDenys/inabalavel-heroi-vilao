@@ -62,3 +62,19 @@ CREATE TABLE tge_players (
   state_json TEXT NOT NULL DEFAULT '{}',
   last_active_at TIMESTAMP,
   created_at TIMESTAMP NOT NULL,
+  updated_at TIMESTAMP NOT NULL,
+  CONSTRAINT uq_tge_player_campaign_actor UNIQUE(campaign_id, actor_id)
+);
+
+CREATE TABLE tge_turns (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  campaign_id TEXT NOT NULL REFERENCES tge_campaigns(id),
+  session_id TEXT REFERENCES tge_sessions(id),
+  actor_id TEXT REFERENCES tge_actors(id),
+  kind TEXT NOT NULL,
+  content TEXT NOT NULL,
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  external_message_id TEXT,
+  external_user_message_id TEXT,
+  created_at TIMESTAMP NOT NULL
+);
