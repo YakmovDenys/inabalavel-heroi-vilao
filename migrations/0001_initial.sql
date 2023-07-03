@@ -46,3 +46,19 @@ CREATE TABLE tge_actor_external_refs (
   provider TEXT NOT NULL,
   external_id TEXT NOT NULL,
   metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TIMESTAMP NOT NULL,
+  updated_at TIMESTAMP NOT NULL,
+  CONSTRAINT uq_tge_actor_external_ref_provider_external UNIQUE(provider, external_id),
+  CONSTRAINT uq_tge_actor_external_ref_actor_provider_external UNIQUE(actor_id, provider, external_id)
+);
+
+CREATE TABLE tge_players (
+  id TEXT PRIMARY KEY,
+  campaign_id TEXT NOT NULL REFERENCES tge_campaigns(id),
+  actor_id TEXT NOT NULL REFERENCES tge_actors(id),
+  level INTEGER NOT NULL DEFAULT 1,
+  xp INTEGER NOT NULL DEFAULT 0,
+  attributes_json TEXT NOT NULL DEFAULT '{}',
+  state_json TEXT NOT NULL DEFAULT '{}',
+  last_active_at TIMESTAMP,
+  created_at TIMESTAMP NOT NULL,
