@@ -78,3 +78,19 @@ CREATE TABLE tge_turns (
   external_user_message_id TEXT,
   created_at TIMESTAMP NOT NULL
 );
+CREATE INDEX ix_tge_turn_campaign_id_desc ON tge_turns(campaign_id, id DESC);
+CREATE INDEX ix_tge_turn_campaign_external_msg ON tge_turns(campaign_id, external_message_id);
+
+CREATE TABLE tge_snapshots (
+  id TEXT PRIMARY KEY,
+  turn_id INTEGER NOT NULL UNIQUE REFERENCES tge_turns(id),
+  campaign_id TEXT NOT NULL REFERENCES tge_campaigns(id),
+  campaign_state_json TEXT NOT NULL,
+  campaign_characters_json TEXT NOT NULL,
+  campaign_summary TEXT NOT NULL,
+  campaign_last_narration TEXT,
+  players_json TEXT NOT NULL,
+  created_at TIMESTAMP NOT NULL
+);
+CREATE INDEX ix_tge_snapshot_campaign_turn ON tge_snapshots(campaign_id, turn_id DESC);
+
