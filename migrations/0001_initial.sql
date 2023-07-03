@@ -31,3 +31,18 @@ CREATE TABLE tge_sessions (
   campaign_id TEXT NOT NULL REFERENCES tge_campaigns(id),
   surface TEXT NOT NULL,
   surface_key TEXT NOT NULL UNIQUE,
+  surface_guild_id TEXT,
+  surface_channel_id TEXT,
+  surface_thread_id TEXT,
+  enabled BOOLEAN NOT NULL DEFAULT 1,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TIMESTAMP NOT NULL,
+  updated_at TIMESTAMP NOT NULL
+);
+
+CREATE TABLE tge_actor_external_refs (
+  id TEXT PRIMARY KEY,
+  actor_id TEXT NOT NULL REFERENCES tge_actors(id),
+  provider TEXT NOT NULL,
+  external_id TEXT NOT NULL,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
