@@ -109,3 +109,19 @@ CREATE TABLE tge_timers (
   external_channel_id TEXT,
   external_thread_id TEXT,
   meta_json TEXT NOT NULL DEFAULT '{}',
+  created_at TIMESTAMP NOT NULL,
+  updated_at TIMESTAMP NOT NULL,
+  CONSTRAINT ck_tge_timers_timer_status_valid CHECK(status IN ('scheduled_unbound','scheduled_bound','cancelled','expired','consumed'))
+);
+CREATE INDEX ix_tge_timer_campaign_status_due ON tge_timers(campaign_id, status, due_at);
+CREATE UNIQUE INDEX uq_tge_timer_one_active_per_campaign
+ON tge_timers(campaign_id)
+WHERE status IN ('scheduled_unbound','scheduled_bound');
+
+CREATE TABLE tge_inflight_turns (
+  id TEXT PRIMARY KEY,
+  campaign_id TEXT NOT NULL REFERENCES tge_campaigns(id),
+  actor_id TEXT NOT NULL REFERENCES tge_actors(id),
+  claim_token TEXT NOT NULL,
+  claimed_at TIMESTAMP NOT NULL,
+  heartbeat_at TIMESTAMP NOT NULL,
