@@ -94,3 +94,18 @@ CREATE TABLE tge_snapshots (
 );
 CREATE INDEX ix_tge_snapshot_campaign_turn ON tge_snapshots(campaign_id, turn_id DESC);
 
+CREATE TABLE tge_timers (
+  id TEXT PRIMARY KEY,
+  campaign_id TEXT NOT NULL REFERENCES tge_campaigns(id),
+  session_id TEXT REFERENCES tge_sessions(id),
+  status TEXT NOT NULL,
+  event_text TEXT NOT NULL,
+  interruptible BOOLEAN NOT NULL DEFAULT 1,
+  interrupt_action TEXT,
+  due_at TIMESTAMP NOT NULL,
+  fired_at TIMESTAMP,
+  cancelled_at TIMESTAMP,
+  external_message_id TEXT,
+  external_channel_id TEXT,
+  external_thread_id TEXT,
+  meta_json TEXT NOT NULL DEFAULT '{}',
