@@ -125,3 +125,19 @@ CREATE TABLE tge_inflight_turns (
   claim_token TEXT NOT NULL,
   claimed_at TIMESTAMP NOT NULL,
   heartbeat_at TIMESTAMP NOT NULL,
+  expires_at TIMESTAMP NOT NULL,
+  CONSTRAINT uq_tge_inflight_campaign_actor UNIQUE(campaign_id, actor_id)
+);
+CREATE INDEX ix_tge_inflight_expiry ON tge_inflight_turns(expires_at);
+
+CREATE TABLE tge_media_refs (
+  id TEXT PRIMARY KEY,
+  campaign_id TEXT NOT NULL REFERENCES tge_campaigns(id),
+  player_id TEXT REFERENCES tge_players(id),
+  ref_type TEXT NOT NULL,
+  room_key TEXT,
+  url TEXT NOT NULL,
+  prompt TEXT,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  created_at TIMESTAMP NOT NULL,
+  updated_at TIMESTAMP NOT NULL
