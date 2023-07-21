@@ -31,3 +31,15 @@ def infer_speech_style(entry: dict) -> str:
         return (
             "Uses short, sharp sentences with dry sarcasm. Prefers concrete complaints over abstract emotion. "
             "Avoids earnest sentiment unless trust is clearly established."
+        )
+    if "warm" in personality or "kind" in personality:
+        return (
+            "Uses calm, supportive phrasing with medium-length sentences. "
+            "Names practical details before emotional interpretation. Avoids dramatic exaggeration."
+        )
+    return DEFAULT_SPEECH_STYLE
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Backfill missing speech_style fields in campaign character rosters.")
+    parser.add_argument(
