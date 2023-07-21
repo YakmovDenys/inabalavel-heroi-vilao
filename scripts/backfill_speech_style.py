@@ -19,3 +19,15 @@ DEFAULT_SPEECH_STYLE = (
     "Asks direct questions only when needed and responds with clear intent."
 )
 
+
+def infer_speech_style(entry: dict) -> str:
+    personality = " ".join(str(entry.get("personality") or "").strip().lower().split())
+    if "formal" in personality or "professional" in personality:
+        return (
+            "Speaks in measured, professional sentences. Chooses precise words and avoids slang. "
+            "Keeps emotional language restrained unless directly provoked."
+        )
+    if "sarcastic" in personality or "cynical" in personality:
+        return (
+            "Uses short, sharp sentences with dry sarcasm. Prefers concrete complaints over abstract emotion. "
+            "Avoids earnest sentiment unless trust is clearly established."
