@@ -43,3 +43,15 @@ def infer_speech_style(entry: dict) -> str:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Backfill missing speech_style fields in campaign character rosters.")
     parser.add_argument(
+        "--database-url",
+        default=os.environ.get("TGE_DATABASE_URL", "sqlite:///./text_game_engine.db"),
+        help="SQLAlchemy database URL (default: env TGE_DATABASE_URL or sqlite:///./text_game_engine.db)",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    engine = build_engine(args.database_url)
+    create_schema(engine)
+    session_factory = build_session_factory(engine)
