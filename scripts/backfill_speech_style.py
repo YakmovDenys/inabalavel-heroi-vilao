@@ -67,3 +67,15 @@ def main() -> None:
             try:
                 characters = json.loads(campaign.characters_json or "{}")
             except Exception:
+                continue
+            if not isinstance(characters, dict):
+                continue
+            changed = False
+            for _slug, entry in characters.items():
+                if not isinstance(entry, dict):
+                    continue
+                existing = str(entry.get("speech_style") or "").strip()
+                if existing:
+                    continue
+                style = infer_speech_style(entry)
+                style = re.sub(r"\s+", " ", style).strip()
