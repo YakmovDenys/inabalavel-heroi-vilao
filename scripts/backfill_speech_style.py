@@ -55,3 +55,15 @@ def main() -> None:
     engine = build_engine(args.database_url)
     create_schema(engine)
     session_factory = build_session_factory(engine)
+
+    campaigns_scanned = 0
+    campaigns_changed = 0
+    characters_changed = 0
+
+    with session_factory() as session:
+        campaigns = session.query(Campaign).order_by(Campaign.id.asc()).all()
+        for campaign in campaigns:
+            campaigns_scanned += 1
+            try:
+                characters = json.loads(campaign.characters_json or "{}")
+            except Exception:
