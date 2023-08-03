@@ -17,3 +17,11 @@ def session_factory():
     sf = build_session_factory(engine)
     with sf() as session:
         session.execute(text("PRAGMA foreign_keys=ON"))
+        session.commit()
+    return sf
+
+
+@pytest.fixture()
+def uow_factory(session_factory):
+    def _factory():
+        return SQLAlchemyUnitOfWork(session_factory)
