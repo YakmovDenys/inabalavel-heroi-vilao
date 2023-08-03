@@ -10,3 +10,10 @@ from text_game_engine.persistence.sqlalchemy.models import Actor, Campaign
 from text_game_engine.persistence.sqlalchemy.uow import SQLAlchemyUnitOfWork
 
 
+@pytest.fixture()
+def session_factory():
+    engine = build_engine("sqlite+pysqlite:///:memory:")
+    create_schema(engine)
+    sf = build_session_factory(engine)
+    with sf() as session:
+        session.execute(text("PRAGMA foreign_keys=ON"))
