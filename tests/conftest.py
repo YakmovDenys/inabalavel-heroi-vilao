@@ -25,3 +25,10 @@ def session_factory():
 def uow_factory(session_factory):
     def _factory():
         return SQLAlchemyUnitOfWork(session_factory)
+
+    return _factory
+
+
+@pytest.fixture()
+def seed_campaign_and_actor(session_factory):
+    with session_factory() as session:
