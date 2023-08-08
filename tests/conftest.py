@@ -32,3 +32,10 @@ def uow_factory(session_factory):
 @pytest.fixture()
 def seed_campaign_and_actor(session_factory):
     with session_factory() as session:
+        actor = Actor(id="actor-1", display_name="Tester", kind="human", metadata_json="{}")
+        campaign = Campaign(
+            id="campaign-1",
+            namespace="default",
+            name="main",
+            name_normalized="main",
+            created_by_actor_id=actor.id,
