@@ -66,3 +66,23 @@ class TestAddEdge:
         assert len(graph["edges"]) == 1
 
     def test_merges_missing_direction(self):
+        graph = {"rooms": {}, "edges": []}
+        add_edge(graph, "a", "b")
+        add_edge(graph, "a", "b", direction="north")
+        assert graph["edges"][0]["direction"] == "north"
+
+
+class TestAutoLayout:
+    def test_single_room(self):
+        graph = {
+            "rooms": {"lobby": {"label": "Lobby", "width": 17, "height": 5,
+                                "x": None, "y": None, "positioned": False,
+                                "first_seen_turn": 0}},
+            "edges": [],
+        }
+        auto_layout(graph)
+        assert graph["rooms"]["lobby"]["positioned"] is True
+        assert graph["rooms"]["lobby"]["x"] == 0
+        assert graph["rooms"]["lobby"]["y"] == 0
+
+    def test_two_rooms_with_direction(self):
