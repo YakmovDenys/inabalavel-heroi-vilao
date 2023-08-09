@@ -45,3 +45,24 @@ class TestEnsureRoom:
 
     def test_updates_slug_label(self):
         graph = {"rooms": {"lobby": {"label": "lobby"}}, "edges": []}
+        ensure_room(graph, "lobby", label="Hotel Lobby")
+        assert graph["rooms"]["lobby"]["label"] == "Hotel Lobby"
+
+
+class TestAddEdge:
+    def test_adds_new_edge(self):
+        graph = {"rooms": {}, "edges": []}
+        added = add_edge(graph, "a", "b", direction="east", door_type="open")
+        assert added is True
+        assert len(graph["edges"]) == 1
+        assert graph["edges"][0]["from"] == "a"
+        assert graph["edges"][0]["direction"] == "east"
+
+    def test_deduplicates(self):
+        graph = {"rooms": {}, "edges": []}
+        add_edge(graph, "a", "b", direction="east")
+        added = add_edge(graph, "b", "a", direction="west")
+        assert added is False
+        assert len(graph["edges"]) == 1
+
+    def test_merges_missing_direction(self):
