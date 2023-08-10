@@ -86,3 +86,24 @@ class TestAutoLayout:
         assert graph["rooms"]["lobby"]["y"] == 0
 
     def test_two_rooms_with_direction(self):
+        graph = {
+            "rooms": {
+                "lobby": {"label": "Lobby", "width": 17, "height": 5,
+                          "x": None, "y": None, "positioned": False,
+                          "first_seen_turn": 0},
+                "kitchen": {"label": "Kitchen", "width": 17, "height": 5,
+                            "x": None, "y": None, "positioned": False,
+                            "first_seen_turn": 1},
+            },
+            "edges": [{"from": "lobby", "to": "kitchen", "direction": "east",
+                       "door_type": None, "bidirectional": True}],
+        }
+        auto_layout(graph)
+        assert graph["rooms"]["lobby"]["x"] == 0
+        assert graph["rooms"]["lobby"]["y"] == 0
+        assert graph["rooms"]["kitchen"]["x"] == 1
+        assert graph["rooms"]["kitchen"]["y"] == 0
+
+    def test_does_not_move_positioned_rooms(self):
+        graph = {
+            "rooms": {
