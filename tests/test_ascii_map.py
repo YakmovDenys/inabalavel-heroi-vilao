@@ -127,3 +127,24 @@ class TestAutoLayout:
         graph = {
             "rooms": {
                 "a": {"label": "A", "width": 17, "height": 5,
+                      "x": None, "y": None, "positioned": False,
+                      "first_seen_turn": 0},
+                "b": {"label": "B", "width": 17, "height": 5,
+                      "x": None, "y": None, "positioned": False,
+                      "first_seen_turn": 1},
+                "c": {"label": "C", "width": 17, "height": 5,
+                      "x": None, "y": None, "positioned": False,
+                      "first_seen_turn": 2},
+            },
+            "edges": [
+                {"from": "a", "to": "b", "direction": "east",
+                 "door_type": None, "bidirectional": True},
+                {"from": "b", "to": "c", "direction": "south",
+                 "door_type": None, "bidirectional": True},
+            ],
+        }
+        auto_layout(graph)
+        assert graph["rooms"]["a"]["positioned"] is True
+        assert graph["rooms"]["b"]["positioned"] is True
+        assert graph["rooms"]["c"]["positioned"] is True
+        # a at 0,0; b at 1,0; c at 1,1
