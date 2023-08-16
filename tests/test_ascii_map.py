@@ -107,3 +107,23 @@ class TestAutoLayout:
     def test_does_not_move_positioned_rooms(self):
         graph = {
             "rooms": {
+                "lobby": {"label": "Lobby", "width": 17, "height": 5,
+                          "x": 5, "y": 5, "positioned": True,
+                          "first_seen_turn": 0},
+                "kitchen": {"label": "Kitchen", "width": 17, "height": 5,
+                            "x": None, "y": None, "positioned": False,
+                            "first_seen_turn": 1},
+            },
+            "edges": [{"from": "lobby", "to": "kitchen", "direction": "south",
+                       "door_type": None, "bidirectional": True}],
+        }
+        auto_layout(graph)
+        assert graph["rooms"]["lobby"]["x"] == 5
+        assert graph["rooms"]["lobby"]["y"] == 5
+        assert graph["rooms"]["kitchen"]["x"] == 5
+        assert graph["rooms"]["kitchen"]["y"] == 6
+
+    def test_three_rooms_chain(self):
+        graph = {
+            "rooms": {
+                "a": {"label": "A", "width": 17, "height": 5,
