@@ -148,3 +148,23 @@ class TestAutoLayout:
         assert graph["rooms"]["b"]["positioned"] is True
         assert graph["rooms"]["c"]["positioned"] is True
         # a at 0,0; b at 1,0; c at 1,1
+        assert graph["rooms"]["a"]["x"] == 0
+        assert graph["rooms"]["b"]["x"] == 1
+        assert graph["rooms"]["c"]["y"] == 1
+
+
+class TestUpdateRoomMapGraph:
+    def test_creates_graph_from_structured_exits(self):
+        campaign_state = {}
+        player_state = {
+            "location": "lobby",
+            "room_title": "Hotel Lobby",
+            "exits": [
+                {"name": "Kitchen", "location": "kitchen", "direction": "north"},
+                {"name": "Garden", "location": "garden", "direction": "east", "door": "archway"},
+            ],
+        }
+        graph = update_room_map_graph(campaign_state, player_state)
+        assert "lobby" in graph["rooms"]
+        assert "kitchen" in graph["rooms"]
+        assert "garden" in graph["rooms"]
