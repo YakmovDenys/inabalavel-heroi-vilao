@@ -168,3 +168,24 @@ class TestUpdateRoomMapGraph:
         assert "lobby" in graph["rooms"]
         assert "kitchen" in graph["rooms"]
         assert "garden" in graph["rooms"]
+        assert len(graph["edges"]) == 2
+        # All rooms should be positioned
+        for r in graph["rooms"].values():
+            assert r["positioned"] is True
+
+    def test_ignores_plain_string_exits_without_known_locations(self):
+        campaign_state = {}
+        player_state = {
+            "location": "lobby",
+            "room_title": "Lobby",
+            "exits": ["some vague hallway", "a dark passage"],
+        }
+        graph = update_room_map_graph(campaign_state, player_state)
+        assert len(graph["rooms"]) == 1
+        assert len(graph["edges"]) == 0
+
+    def test_matches_plain_string_exits_against_known_locations(self):
+        campaign_state = {
+            "_location_cards": {
+                "kitchen": {"name": "Kitchen"},
+                "garden": {"name": "Garden Terrace"},
