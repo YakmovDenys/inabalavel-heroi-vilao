@@ -189,3 +189,23 @@ class TestUpdateRoomMapGraph:
             "_location_cards": {
                 "kitchen": {"name": "Kitchen"},
                 "garden": {"name": "Garden Terrace"},
+            }
+        }
+        player_state = {
+            "location": "lobby",
+            "room_title": "Lobby",
+            "exits": ["Kitchen", "unknown exit"],
+        }
+        graph = update_room_map_graph(
+            campaign_state, player_state,
+            known_locations=campaign_state["_location_cards"],
+        )
+        assert "kitchen" in graph["rooms"]
+        assert len(graph["edges"]) == 1
+
+    def test_incremental_building(self):
+        campaign_state = {}
+        # Turn 1: player in lobby
+        player_state = {
+            "location": "lobby",
+            "room_title": "Lobby",
