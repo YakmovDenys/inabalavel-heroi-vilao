@@ -230,3 +230,24 @@ class TestUpdateRoomMapGraph:
         campaign_state = {}
         player_state = {
             "location": "lobby",
+            "room_title": "Lobby",
+            "exits": [{"name": "Lobby", "location": "lobby", "direction": "n"}],
+        }
+        graph = update_room_map_graph(campaign_state, player_state)
+        assert len(graph["edges"]) == 0
+
+
+class TestRenderAsciiMap:
+    def _simple_graph(self):
+        graph = {
+            "rooms": {
+                "lobby": {"label": "Hotel Lobby", "width": 17, "height": 5,
+                          "x": 0, "y": 0, "positioned": True, "first_seen_turn": 0},
+                "kitchen": {"label": "Kitchen", "width": 17, "height": 5,
+                            "x": 1, "y": 0, "positioned": True, "first_seen_turn": 1},
+            },
+            "edges": [
+                {"from": "lobby", "to": "kitchen", "direction": "east",
+                 "door_type": "open", "bidirectional": True},
+            ],
+            "layout_version": 1,
