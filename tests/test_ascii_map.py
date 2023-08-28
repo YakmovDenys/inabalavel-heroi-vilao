@@ -209,3 +209,24 @@ class TestUpdateRoomMapGraph:
         player_state = {
             "location": "lobby",
             "room_title": "Lobby",
+            "exits": [{"name": "Kitchen", "location": "kitchen", "direction": "n"}],
+        }
+        update_room_map_graph(campaign_state, player_state, turn_number=1)
+
+        # Turn 2: player moves to kitchen
+        player_state = {
+            "location": "kitchen",
+            "room_title": "Kitchen",
+            "exits": [
+                {"name": "Lobby", "location": "lobby", "direction": "s"},
+                {"name": "Pantry", "location": "pantry", "direction": "e"},
+            ],
+        }
+        graph = update_room_map_graph(campaign_state, player_state, turn_number=2)
+        assert len(graph["rooms"]) == 3
+        assert len(graph["edges"]) == 2  # lobby-kitchen deduplicated
+
+    def test_does_not_create_self_loops(self):
+        campaign_state = {}
+        player_state = {
+            "location": "lobby",
