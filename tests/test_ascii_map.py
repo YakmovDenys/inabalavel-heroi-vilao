@@ -251,3 +251,23 @@ class TestRenderAsciiMap:
                  "door_type": "open", "bidirectional": True},
             ],
             "layout_version": 1,
+        }
+        return graph
+
+    def test_renders_rooms(self):
+        graph = self._simple_graph()
+        result = render_ascii_map(graph, "lobby")
+        assert "Hotel Lobby" in result
+        assert "Kitchen" in result
+        assert "@" in result
+        assert "Legend:" in result
+
+    def test_player_marker_in_correct_room(self):
+        graph = self._simple_graph()
+        result = render_ascii_map(graph, "lobby")
+        lines = result.split("\n")
+        # Find the line with @ — it should be in the left room (lobby)
+        for line in lines:
+            if "@" in line and "Legend" not in line:
+                # @ should appear before Kitchen's box starts
+                at_pos = line.index("@")
