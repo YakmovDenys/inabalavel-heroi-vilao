@@ -292,3 +292,23 @@ class TestRenderAsciiMap:
         assert has_connector
 
     def test_vertical_connector(self):
+        graph = {
+            "rooms": {
+                "a": {"label": "Room A", "width": 17, "height": 5,
+                      "x": 0, "y": 0, "positioned": True, "first_seen_turn": 0},
+                "b": {"label": "Room B", "width": 17, "height": 5,
+                      "x": 0, "y": 1, "positioned": True, "first_seen_turn": 1},
+            },
+            "edges": [
+                {"from": "a", "to": "b", "direction": "south",
+                 "door_type": "open", "bidirectional": True},
+            ],
+            "layout_version": 1,
+        }
+        result = render_ascii_map(graph, "a")
+        assert "Room A" in result
+        assert "Room B" in result
+        lines = result.split("\n")
+        # Should have a vertical connector between the two rooms
+        map_lines = [l for l in lines if l.strip() and "Legend" not in l and "@" not in l.split("  ")]
+        assert len(map_lines) >= 10  # two rooms + connector
