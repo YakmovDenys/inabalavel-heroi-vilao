@@ -271,3 +271,24 @@ class TestRenderAsciiMap:
             if "@" in line and "Legend" not in line:
                 # @ should appear before Kitchen's box starts
                 at_pos = line.index("@")
+                assert at_pos < 17  # within first room box
+
+    def test_other_player_markers(self):
+        graph = self._simple_graph()
+        others = [
+            {"marker": "A", "character_name": "Bob",
+             "location_key": "kitchen", "location_display": "Kitchen"},
+        ]
+        result = render_ascii_map(graph, "lobby", other_players=others)
+        assert "A" in result
+        assert "A Bob - Kitchen" in result
+
+    def test_connector_between_rooms(self):
+        graph = self._simple_graph()
+        result = render_ascii_map(graph, "lobby")
+        lines = result.split("\n")
+        # There should be a horizontal connector between the two rooms
+        has_connector = any("-" * 3 in line for line in lines[:5])
+        assert has_connector
+
+    def test_vertical_connector(self):
