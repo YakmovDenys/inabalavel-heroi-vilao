@@ -312,3 +312,24 @@ class TestRenderAsciiMap:
         # Should have a vertical connector between the two rooms
         map_lines = [l for l in lines if l.strip() and "Legend" not in l and "@" not in l.split("  ")]
         assert len(map_lines) >= 10  # two rooms + connector
+
+
+class TestBuildingClusters:
+    def _vana_kalamaja_graph(self):
+        """Build the real-world Vana-Kalamaja apartment graph."""
+        rooms = {
+            "vana-kalamaja-apartment": {
+                "label": "Vana-Kalamaja Apartment", "width": 17, "height": 5,
+                "x": 0, "y": 0, "positioned": True, "first_seen_turn": 0,
+            },
+            "vana-kalamaja-exterior": {
+                "label": "Vana-Kalamaja Exterior", "width": 17, "height": 5,
+                "x": 1, "y": 0, "positioned": True, "first_seen_turn": 1,
+            },
+            "rooftop-terrace": {
+                "label": "Rooftop Terrace", "width": 17, "height": 5,
+                "x": 2, "y": 0, "positioned": True, "first_seen_turn": 2,
+            },
+            "ground-floor-unit-vana-kalamaja": {
+                "label": "Ground Floor Unit, Vana-Kalamaja", "width": 17, "height": 5,
+                "x": 0, "y": 1, "positioned": True, "first_seen_turn": 3,
