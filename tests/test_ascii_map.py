@@ -394,3 +394,24 @@ class TestBuildingClusters:
         }
         edges = [
             {"from": "a", "to": "b", "direction": "east",
+             "door_type": None, "bidirectional": True},
+            {"from": "b", "to": "c", "direction": "east",
+             "door_type": None, "bidirectional": True},
+        ]
+        clusters = detect_building_clusters(rooms, edges)
+        assert clusters == []
+
+    def test_strip_building_name_from_labels(self):
+        assert _strip_building_name("Sitting Room, Vana-Kalamaja", "Vana-Kalamaja") == "Sitting Room"
+        assert _strip_building_name("Vana-Kalamaja Exterior", "Vana-Kalamaja") == "Exterior"
+        assert _strip_building_name("Ground Floor Unit, Vana-Kalamaja", "Vana-Kalamaja") == "Ground Floor Unit"
+        # If stripping leaves nothing, return original
+        assert _strip_building_name("Vana-Kalamaja", "Vana-Kalamaja") == "Vana-Kalamaja"
+
+    def test_render_with_building_envelope(self):
+        graph = self._vana_kalamaja_graph()
+        result = render_ascii_map(graph, "vana-kalamaja-apartment")
+        # Building envelope should be present
+        assert "╔" in result
+        assert "╗" in result
+        assert "╚" in result
