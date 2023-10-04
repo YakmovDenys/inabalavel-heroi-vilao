@@ -333,3 +333,23 @@ class TestBuildingClusters:
             "ground-floor-unit-vana-kalamaja": {
                 "label": "Ground Floor Unit, Vana-Kalamaja", "width": 17, "height": 5,
                 "x": 0, "y": 1, "positioned": True, "first_seen_turn": 3,
+            },
+            "upstairs-bathroom-vana-kalamaja": {
+                "label": "Upstairs Bathroom, Vana-Kalamaja", "width": 17, "height": 5,
+                "x": 1, "y": 1, "positioned": True, "first_seen_turn": 4,
+            },
+            "bedroom": {
+                "label": "Bedroom", "width": 17, "height": 5,
+                "x": 2, "y": 1, "positioned": True, "first_seen_turn": 5,
+            },
+            "sitting-room-vana-kalamaja": {
+                "label": "Sitting Room, Vana-Kalamaja", "width": 17, "height": 5,
+                "x": 0, "y": 2, "positioned": True, "first_seen_turn": 6,
+            },
+        }
+        edges = [
+            {"from": "vana-kalamaja-apartment", "to": "vana-kalamaja-exterior",
+             "direction": "east", "door_type": "open", "bidirectional": True},
+            {"from": "vana-kalamaja-apartment", "to": "ground-floor-unit-vana-kalamaja",
+             "direction": "south", "door_type": "door", "bidirectional": True},
+            {"from": "vana-kalamaja-exterior", "to": "upstairs-bathroom-vana-kalamaja",
