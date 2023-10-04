@@ -374,3 +374,23 @@ class TestBuildingClusters:
         # All 7 rooms should be in the cluster (5 with name + 2 absorbed)
         assert len(c["rooms"]) == 7
         assert "bedroom" in c["rooms"]
+        assert "rooftop-terrace" in c["rooms"]
+
+    def test_no_cluster_under_minimum_size(self):
+        rooms = {
+            "a": {"label": "Hotel Lobby", "width": 17, "height": 5},
+            "b": {"label": "Hotel Kitchen", "width": 17, "height": 5},
+        }
+        edges = [{"from": "a", "to": "b", "direction": "east",
+                  "door_type": None, "bidirectional": True}]
+        clusters = detect_building_clusters(rooms, edges)
+        assert clusters == []
+
+    def test_no_cluster_without_common_term(self):
+        rooms = {
+            "a": {"label": "Lobby", "width": 17, "height": 5},
+            "b": {"label": "Kitchen", "width": 17, "height": 5},
+            "c": {"label": "Garden", "width": 17, "height": 5},
+        }
+        edges = [
+            {"from": "a", "to": "b", "direction": "east",
