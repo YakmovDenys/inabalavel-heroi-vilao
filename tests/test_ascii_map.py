@@ -353,3 +353,24 @@ class TestBuildingClusters:
             {"from": "vana-kalamaja-apartment", "to": "ground-floor-unit-vana-kalamaja",
              "direction": "south", "door_type": "door", "bidirectional": True},
             {"from": "vana-kalamaja-exterior", "to": "upstairs-bathroom-vana-kalamaja",
+             "direction": "south", "door_type": "open", "bidirectional": True},
+            {"from": "ground-floor-unit-vana-kalamaja", "to": "sitting-room-vana-kalamaja",
+             "direction": "south", "door_type": "open", "bidirectional": True},
+            {"from": "upstairs-bathroom-vana-kalamaja", "to": "bedroom",
+             "direction": "east", "door_type": "door", "bidirectional": True},
+            {"from": "rooftop-terrace", "to": "vana-kalamaja-exterior",
+             "direction": "west", "door_type": "stair", "bidirectional": True},
+            {"from": "bedroom", "to": "sitting-room-vana-kalamaja",
+             "direction": "south", "door_type": "open", "bidirectional": True},
+        ]
+        return {"rooms": rooms, "edges": edges, "layout_version": 1}
+
+    def test_detects_vana_kalamaja_cluster(self):
+        graph = self._vana_kalamaja_graph()
+        clusters = detect_building_clusters(graph["rooms"], graph["edges"])
+        assert len(clusters) == 1
+        c = clusters[0]
+        assert "Vana-Kalamaja" in c["name"]
+        # All 7 rooms should be in the cluster (5 with name + 2 absorbed)
+        assert len(c["rooms"]) == 7
+        assert "bedroom" in c["rooms"]
