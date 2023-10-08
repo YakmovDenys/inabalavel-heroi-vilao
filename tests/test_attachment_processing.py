@@ -36,3 +36,17 @@ class StubCompletion:
             return "condensed summary --COMPLETED SUMMARY--"
         return f"summary of {len(prompt)} chars --COMPLETED SUMMARY--"
 
+
+def test_extract_attachment_text_happy_path_utf8():
+    async def run_test():
+        out = await extract_attachment_text([StubAttachment("notes.txt", "hello world".encode("utf-8"))])
+        assert out == "hello world"
+
+    asyncio.run(run_test())
+
+
+def test_extract_attachment_text_too_large_error_contract():
+    async def run_test():
+        cfg = AttachmentProcessingConfig(attachment_max_bytes=10)
+        out = await extract_attachment_text([StubAttachment("notes.txt", b"0123456789ab")], config=cfg)
+        assert out == "ERROR:File too large (0KB, limit 0KB)"
