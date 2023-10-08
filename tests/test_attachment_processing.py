@@ -50,3 +50,16 @@ def test_extract_attachment_text_too_large_error_contract():
         cfg = AttachmentProcessingConfig(attachment_max_bytes=10)
         out = await extract_attachment_text([StubAttachment("notes.txt", b"0123456789ab")], config=cfg)
         assert out == "ERROR:File too large (0KB, limit 0KB)"
+
+    asyncio.run(run_test())
+
+
+def test_extract_attachment_text_latin1_fallback():
+    async def run_test():
+        raw = "cafe\xe9".encode("latin-1")
+        out = await extract_attachment_text([StubAttachment("story.txt", raw)])
+        assert out == "cafe\xe9"
+
+    asyncio.run(run_test())
+
+
