@@ -23,3 +23,16 @@ class StubCompletion:
     def __init__(self):
         self.calls: list[tuple[str, str, int, float]] = []
 
+    async def complete(
+        self,
+        system_prompt: str,
+        prompt: str,
+        *,
+        max_tokens: int,
+        temperature: float,
+    ) -> str:
+        self.calls.append((system_prompt, prompt, max_tokens, temperature))
+        if "Condense this summary" in system_prompt:
+            return "condensed summary --COMPLETED SUMMARY--"
+        return f"summary of {len(prompt)} chars --COMPLETED SUMMARY--"
+
