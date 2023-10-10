@@ -77,3 +77,17 @@ def test_summarise_long_text_bypasses_completion_for_small_single_chunk():
                 attachment_max_chunks=8,
             ),
         )
+        text = "small text that fits"
+        out = await processor.summarise_long_text(text)
+        assert out == text
+        assert completion.calls == []
+
+    asyncio.run(run_test())
+
+
+def test_summarise_long_text_chunks_and_condenses_when_over_budget():
+    async def run_test():
+        completion = StubCompletion()
+        progress: list[str] = []
+        processor = AttachmentTextProcessor(
+            completion=completion,
