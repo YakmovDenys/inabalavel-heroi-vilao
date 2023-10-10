@@ -63,3 +63,17 @@ def test_extract_attachment_text_latin1_fallback():
     asyncio.run(run_test())
 
 
+def test_summarise_long_text_bypasses_completion_for_small_single_chunk():
+    async def run_test():
+        completion = StubCompletion()
+        processor = AttachmentTextProcessor(
+            completion=completion,
+            token_count=lambda text: len(text.split()),
+            config=AttachmentProcessingConfig(
+                attachment_chunk_tokens=100,
+                attachment_model_ctx_tokens=10_000,
+                attachment_prompt_overhead_tokens=0,
+                attachment_response_reserve_tokens=0,
+                attachment_max_chunks=8,
+            ),
+        )
