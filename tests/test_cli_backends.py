@@ -67,3 +67,20 @@ def test_gemini_backend_parses_json_and_wraps_system_prompt():
                 ]
             )
         )
+        assert result.text == "GEMINI-OK"
+        assert result.usage == {
+            "prompt_tokens": 10,
+            "completion_tokens": 2,
+            "total_tokens": 12,
+            "thought_tokens": 1,
+            "tool_tokens": 0,
+        }
+        command = backend.calls[0]
+        assert command[:2] == ["gemini", "-o"]
+        assert "json" in command
+        assert "-m" in command
+        assert "<system_instructions>" in command[-1]
+        assert "<user_request>" in command[-1]
+
+    asyncio.run(run_test())
+
