@@ -84,3 +84,20 @@ def test_gemini_backend_parses_json_and_wraps_system_prompt():
 
     asyncio.run(run_test())
 
+
+def test_claude_backend_uses_system_prompt_flag_and_json_result():
+    async def run_test():
+        backend = RecordingClaudeCLIBackend(
+            stdout='{"type":"result","subtype":"success","is_error":false,"result":"CLAUDE-OK","usage":{"input_tokens":20,"output_tokens":3,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}',
+            model="sonnet",
+        )
+        result = await backend.complete(
+            CompletionRequest(
+                messages=[
+                    ChatMessage(role="system", content="Be terse."),
+                    ChatMessage(role="user", content="Say ok."),
+                ]
+            )
+        )
+        assert result.text == "CLAUDE-OK"
+        assert result.usage == {
