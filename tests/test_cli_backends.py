@@ -101,3 +101,19 @@ def test_claude_backend_uses_system_prompt_flag_and_json_result():
         )
         assert result.text == "CLAUDE-OK"
         assert result.usage == {
+            "input_tokens": 20,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "output_tokens": 3,
+            "total_tokens": 23,
+        }
+        command = backend.calls[0]
+        assert "--system-prompt" in command
+        assert "--tools" in command
+        system_prompt = command[command.index("--system-prompt") + 1]
+        assert "<system_instructions>" in system_prompt
+
+    asyncio.run(run_test())
+
+
+def test_claude_backend_parses_json_array_result_events():
