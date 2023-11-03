@@ -117,3 +117,20 @@ def test_claude_backend_uses_system_prompt_flag_and_json_result():
 
 
 def test_claude_backend_parses_json_array_result_events():
+    async def run_test():
+        backend = RecordingClaudeCLIBackend(
+            stdout=(
+                '['
+                '{"type":"system","subtype":"init"},'
+                '{"type":"assistant","message":{"content":[{"type":"text","text":"CLAUDE"}]}},'
+                '{"type":"result","subtype":"success","is_error":false,'
+                '"result":"CLAUDE-ARRAY-OK",'
+                '"usage":{"input_tokens":21,"output_tokens":4,'
+                '"cache_creation_input_tokens":5,"cache_read_input_tokens":6}}'
+                ']'
+            ),
+            model="opus",
+        )
+        result = await backend.complete(
+            CompletionRequest(
+                messages=[ChatMessage(role="user", content="Say ok.")]
