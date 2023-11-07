@@ -29,3 +29,20 @@ def test_codex_backend_builds_exec_command_and_parses_jsonl_output():
         backend = RecordingCodexCLIBackend(
             stdout=(
                 'Reading prompt from stdin...\n'
+                '{"type":"thread.started","thread_id":"abc"}\n'
+                '{"type":"turn.started"}\n'
+                '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Hello from Codex"}}\n'
+                '{"type":"turn.completed","usage":{"input_tokens":12,"cached_input_tokens":5,"output_tokens":7}}\n'
+            ),
+            model="gpt-5-codex",
+            cd="/tmp",
+            sandbox="read-only",
+            config={"model_reasoning_effort": "low"},
+            add_dirs=["/tmp/shared"],
+        )
+        result = await backend.complete(
+            CompletionRequest(
+                messages=[
+                    ChatMessage(role="system", content="You are terse."),
+                    ChatMessage(role="user", content="Say hello."),
+                ]
