@@ -134,3 +134,19 @@ def test_claude_backend_parses_json_array_result_events():
         result = await backend.complete(
             CompletionRequest(
                 messages=[ChatMessage(role="user", content="Say ok.")]
+            )
+        )
+        assert result.text == "CLAUDE-ARRAY-OK"
+        assert result.usage == {
+            "input_tokens": 21,
+            "cache_creation_input_tokens": 5,
+            "cache_read_input_tokens": 6,
+            "output_tokens": 4,
+            "total_tokens": 25,
+        }
+
+    asyncio.run(run_test())
+
+
+def test_opencode_backend_parses_jsonl_events():
+    async def run_test():
