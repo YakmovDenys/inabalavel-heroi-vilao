@@ -46,3 +46,19 @@ def test_codex_backend_builds_exec_command_and_parses_jsonl_output():
                     ChatMessage(role="system", content="You are terse."),
                     ChatMessage(role="user", content="Say hello."),
                 ]
+            )
+        )
+        assert result.text == "Hello from Codex"
+        assert result.finish_reason == "stop"
+        assert result.usage == {
+            "input_tokens": 12,
+            "cached_input_tokens": 5,
+            "output_tokens": 7,
+            "total_tokens": 19,
+        }
+        command, prompt = backend.calls[0]
+        assert command[:4] == ["codex", "exec", "--json", "-s"]
+        assert "read-only" in command
+        assert "--ephemeral" in command
+        assert "--skip-git-repo-check" in command
+        assert ["-C", "/tmp"] == command[command.index("-C") : command.index("-C") + 2]
