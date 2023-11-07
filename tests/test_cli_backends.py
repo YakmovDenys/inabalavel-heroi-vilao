@@ -150,3 +150,20 @@ def test_claude_backend_parses_json_array_result_events():
 
 def test_opencode_backend_parses_jsonl_events():
     async def run_test():
+        backend = RecordingOpenCodeBackend(
+            stdout=(
+                '{"type":"step_start"}\n'
+                '{"type":"text","part":{"text":"OPEN"}}\n'
+                '{"type":"text","part":{"text":"CODE-OK"}}\n'
+                '{"type":"step_finish","part":{"reason":"stop","tokens":{"total":99,"input":80,"output":19,"reasoning":7}}}\n'
+            ),
+            model="opencode/gpt-5-nano",
+        )
+        result = await backend.complete(
+            CompletionRequest(
+                messages=[
+                    ChatMessage(role="system", content="Be terse."),
+                    ChatMessage(role="user", content="Say ok."),
+                ]
+            )
+        )
