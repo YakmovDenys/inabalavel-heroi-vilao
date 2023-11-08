@@ -62,3 +62,19 @@ def test_codex_backend_builds_exec_command_and_parses_jsonl_output():
         assert "--ephemeral" in command
         assert "--skip-git-repo-check" in command
         assert ["-C", "/tmp"] == command[command.index("-C") : command.index("-C") + 2]
+        assert ["-m", "gpt-5-codex"] == command[command.index("-m") : command.index("-m") + 2]
+        assert any(
+            item.startswith("user_instructions=") and "<system_instructions>" in item and "You are terse." in item
+            for item in command
+        )
+        assert any(
+            item.startswith("model_reasoning_effort=") and '"low"' in item
+            for item in command
+        )
+        assert prompt == "<user_request>\nSay hello.\n</user_request>"
+
+    asyncio.run(run_test())
+
+
+def test_codex_backend_formats_multi_message_prompt_and_flattens_provider_config():
+    async def run_test():
