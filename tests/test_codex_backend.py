@@ -110,3 +110,20 @@ def test_codex_backend_formats_multi_message_prompt_and_flattens_provider_config
         assert command[-2:] == ["--color", "never"]
 
     asyncio.run(run_test())
+
+
+def test_codex_backend_raises_runtime_error_from_json_error_event():
+    async def run_test():
+        backend = RecordingCodexCLIBackend(
+            stdout='{"type":"error","message":"boom"}\n',
+            returncode=1,
+        )
+        try:
+            await backend.complete(
+                CompletionRequest(messages=[ChatMessage(role="user", content="Hello")])
+            )
+        except RuntimeError as exc:
+            assert "boom" in str(exc)
+        else:
+            raise AssertionError("expected RuntimeError")
+
