@@ -78,3 +78,19 @@ def test_codex_backend_builds_exec_command_and_parses_jsonl_output():
 
 def test_codex_backend_formats_multi_message_prompt_and_flattens_provider_config():
     async def run_test():
+        backend = RecordingCodexCLIBackend(
+            stdout='{"type":"item.completed","item":{"type":"agent_message","text":"done"}}\n',
+            model="gpt-5-codex",
+        )
+        await backend.complete(
+            CompletionRequest(
+                messages=[
+                    ChatMessage(role="system", content="System rules."),
+                    ChatMessage(role="user", content="First."),
+                    ChatMessage(role="assistant", content="Second."),
+                    ChatMessage(role="user", content="Third."),
+                ],
+                provider_options={
+                    "config": {
+                        "model_reasoning_effort": "medium",
+                        "nested": {"flag": True},
