@@ -94,3 +94,19 @@ def test_codex_backend_formats_multi_message_prompt_and_flattens_provider_config
                     "config": {
                         "model_reasoning_effort": "medium",
                         "nested": {"flag": True},
+                    },
+                    "extra_args": ["--color", "never"],
+                },
+            )
+        )
+        command, prompt = backend.calls[0]
+        assert "<conversation>" in prompt
+        assert "<user_message>" in prompt
+        assert "<assistant_message>" in prompt
+        assert "Third." in prompt
+        assert any(
+            item.startswith("nested.flag=") and item.endswith("true") for item in command
+        )
+        assert command[-2:] == ["--color", "never"]
+
+    asyncio.run(run_test())
