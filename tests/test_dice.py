@@ -67,3 +67,20 @@ class TestSkillCheck:
         # With modifier 20, even roll=1 gives total=21, passing DC 20
         random.seed(0)
         result = skill_check(20, 20)
+        assert result.modifier == 20
+        assert result.total >= 21  # minimum roll 1 + 20
+
+    def test_dc_zero_always_succeeds(self):
+        for _ in range(50):
+            result = skill_check(0, 0)
+            assert result.success
+
+
+class TestResolveDiceCheck:
+    def test_selects_success_outcome(self):
+        request = DiceCheckRequest(
+            attribute="strength",
+            dc=1,  # DC 1 means almost always succeed
+            context="lifting a pebble",
+            on_success=DiceCheckOutcome(
+                narration="You lift it easily.",
