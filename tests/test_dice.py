@@ -49,3 +49,21 @@ class TestAttributeModifier:
 
     def test_negative_clamped(self):
         assert attribute_modifier(-3) == 0
+
+
+class TestSkillCheck:
+    def test_with_known_seed(self):
+        random.seed(42)
+        result = skill_check(3, 10)
+        assert isinstance(result, DiceCheckResult)
+        assert result.attribute_value == 3
+        assert result.modifier == 3
+        assert result.dc == 10
+        assert 1 <= result.roll <= 20
+        assert result.total == result.roll + result.modifier
+        assert result.success == (result.total >= result.dc)
+
+    def test_high_attribute_helps(self):
+        # With modifier 20, even roll=1 gives total=21, passing DC 20
+        random.seed(0)
+        result = skill_check(20, 20)
