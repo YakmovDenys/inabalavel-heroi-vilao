@@ -15,3 +15,20 @@ from text_game_engine.core.dice import (
 from text_game_engine.core.types import DiceCheckOutcome, DiceCheckRequest, DiceCheckResult
 
 
+class TestRollD20:
+    def test_range(self):
+        results = {roll_d20() for _ in range(500)}
+        assert results.issubset(set(range(1, 21)))
+        assert len(results) > 5  # should see variety
+
+    def test_always_in_range(self):
+        for _ in range(200):
+            r = roll_d20()
+            assert 1 <= r <= 20
+
+
+class TestRoll:
+    def test_single_die(self):
+        results = roll(6, 1)
+        assert len(results) == 1
+        assert 1 <= results[0] <= 6
