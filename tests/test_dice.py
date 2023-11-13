@@ -32,3 +32,20 @@ class TestRoll:
         results = roll(6, 1)
         assert len(results) == 1
         assert 1 <= results[0] <= 6
+
+    def test_multiple_dice(self):
+        results = roll(6, 5)
+        assert len(results) == 5
+        for r in results:
+            assert 1 <= r <= 6
+
+
+class TestAttributeModifier:
+    def test_positive(self):
+        assert attribute_modifier(5) == 5
+
+    def test_zero(self):
+        assert attribute_modifier(0) == 0
+
+    def test_negative_clamped(self):
+        assert attribute_modifier(-3) == 0
