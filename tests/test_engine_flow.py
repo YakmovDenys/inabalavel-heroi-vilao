@@ -220,3 +220,41 @@ def test_timer_outbox_includes_interrupt_scope(session_factory, uow_factory, see
 
         with session_factory() as session:
             outbox = (
+                session.query(OutboxEvent)
+                .filter(OutboxEvent.campaign_id == seed_campaign_and_actor["campaign_id"])
+                .filter(OutboxEvent.event_type == "timer_scheduled")
+                .order_by(OutboxEvent.id.desc())
+                .first()
+            )
+            assert outbox is not None
+            payload = json.loads(outbox.payload_json or "{}")
+            assert payload.get("interrupt_scope") == "local"
+
+    asyncio.run(run_test())
+
+
+def test_recent_turns_visibility_filters_private_and_limited(
+    session_factory,
+    uow_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        with session_factory() as session:
+            session.add_all(
+                [
+                    Actor(id="actor-2", display_name="Tester Two", kind="human", metadata_json="{}"),
+                    Actor(id="actor-3", display_name="Tester Three", kind="human", metadata_json="{}"),
+                ]
+            )
+            session.commit()
+
+        llm = QueueLLM(
+            [
+                LLMTurnOutput(
+                    narration="A private exchange.",
+                    turn_visibility={"scope": "private"},
+                ),
+                LLMTurnOutput(
+                    narration="A limited aside.",
+                    turn_visibility={
+                        "scope": "limited",
