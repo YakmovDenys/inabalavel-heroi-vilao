@@ -181,3 +181,42 @@ def test_timer_transition_idempotency(uow_factory, seed_campaign_and_actor):
             interruptible=True,
             interrupt_action=None,
         )
+        uow.commit()
+        timer_id = timer.id
+
+    with uow_factory() as uow:
+        assert uow.timers.attach_message(timer_id, "msg-1", "chan-1", None) is True
+        assert uow.timers.attach_message(timer_id, "msg-2", "chan-1", None) is True
+        assert uow.timers.mark_expired(timer_id, datetime.now(timezone.utc).replace(tzinfo=None)) is True
+        assert uow.timers.mark_expired(timer_id, datetime.now(timezone.utc).replace(tzinfo=None)) is False
+        assert uow.timers.mark_consumed(timer_id, datetime.now(timezone.utc).replace(tzinfo=None)) is True
+        assert uow.timers.mark_consumed(timer_id, datetime.now(timezone.utc).replace(tzinfo=None)) is False
+        uow.commit()
+
+
+def test_timer_outbox_includes_interrupt_scope(session_factory, uow_factory, seed_campaign_and_actor):
+    async def run_test():
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="A siren ramps up.",
+                timer_instruction=TimerInstruction(
+                    delay_seconds=90,
+                    event_text="Blast doors lock.",
+                    interruptible=True,
+                    interrupt_scope="local",
+                ),
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+
+        result = await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="wait",
+            )
+        )
+        assert result.status == "ok"
+
+        with session_factory() as session:
+            outbox = (
