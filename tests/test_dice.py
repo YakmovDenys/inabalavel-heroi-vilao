@@ -102,3 +102,20 @@ class TestResolveDiceCheck:
             dc=100,  # DC 100 means always fail
             context="impossible dodge",
             on_success=DiceCheckOutcome(narration="Dodged!"),
+            on_failure=DiceCheckOutcome(narration="You fail."),
+        )
+        result, outcome = resolve_dice_check(request, {"dexterity": 5})
+        assert not result.success
+        assert outcome.narration == "You fail."
+
+    def test_missing_attribute_modifier_zero(self):
+        request = DiceCheckRequest(
+            attribute="charisma",
+            dc=15,
+            context="persuasion",
+            on_success=DiceCheckOutcome(narration="Success."),
+            on_failure=DiceCheckOutcome(narration="Failure."),
+        )
+        result, _ = resolve_dice_check(request, {"strength": 10})
+        assert result.attribute_value == 0
+        assert result.modifier == 0
