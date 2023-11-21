@@ -119,3 +119,20 @@ class TestResolveDiceCheck:
         result, _ = resolve_dice_check(request, {"strength": 10})
         assert result.attribute_value == 0
         assert result.modifier == 0
+        assert result.attribute == "charisma"
+
+
+class TestFormatDiceResult:
+    def test_success_format(self):
+        result = DiceCheckResult(
+            attribute="strength",
+            attribute_value=3,
+            dc=15,
+            roll=12,
+            modifier=3,
+            total=15,
+            success=True,
+            context="forcing the rusted gate",
+        )
+        text = format_dice_result(result)
+        assert "\u2680 Strength check (DC 15)" in text
