@@ -84,3 +84,21 @@ class TestResolveDiceCheck:
             context="lifting a pebble",
             on_success=DiceCheckOutcome(
                 narration="You lift it easily.",
+                state_update={"pebble": "lifted"},
+                xp_awarded=5,
+            ),
+            on_failure=DiceCheckOutcome(
+                narration="You fail to lift it.",
+            ),
+        )
+        result, outcome = resolve_dice_check(request, {"strength": 10})
+        assert result.success
+        assert outcome.narration == "You lift it easily."
+        assert outcome.xp_awarded == 5
+
+    def test_selects_failure_outcome(self):
+        request = DiceCheckRequest(
+            attribute="dexterity",
+            dc=100,  # DC 100 means always fail
+            context="impossible dodge",
+            on_success=DiceCheckOutcome(narration="Dodged!"),
