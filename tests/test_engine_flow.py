@@ -143,3 +143,41 @@ def test_engine_strips_reserved_backend_config_from_context_and_commits(
                     },
                 }
             )
+            session.commit()
+
+        result = await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="look",
+            )
+        )
+        assert result.status == "ok"
+        assert llm.contexts
+        assert "game_backend_config" not in llm.contexts[0].campaign_state
+
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            state = json.loads(campaign.state_json or "{}")
+            snapshot = session.execute(select(Snapshot)).scalars().first()
+            snapshot_state = json.loads(snapshot.campaign_state_json or "{}")
+
+        assert state["setting"] == "A quiet test town."
+        assert state["public_clock"] == "noon"
+        assert "game_backend_config" not in state
+        assert "game_backend_config" not in snapshot_state
+
+    asyncio.run(run_test())
+
+
+def test_timer_transition_idempotency(uow_factory, seed_campaign_and_actor):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    with uow_factory() as uow:
+        timer = uow.timers.schedule(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            session_id=None,
+            due_at=now + timedelta(seconds=60),
+            event_text="Explosion",
+            interruptible=True,
+            interrupt_action=None,
+        )
