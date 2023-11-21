@@ -1,0 +1,145 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+import json
+
+from sqlalchemy import select
+
+from text_game_engine.core.engine import GameEngine
+from text_game_engine.core.types import GiveItemInstruction, LLMTurnOutput, ResolveTurnInput, TimerInstruction
+from text_game_engine.persistence.sqlalchemy.models import Actor, Campaign, OutboxEvent, Player, Snapshot, Timer, Turn
+
+
+class StubLLM:
+    def __init__(self, output: LLMTurnOutput):
+        self.output = output
+
+    async def complete_turn(self, context, **kwargs):
+        return self.output
+
+
+class QueueLLM:
+    def __init__(self, outputs: list[LLMTurnOutput]):
+        self.outputs = list(outputs)
+        self.contexts = []
+
+    async def complete_turn(self, context, **kwargs):
+        self.contexts.append(context)
+        if not self.outputs:
+            raise AssertionError("No queued LLM outputs left.")
+        return self.outputs.pop(0)
+
+
+def test_phase_c_row_version_drift_proceeds_with_current_version(
+    session_factory,
+    uow_factory,
+    seed_campaign_and_actor,
+):
+    """Row-version drift (e.g. from async timer bumps) should NOT cause a
+    conflict — the engine adopts the current version and proceeds."""
+    async def run_test():
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="A scene happens.",
+                state_update={"k": "v"},
+                scene_image_prompt="describe scene",
+                timer_instruction=TimerInstruction(delay_seconds=60, event_text="Boom"),
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm, max_conflict_retries=0)
+
+        async def bump_version(_context, _attempt):
+            with uow_factory() as uow:
+                c = uow.campaigns.get(seed_campaign_and_actor["campaign_id"])
+                c.row_version += 1
+                c.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                uow.commit()
+
+        result = await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="look",
+            ),
+            before_phase_c=bump_version,
+        )
+        assert result.status == "ok"
+
+        with session_factory() as session:
+            turns = session.execute(select(Turn)).scalars().all()
+            assert len(turns) >= 1
+            snapshots = session.execute(select(Snapshot)).scalars().all()
+            assert len(snapshots) >= 1
+
+    asyncio.run(run_test())
+
+
+def test_row_version_drift_does_not_trigger_retry(
+    session_factory,
+    uow_factory,
+    seed_campaign_and_actor,
+):
+    """Row-version drift should succeed on the first attempt without
+    triggering conflict retries — the engine adopts the drifted version."""
+    async def run_test():
+        llm = StubLLM(LLMTurnOutput(narration="retry me"))
+        engine = GameEngine(uow_factory=uow_factory, llm=llm, max_conflict_retries=1)
+        calls = {"n": 0}
+
+        async def always_bump(_context, _attempt):
+            calls["n"] += 1
+            with uow_factory() as uow:
+                c = uow.campaigns.get(seed_campaign_and_actor["campaign_id"])
+                c.row_version += 1
+                c.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                uow.commit()
+
+        result = await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="look",
+            ),
+            before_phase_c=always_bump,
+        )
+        assert calls["n"] == 1
+        assert result.status == "ok"
+
+    asyncio.run(run_test())
+
+
+def test_engine_strips_reserved_backend_config_from_context_and_commits(
+    session_factory,
+    uow_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        llm = QueueLLM(
+            [
+                LLMTurnOutput(
+                    narration="The town square stays quiet.",
+                    state_update={
+                        "public_clock": "noon",
+                        "game_backend_config": {
+                            "backend": "zai",
+                            "api_key": "sk-output-secret",
+                        },
+                    },
+                )
+            ]
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm, max_conflict_retries=0)
+
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            assert campaign is not None
+            campaign.state_json = json.dumps(
+                {
+                    "setting": "A quiet test town.",
+                    "game_backend_config": {
+                        "backend": "zai",
+                        "api_key": "sk-existing-secret",
+                    },
+                }
+            )
