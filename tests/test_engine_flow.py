@@ -258,3 +258,42 @@ def test_recent_turns_visibility_filters_private_and_limited(
                     narration="A limited aside.",
                     turn_visibility={
                         "scope": "limited",
+                        "player_slugs": ["player-actor-2"],
+                    },
+                ),
+                LLMTurnOutput(narration="Observer turn."),
+                LLMTurnOutput(narration="Targeted observer turn."),
+                LLMTurnOutput(narration="Excluded observer turn."),
+            ]
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+
+        await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="whisper to myself",
+            )
+        )
+        await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="wave actor two over",
+            )
+        )
+        await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id="actor-2",
+                action="look around",
+            )
+        )
+        await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id="actor-3",
+                action="look around",
+            )
+        )
+        await engine.resolve_turn(
