@@ -412,3 +412,42 @@ def test_phase_c_relocates_exact_entity_overlays_out_of_state_update(
                     },
                 },
             )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+
+        result = await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="look",
+            )
+        )
+        assert result.status == "ok"
+
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            state = json.loads(campaign.state_json or "{}")
+            characters = json.loads(campaign.characters_json or "{}")
+            assert "yasmin-devereaux" not in state
+            assert "hotel-lobby" not in state
+            assert characters["yasmin-devereaux"]["current_status"] == "Ring visible, studying Rigby."
+            assert state[engine.LOCATION_CARDS_STATE_KEY]["hotel-lobby"]["security"] == "Desk clerk is watching the entrance."
+
+    asyncio.run(run_test())
+
+
+def test_summary_update_only_persists_for_public_turns(
+    session_factory,
+    uow_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        llm = QueueLLM(
+            [
+                LLMTurnOutput(
+                    narration="A private note.",
+                    summary_update="Private summary should not persist.",
+                    turn_visibility={"scope": "private"},
+                ),
+                LLMTurnOutput(
+                    narration="A limited note.",
