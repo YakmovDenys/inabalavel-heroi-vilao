@@ -374,3 +374,41 @@ def test_phase_c_relocates_flat_entity_state_keys_into_character_and_location_st
             state = json.loads(campaign.state_json or "{}")
             characters = json.loads(campaign.characters_json or "{}")
             assert "yasmin_devereaux_mood" not in state
+            assert "hotel_lobby_security" not in state
+            assert characters["yasmin-devereaux"]["mood"] == "guarded"
+            assert state[engine.LOCATION_CARDS_STATE_KEY]["hotel-lobby"]["security"] == "Desk clerk now recognizes Rigby."
+
+    asyncio.run(run_test())
+
+
+def test_phase_c_relocates_exact_entity_overlays_out_of_state_update(
+    session_factory,
+    uow_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            campaign.characters_json = json.dumps(
+                {
+                    "yasmin-devereaux": {
+                        "name": "Yasmin Devereaux",
+                        "location": "hotel-lobby",
+                        "current_status": "Waiting near the desk.",
+                    }
+                }
+            )
+            session.commit()
+
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="Everything sharpens.",
+                state_update={
+                    "yasmin-devereaux": {
+                        "current_status": "Ring visible, studying Rigby.",
+                    },
+                    "hotel-lobby": {
+                        "security": "Desk clerk is watching the entrance.",
+                    },
+                },
+            )
