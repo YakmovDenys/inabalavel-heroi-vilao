@@ -297,3 +297,41 @@ def test_recent_turns_visibility_filters_private_and_limited(
             )
         )
         await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="recap quietly",
+            )
+        )
+
+        actor2_context = llm.contexts[2]
+        actor3_context = llm.contexts[3]
+        actor1_context = llm.contexts[4]
+
+        actor2_seen = [row["content"] for row in actor2_context.recent_turns]
+        actor3_seen = [row["content"] for row in actor3_context.recent_turns]
+        actor1_seen = [row["content"] for row in actor1_context.recent_turns]
+
+        assert "A private exchange." not in actor2_seen
+        assert "whisper to myself" not in actor2_seen
+        assert "A limited aside." in actor2_seen
+        assert "wave actor two over" in actor2_seen
+
+        assert "A private exchange." not in actor3_seen
+        assert "A limited aside." not in actor3_seen
+        assert "whisper to myself" not in actor3_seen
+        assert "wave actor two over" not in actor3_seen
+
+        assert "A private exchange." in actor1_seen
+        assert "A limited aside." in actor1_seen
+        assert "whisper to myself" in actor1_seen
+        assert "wave actor two over" in actor1_seen
+
+    asyncio.run(run_test())
+
+
+def test_phase_c_relocates_flat_entity_state_keys_into_character_and_location_storage(
+    session_factory,
+    uow_factory,
+    seed_campaign_and_actor,
+):
