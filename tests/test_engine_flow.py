@@ -335,3 +335,42 @@ def test_phase_c_relocates_flat_entity_state_keys_into_character_and_location_st
     uow_factory,
     seed_campaign_and_actor,
 ):
+    async def run_test():
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            campaign.characters_json = json.dumps(
+                {
+                    "yasmin-devereaux": {
+                        "name": "Yasmin Devereaux",
+                        "location": "hotel-lobby",
+                        "current_status": "Waiting near the desk.",
+                    }
+                }
+            )
+            session.commit()
+
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="The lobby holds its breath.",
+                state_update={
+                    "yasmin_devereaux_mood": "guarded",
+                    "hotel_lobby_security": "Desk clerk now recognizes Rigby.",
+                },
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+
+        result = await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="look",
+            )
+        )
+        assert result.status == "ok"
+
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            state = json.loads(campaign.state_json or "{}")
+            characters = json.loads(campaign.characters_json or "{}")
+            assert "yasmin_devereaux_mood" not in state
