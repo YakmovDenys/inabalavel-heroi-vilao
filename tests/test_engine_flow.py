@@ -451,3 +451,41 @@ def test_summary_update_only_persists_for_public_turns(
                 ),
                 LLMTurnOutput(
                     narration="A limited note.",
+                    summary_update="Limited summary should not persist.",
+                    turn_visibility={
+                        "scope": "limited",
+                        "player_slugs": ["player-actor-2"],
+                    },
+                ),
+                LLMTurnOutput(
+                    narration="A public note.",
+                    summary_update="Public summary should persist.",
+                ),
+            ]
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+
+        await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="keep this private",
+            )
+        )
+        await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="keep this limited",
+            )
+        )
+        await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="say it out loud",
+            )
+        )
+
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
