@@ -489,3 +489,42 @@ def test_summary_update_only_persists_for_public_turns(
 
         with session_factory() as session:
             campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            assert campaign is not None
+            summary = campaign.summary or ""
+            assert "Private summary should not persist." not in summary
+            assert "Limited summary should not persist." not in summary
+            assert "Public summary should persist." in summary
+
+    asyncio.run(run_test())
+
+
+def test_sms_style_action_is_forced_private_and_redacted_from_player_turn(
+    session_factory,
+    uow_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="You send the text.",
+                summary_update="A text was sent.",
+                turn_visibility={"scope": "public"},
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+
+        result = await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action='I text Saul "Meet me outside."',
+            )
+        )
+        assert result.status == "ok"
+
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            assert campaign is not None
+            assert "A text was sent." not in (campaign.summary or "")
+
+            turns = session.execute(select(Turn).order_by(Turn.id.asc())).scalars().all()
