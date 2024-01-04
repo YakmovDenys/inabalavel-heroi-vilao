@@ -528,3 +528,41 @@ def test_sms_style_action_is_forced_private_and_redacted_from_player_turn(
             assert "A text was sent." not in (campaign.summary or "")
 
             turns = session.execute(select(Turn).order_by(Turn.id.asc())).scalars().all()
+            assert len(turns) == 1
+            narrator_turn = turns[0]
+            meta = json.loads(narrator_turn.meta_json or "{}")
+            visibility = meta.get("visibility") or {}
+            assert narrator_turn.kind == "narrator"
+            assert visibility.get("scope") == "private"
+            assert visibility.get("location_key") is None
+
+    asyncio.run(run_test())
+
+
+def test_sms_style_turn_is_suppressed_from_later_recent_turns_for_same_actor(
+    session_factory,
+    uow_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        llm = QueueLLM(
+            [
+                LLMTurnOutput(
+                    narration="You send the text.",
+                    turn_visibility={"scope": "private"},
+                ),
+                LLMTurnOutput(
+                    narration="You go back to the conversation.",
+                ),
+            ]
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+
+        await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action='I text Saul "Meet me outside."',
+            )
+        )
+        await engine.resolve_turn(
