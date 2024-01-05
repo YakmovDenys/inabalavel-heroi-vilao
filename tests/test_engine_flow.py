@@ -643,3 +643,41 @@ def test_recent_turns_visibility_filters_local_by_location(
                         state_json=json.dumps({"location": "bar"}),
                     ),
                     Player(
+                        campaign_id=seed_campaign_and_actor["campaign_id"],
+                        actor_id="actor-3",
+                        state_json=json.dumps({"location": "street"}),
+                    ),
+                ]
+            )
+            session.commit()
+
+        llm = QueueLLM(
+            [
+                LLMTurnOutput(
+                    narration="A local aside in the bar.",
+                ),
+                LLMTurnOutput(narration="Bar observer turn."),
+                LLMTurnOutput(narration="Street observer turn."),
+            ]
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+
+        await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="mutter at the bar",
+            )
+        )
+        await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id="actor-2",
+                action="listen nearby",
+            )
+        )
+        await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id="actor-3",
+                action="listen from outside",
