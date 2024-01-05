@@ -797,3 +797,41 @@ def test_memory_visibility_filter_after_rewind(session_factory, uow_factory, see
                 campaign_id=seed_campaign_and_actor["campaign_id"],
                 actor_id=seed_campaign_and_actor["actor_id"],
                 action="go north",
+            )
+        )
+        await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="go south",
+            )
+        )
+
+        with session_factory() as session:
+            turns = session.execute(select(Turn).order_by(Turn.id.asc())).scalars().all()
+            # player,narrator,player,narrator
+            target_turn_id = turns[1].id
+
+        rewind_result = engine.rewind_to_turn(seed_campaign_and_actor["campaign_id"], target_turn_id)
+        assert rewind_result.status == "ok"
+
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            assert campaign.memory_visible_max_turn_id == target_turn_id
+            remaining_turns = session.execute(select(Turn).order_by(Turn.id.asc())).scalars().all()
+            assert len(remaining_turns) == 2
+            assert all(t.id <= target_turn_id for t in remaining_turns)
+
+        filtered = engine.filter_memory_hits_by_visibility(
+            seed_campaign_and_actor["campaign_id"],
+            [
+                {"turn_id": target_turn_id - 1, "content": "older"},
+                {"turn_id": target_turn_id + 10, "content": "future"},
+            ],
+        )
+        assert filtered == [{"turn_id": target_turn_id - 1, "content": "older"}]
+
+    asyncio.run(run_test())
+
+
+def test_give_item_unresolved_nonfatal_compat(session_factory, uow_factory, seed_campaign_and_actor):
