@@ -604,3 +604,42 @@ def test_sms_check_action_is_suppressed_from_later_recent_turns_for_same_actor(
                 campaign_id=seed_campaign_and_actor["campaign_id"],
                 actor_id=seed_campaign_and_actor["actor_id"],
                 action="I check my SMS leaning away",
+            )
+        )
+        await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="go back to the couch and talk games",
+            )
+        )
+
+        seen = [row["content"] for row in llm.contexts[1].recent_turns]
+        assert "You check the thread." not in seen
+        assert all("check my SMS" not in row for row in seen)
+
+    asyncio.run(run_test())
+
+
+def test_recent_turns_visibility_filters_local_by_location(
+    session_factory,
+    uow_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        with session_factory() as session:
+            session.add_all(
+                [
+                    Actor(id="actor-2", display_name="Tester Two", kind="human", metadata_json="{}"),
+                    Actor(id="actor-3", display_name="Tester Three", kind="human", metadata_json="{}"),
+                    Player(
+                        campaign_id=seed_campaign_and_actor["campaign_id"],
+                        actor_id=seed_campaign_and_actor["actor_id"],
+                        state_json=json.dumps({"location": "bar"}),
+                    ),
+                    Player(
+                        campaign_id=seed_campaign_and_actor["campaign_id"],
+                        actor_id="actor-2",
+                        state_json=json.dumps({"location": "bar"}),
+                    ),
+                    Player(
