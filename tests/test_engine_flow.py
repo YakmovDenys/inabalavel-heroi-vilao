@@ -758,3 +758,42 @@ def test_co_located_player_sync_mirrors_room_fields_and_bumps_counter(
             ResolveTurnInput(
                 campaign_id=seed_campaign_and_actor["campaign_id"],
                 actor_id=seed_campaign_and_actor["actor_id"],
+                action="head into side room b together",
+            )
+        )
+        assert result.status == "ok"
+
+        with session_factory() as session:
+            synced = (
+                session.query(Player)
+                .filter(Player.campaign_id == seed_campaign_and_actor["campaign_id"])
+                .filter(Player.actor_id == "actor-2")
+                .first()
+            )
+            assert synced is not None
+            synced_state = json.loads(synced.state_json or "{}")
+            assert synced_state.get("location") == "side-room-b"
+            assert synced_state.get("room_title") == "Side Room B"
+            assert synced_state.get("room_summary") == "Private side room off Fellowship Hall."
+            assert synced_state.get("room_description") == "A narrow side room with a low lamp and one upholstered bench."
+            assert synced_state.get("exits") == ["Fellowship Hall"]
+
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            assert campaign is not None
+            campaign_state = json.loads(campaign.state_json or "{}")
+            counters = campaign_state.get(GameEngine.AUTO_FIX_COUNTERS_KEY) or {}
+            assert counters.get("location_auto_sync_co_located_players") == 1
+
+    asyncio.run(run_test())
+
+
+def test_memory_visibility_filter_after_rewind(session_factory, uow_factory, seed_campaign_and_actor):
+    async def run_test():
+        llm = StubLLM(LLMTurnOutput(narration="Turn narration"))
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+
+        await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="go north",
