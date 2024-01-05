@@ -720,3 +720,41 @@ def test_co_located_player_sync_mirrors_room_fields_and_bumps_counter(
                                 "exits": ["north"],
                             }
                         ),
+                    ),
+                    Player(
+                        campaign_id=seed_campaign_and_actor["campaign_id"],
+                        actor_id="actor-2",
+                        state_json=json.dumps(
+                            {
+                                "character_name": "Other Player",
+                                "location": "far-room",
+                                "room_title": "Far Room",
+                                "room_summary": "Far summary",
+                                "room_description": "Far desc",
+                                "exits": ["south"],
+                            }
+                        ),
+                    ),
+                ]
+            )
+            session.commit()
+
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="You both move into the side room.",
+                player_state_update={
+                    "location": "side-room-b",
+                    "room_title": "Side Room B",
+                    "room_summary": "Private side room off Fellowship Hall.",
+                    "room_description": "A narrow side room with a low lamp and one upholstered bench.",
+                    "exits": ["Fellowship Hall"],
+                },
+                co_located_player_slugs=["player-actor-2"],
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+
+        result = await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
