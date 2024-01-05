@@ -681,3 +681,42 @@ def test_recent_turns_visibility_filters_local_by_location(
                 campaign_id=seed_campaign_and_actor["campaign_id"],
                 actor_id="actor-3",
                 action="listen from outside",
+            )
+        )
+
+        actor2_seen = [row["content"] for row in llm.contexts[1].recent_turns]
+        actor3_seen = [row["content"] for row in llm.contexts[2].recent_turns]
+
+        assert "A local aside in the bar." in actor2_seen
+        assert "mutter at the bar" in actor2_seen
+        assert "A local aside in the bar." not in actor3_seen
+        assert "mutter at the bar" not in actor3_seen
+
+    asyncio.run(run_test())
+
+
+def test_co_located_player_sync_mirrors_room_fields_and_bumps_counter(
+    session_factory,
+    uow_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        with session_factory() as session:
+            session.add(
+                Actor(id="actor-2", display_name="Tester Two", kind="human", metadata_json="{}")
+            )
+            session.add_all(
+                [
+                    Player(
+                        campaign_id=seed_campaign_and_actor["campaign_id"],
+                        actor_id=seed_campaign_and_actor["actor_id"],
+                        state_json=json.dumps(
+                            {
+                                "character_name": "Lead Player",
+                                "location": "old-room",
+                                "room_title": "Old Room",
+                                "room_summary": "Old summary",
+                                "room_description": "Old desc",
+                                "exits": ["north"],
+                            }
+                        ),
