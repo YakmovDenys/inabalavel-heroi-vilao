@@ -835,3 +835,42 @@ def test_memory_visibility_filter_after_rewind(session_factory, uow_factory, see
 
 
 def test_give_item_unresolved_nonfatal_compat(session_factory, uow_factory, seed_campaign_and_actor):
+    async def run_test():
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="You try to hand it over.",
+                give_item=GiveItemInstruction(item="rusty key", to_discord_mention="<@999999>"),
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm, actor_resolver=None)
+
+        result = await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="give key",
+            )
+        )
+        assert result.status == "ok"
+
+        with session_factory() as session:
+            events = session.execute(select(OutboxEvent).where(OutboxEvent.event_type == "give_item_unresolved")).scalars().all()
+            assert len(events) == 1
+
+    asyncio.run(run_test())
+
+
+def test_engine_fallback_narration_uses_state_updates(session_factory, uow_factory, seed_campaign_and_actor):
+    async def run_test():
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="",
+                player_state_update={"room_summary": "Hotel room with ocean view."},
+                state_update={"victorville": {"visitation_timer": "26_minutes_remaining"}},
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+
+        result = await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
