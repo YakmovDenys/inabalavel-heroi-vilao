@@ -874,3 +874,41 @@ def test_engine_fallback_narration_uses_state_updates(session_factory, uow_facto
         result = await engine.resolve_turn(
             ResolveTurnInput(
                 campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="look",
+            )
+        )
+        assert result.status == "ok"
+        assert result.narration == "Hotel room with ocean view."
+
+    asyncio.run(run_test())
+
+
+def test_engine_fallback_narration_uses_relocated_character_updates(
+    session_factory,
+    uow_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            campaign.characters_json = json.dumps(
+                {
+                    "yasmin-devereaux": {
+                        "name": "Yasmin Devereaux",
+                        "location": "hotel-lobby",
+                    }
+                }
+            )
+            session.commit()
+
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="",
+                state_update={"yasmin_devereaux_mood": "guarded"},
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+
+        result = await engine.resolve_turn(
+            ResolveTurnInput(
