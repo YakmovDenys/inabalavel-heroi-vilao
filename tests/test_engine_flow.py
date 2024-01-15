@@ -912,3 +912,42 @@ def test_engine_fallback_narration_uses_relocated_character_updates(
 
         result = await engine.resolve_turn(
             ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="look",
+            )
+        )
+        assert result.status == "ok"
+        assert result.narration == "Character roster updated."
+
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            characters = json.loads(campaign.characters_json or "{}")
+            assert characters["yasmin-devereaux"]["mood"] == "guarded"
+
+    asyncio.run(run_test())
+
+
+def test_on_rails_location_updates_do_not_create_new_location_cards(
+    session_factory,
+    uow_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            campaign.state_json = json.dumps({"on_rails": True})
+            session.commit()
+
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="The corridor tightens.",
+                location_updates={
+                    "secret-basement": {
+                        "security": "Cameras cover the stairwell.",
+                    }
+                },
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+
