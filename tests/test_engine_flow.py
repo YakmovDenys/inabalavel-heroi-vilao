@@ -951,3 +951,41 @@ def test_on_rails_location_updates_do_not_create_new_location_cards(
         )
         engine = GameEngine(uow_factory=uow_factory, llm=llm)
 
+        result = await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="continue",
+            )
+        )
+        assert result.status == "ok"
+
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            state = json.loads(campaign.state_json or "{}")
+            locations = state.get(engine.LOCATION_CARDS_STATE_KEY) or {}
+            assert "secret-basement" not in locations
+
+    asyncio.run(run_test())
+
+
+def test_calendar_update_ops_are_applied_and_not_persisted_as_patch_key(
+    session_factory, uow_factory, seed_campaign_and_actor
+):
+    async def run_test():
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="Calendar updated.",
+                state_update={
+                    "calendar_update": {
+                        "add": [
+                            {
+                                "name": "Eclipse",
+                                "time_remaining": 3,
+                                "time_unit": "days",
+                                "description": "A shadow crosses the city",
+                            }
+                        ]
+                    }
+                },
+            )
