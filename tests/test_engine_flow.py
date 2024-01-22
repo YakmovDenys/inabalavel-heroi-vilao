@@ -1027,3 +1027,42 @@ def test_story_progress_state_update_coerces_string_indices_and_clamps(
             campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
             campaign.state_json = json.dumps(
                 {
+                    "on_rails": True,
+                    "current_chapter": 0,
+                    "current_scene": 0,
+                    "story_outline": {
+                        "chapters": [
+                            {"title": "One", "scenes": [{"title": "S1"}]},
+                            {"title": "Two", "scenes": [{"title": "S2-1"}, {"title": "S2-2"}]},
+                        ]
+                    },
+                }
+            )
+            session.commit()
+
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="Advance chapter and scene.",
+                state_update={"current_chapter": "1", "current_scene": "99"},
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+
+        result = await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="continue",
+            )
+        )
+        assert result.status == "ok"
+
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            state = json.loads(campaign.state_json or "{}")
+            assert state.get("current_chapter") == 1
+            # chapter 2 has two scenes -> max valid index is 1
+            assert state.get("current_scene") == 1
+
+    asyncio.run(run_test())
+
