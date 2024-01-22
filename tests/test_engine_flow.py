@@ -989,3 +989,41 @@ def test_calendar_update_ops_are_applied_and_not_persisted_as_patch_key(
                     }
                 },
             )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+
+        result = await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="check horizon",
+            )
+        )
+        assert result.status == "ok"
+
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            assert campaign is not None
+            state_text = campaign.state_json
+            assert "\"calendar_update\"" not in state_text
+            assert "\"calendar\"" in state_text
+            assert "Eclipse" in state_text
+            state = json.loads(state_text or "{}")
+            calendar = state.get("calendar", [])
+            assert isinstance(calendar, list) and calendar
+            eclipse = next((entry for entry in calendar if entry.get("name") == "Eclipse"), None)
+            assert eclipse is not None
+            assert eclipse.get("fire_day") == 4
+            assert eclipse.get("fire_hour") == 8
+
+    asyncio.run(run_test())
+
+
+def test_story_progress_state_update_coerces_string_indices_and_clamps(
+    session_factory, uow_factory, seed_campaign_and_actor
+):
+    async def run_test():
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            campaign.state_json = json.dumps(
+                {
