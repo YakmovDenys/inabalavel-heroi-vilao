@@ -1104,3 +1104,42 @@ def test_story_progress_state_update_preserves_offrails_slug_progress(
         engine = GameEngine(uow_factory=uow_factory, llm=llm)
 
         result = await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="continue",
+            )
+        )
+        assert result.status == "ok"
+
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            state = json.loads(campaign.state_json or "{}")
+            assert state.get("current_chapter") == "friday-night-after"
+            assert state.get("current_scene") == "boundary-test"
+
+    asyncio.run(run_test())
+
+
+def test_explicit_time_skip_description_bypasses_normal_turn_cap():
+    campaign_state = {
+        "game_time": {"day": 1, "hour": 8, "minute": 0},
+        "speed_multiplier": 1.0,
+    }
+    pre = {"day": 1, "hour": 8, "minute": 0}
+
+    out = GameEngine._ensure_game_time_progress(
+        campaign_state,
+        pre,
+        action_text="time-skip 8h of sleep",
+        narration_text="You sleep and return in the evening.",
+    )
+
+    game_time = out.get("game_time", {})
+    assert game_time.get("day") == 1
+    assert game_time.get("hour") == 16
+    assert game_time.get("minute") == 0
+
+
+def test_default_turn_time_advance_uses_twenty_minute_floor():
+    campaign_state = {
