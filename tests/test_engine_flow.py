@@ -1066,3 +1066,41 @@ def test_story_progress_state_update_coerces_string_indices_and_clamps(
 
     asyncio.run(run_test())
 
+
+def test_story_progress_state_update_preserves_offrails_slug_progress(
+    session_factory, uow_factory, seed_campaign_and_actor
+):
+    async def run_test():
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            campaign.state_json = json.dumps(
+                {
+                    "on_rails": False,
+                    "current_chapter": "old-chapter",
+                    "current_scene": "old-scene",
+                    "chapters": [
+                        {
+                            "slug": "friday-night-after",
+                            "title": "Friday Night, After",
+                            "summary": "Everything is different and nothing shows.",
+                            "current_scene": "boundary-test",
+                            "scenes": ["boundary-test", "the-cat-knows"],
+                            "status": "active",
+                        }
+                    ],
+                }
+            )
+            session.commit()
+
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="Off-rails progression.",
+                state_update={
+                    "current_chapter": "friday-night-after",
+                    "current_scene": "boundary-test",
+                },
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+
+        result = await engine.resolve_turn(
