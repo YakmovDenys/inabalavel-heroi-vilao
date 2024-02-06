@@ -1220,3 +1220,41 @@ def test_character_updates_null_removes_character(session_factory, uow_factory, 
             )
         )
         engine = GameEngine(uow_factory=uow_factory, llm=llm)
+
+        result = await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="continue",
+            )
+        )
+        assert result.status == "ok"
+
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            characters = json.loads(campaign.characters_json or "{}")
+            assert "mira-guide" not in characters
+            assert "jet-smuggler" in characters
+
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            campaign.characters_json = json.dumps(
+                {
+                    "rhea-sage": {"name": "Rhea Sage", "location": "Tower"},
+                    "jet-smuggler": {"name": "Jet", "location": "Market"},
+                }
+            )
+            session.commit()
+
+        llm2 = StubLLM(
+            LLMTurnOutput(
+                narration="Rhea exits the campaign.",
+                state_update={"Rhea": None},
+            )
+        )
+        engine2 = GameEngine(uow_factory=uow_factory, llm=llm2)
+
+        result2 = await engine2.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
