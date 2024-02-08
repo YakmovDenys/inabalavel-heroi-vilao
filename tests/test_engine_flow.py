@@ -1258,3 +1258,42 @@ def test_character_updates_null_removes_character(session_factory, uow_factory, 
             ResolveTurnInput(
                 campaign_id=seed_campaign_and_actor["campaign_id"],
                 actor_id=seed_campaign_and_actor["actor_id"],
+                action="continue",
+            )
+        )
+        assert result2.status == "ok"
+
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            characters = json.loads(campaign.characters_json or "{}")
+            assert "rhea-sage" not in characters
+            assert "jet-smuggler" in characters
+
+    asyncio.run(run_test())
+
+
+def test_other_player_state_updates_can_mark_real_player_dead(
+    session_factory,
+    uow_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        with session_factory() as session:
+            session.add(Actor(id="actor-2", display_name="Other Player", kind="human", metadata_json="{}"))
+            session.add_all(
+                [
+                    Player(
+                        campaign_id=seed_campaign_and_actor["campaign_id"],
+                        actor_id=seed_campaign_and_actor["actor_id"],
+                        state_json=json.dumps(
+                            {
+                                "character_name": "Lead Player",
+                                "location": "sanctuary",
+                            }
+                        ),
+                    ),
+                    Player(
+                        campaign_id=seed_campaign_and_actor["campaign_id"],
+                        actor_id="actor-2",
+                        state_json=json.dumps(
+                            {
