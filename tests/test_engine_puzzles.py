@@ -36,3 +36,24 @@ class TestResolveDiceCheckIntegration:
                 narration="The gate swings open!",
                 state_update={"gate": "open"},
                 player_state_update={"location": "courtyard"},
+                xp_awarded=5,
+            ),
+            on_failure=DiceCheckOutcome(
+                narration="The gate won't budge.",
+            ),
+        )
+        campaign_state = {}
+        result_output, dice_result = GameEngine._resolve_dice_check(
+            llm_output, {"strength": 20}, campaign_state
+        )
+        # With strength 20, roll 1 + 20 = 21 >= DC 5 => always success
+        assert dice_result.success
+        assert "Success!" in result_output.narration
+        assert "The gate swings open!" in result_output.narration
+        assert result_output.state_update.get("gate") == "open"
+        assert result_output.player_state_update.get("location") == "courtyard"
+        assert result_output.xp_awarded == 5
+        assert "_last_dice_check" in campaign_state
+
+    def test_dice_check_failure_merges(self):
+        llm_output = LLMTurnOutput(
