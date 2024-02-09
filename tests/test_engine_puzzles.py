@@ -57,3 +57,24 @@ class TestResolveDiceCheckIntegration:
 
     def test_dice_check_failure_merges(self):
         llm_output = LLMTurnOutput(
+            narration="You attempt the impossible.",
+            state_update={},
+            player_state_update={},
+            xp_awarded=0,
+        )
+        llm_output.dice_check = DiceCheckRequest(
+            attribute="wisdom",
+            dc=100,
+            context="impossible task",
+            on_success=DiceCheckOutcome(narration="Miracle!"),
+            on_failure=DiceCheckOutcome(narration="You fail completely.", xp_awarded=1),
+        )
+        campaign_state = {}
+        result_output, dice_result = GameEngine._resolve_dice_check(
+            llm_output, {"wisdom": 0}, campaign_state
+        )
+        assert not dice_result.success
+        assert "Failure." in result_output.narration
+        assert "You fail completely." in result_output.narration
+        assert result_output.xp_awarded == 1
+
