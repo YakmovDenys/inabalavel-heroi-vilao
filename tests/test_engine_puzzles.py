@@ -78,3 +78,24 @@ class TestResolveDiceCheckIntegration:
         assert "You fail completely." in result_output.narration
         assert result_output.xp_awarded == 1
 
+    def test_dice_check_from_dict(self):
+        """Test that dict-based dice_check (as would come from JSON) works."""
+        llm_output = LLMTurnOutput(narration="Test.", state_update={}, xp_awarded=0)
+        llm_output.dice_check = {
+            "attribute": "dexterity",
+            "dc": 5,
+            "context": "dodge",
+            "on_success": {"narration": "Dodged!", "xp_awarded": 2},
+            "on_failure": {"narration": "Hit!"},
+        }
+        campaign_state = {}
+        result_output, dice_result = GameEngine._resolve_dice_check(
+            llm_output, {"dexterity": 15}, campaign_state
+        )
+        assert dice_result is not None
+        assert dice_result.attribute == "dexterity"
+
+    def test_no_dice_check(self):
+        llm_output = LLMTurnOutput(narration="Normal turn.")
+        campaign_state = {}
+        result_output, dice_result = GameEngine._resolve_dice_check(
