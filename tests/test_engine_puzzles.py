@@ -99,3 +99,25 @@ class TestResolveDiceCheckIntegration:
         llm_output = LLMTurnOutput(narration="Normal turn.")
         campaign_state = {}
         result_output, dice_result = GameEngine._resolve_dice_check(
+            llm_output, {}, campaign_state
+        )
+        assert dice_result is None
+        assert result_output.narration == "Normal turn."
+
+
+class TestProcessPuzzleTrigger:
+    def test_puzzle_trigger_creates_state(self):
+        llm_output = LLMTurnOutput(narration="A sphinx blocks your path.")
+        llm_output.puzzle_trigger = PuzzleTrigger(
+            puzzle_type="riddle",
+            context="sphinx encounter",
+            difficulty="medium",
+        )
+        campaign_state = {}
+        GameEngine._process_puzzle_trigger(llm_output, campaign_state)
+        assert "_active_puzzle" in campaign_state
+        assert campaign_state["_active_puzzle"]["puzzle_type"] == "riddle"
+        # Question should be appended to narration
+        assert campaign_state["_active_puzzle"]["question"] in llm_output.narration
+
+    def test_puzzle_trigger_from_dict(self):
