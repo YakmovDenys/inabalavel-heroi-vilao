@@ -226,3 +226,24 @@ class TestPreLLMPuzzleMinigame:
             answer="clock",
             max_attempts=3,
         )
+        context = TurnContext(
+            campaign_id="c1",
+            actor_id="a1",
+            session_id=None,
+            action="wrong answer",
+            campaign_state={"_active_puzzle": puzzle.to_dict()},
+            campaign_summary="",
+            campaign_characters={},
+            player_state={},
+            player_level=1,
+            player_xp=0,
+            recent_turns=[],
+            start_row_version=1,
+            now=None,
+        )
+        turn_input = ResolveTurnInput(campaign_id="c1", actor_id="a1", action="wrong answer")
+        GameEngine._pre_llm_puzzle_minigame(context, turn_input)
+        result = context.campaign_state.get("_puzzle_result")
+        assert result is not None
+        assert result["correct"] is False
+
