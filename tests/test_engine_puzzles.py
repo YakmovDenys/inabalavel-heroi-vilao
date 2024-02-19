@@ -184,3 +184,24 @@ class TestProcessMinigameChallenge:
 
 
 class TestPreLLMPuzzleMinigame:
+    def test_puzzle_answer_validation(self):
+        puzzle = PuzzleState(
+            puzzle_type="riddle",
+            context="test",
+            difficulty="easy",
+            question="What has hands but can't clap?",
+            answer="clock",
+            accept_patterns=["a clock"],
+            hints=["tick tock"],
+            max_attempts=3,
+        )
+        context = TurnContext(
+            campaign_id="c1",
+            actor_id="a1",
+            session_id=None,
+            action="clock",
+            campaign_state={"_active_puzzle": puzzle.to_dict()},
+            campaign_summary="",
+            campaign_characters={},
+            player_state={},
+            player_level=1,
