@@ -121,3 +121,24 @@ class TestProcessPuzzleTrigger:
         assert campaign_state["_active_puzzle"]["question"] in llm_output.narration
 
     def test_puzzle_trigger_from_dict(self):
+        llm_output = LLMTurnOutput(narration="A locked door.")
+        llm_output.puzzle_trigger = {
+            "puzzle_type": "math",
+            "context": "combination lock",
+            "difficulty": "easy",
+        }
+        campaign_state = {}
+        GameEngine._process_puzzle_trigger(llm_output, campaign_state)
+        assert "_active_puzzle" in campaign_state
+        assert campaign_state["_active_puzzle"]["puzzle_type"] == "math"
+
+    def test_no_trigger(self):
+        llm_output = LLMTurnOutput(narration="Normal turn.")
+        campaign_state = {}
+        GameEngine._process_puzzle_trigger(llm_output, campaign_state)
+        assert "_active_puzzle" not in campaign_state
+
+
+class TestProcessMinigameChallenge:
+    def test_minigame_challenge_creates_state(self):
+        llm_output = LLMTurnOutput(narration="The innkeeper challenges you to a game.")
