@@ -163,3 +163,24 @@ class TestProcessMinigameChallenge:
         }
         campaign_state = {}
         GameEngine._process_minigame_challenge(llm_output, campaign_state)
+        assert "_active_minigame" in campaign_state
+
+    def test_unknown_game_type_ignored(self):
+        llm_output = LLMTurnOutput(narration="Play chess!")
+        llm_output.minigame_challenge = MinigameChallenge(
+            game_type="chess",
+            opponent_slug="wizard",
+            stakes="kingdom",
+        )
+        campaign_state = {}
+        GameEngine._process_minigame_challenge(llm_output, campaign_state)
+        assert "_active_minigame" not in campaign_state
+
+    def test_no_challenge(self):
+        llm_output = LLMTurnOutput(narration="Normal turn.")
+        campaign_state = {}
+        GameEngine._process_minigame_challenge(llm_output, campaign_state)
+        assert "_active_minigame" not in campaign_state
+
+
+class TestPreLLMPuzzleMinigame:
