@@ -142,3 +142,24 @@ class TestProcessPuzzleTrigger:
 class TestProcessMinigameChallenge:
     def test_minigame_challenge_creates_state(self):
         llm_output = LLMTurnOutput(narration="The innkeeper challenges you to a game.")
+        llm_output.minigame_challenge = MinigameChallenge(
+            game_type="tic_tac_toe",
+            opponent_slug="innkeeper",
+            stakes="the old map",
+        )
+        campaign_state = {}
+        GameEngine._process_minigame_challenge(llm_output, campaign_state)
+        assert "_active_minigame" in campaign_state
+        assert campaign_state["_active_minigame"]["game_type"] == "tic_tac_toe"
+        # Board should be in narration
+        assert "A" in llm_output.narration  # column headers
+
+    def test_minigame_from_dict(self):
+        llm_output = LLMTurnOutput(narration="Roll the dice!")
+        llm_output.minigame_challenge = {
+            "game_type": "dice_duel",
+            "opponent_slug": "gambler",
+            "stakes": "gold",
+        }
+        campaign_state = {}
+        GameEngine._process_minigame_challenge(llm_output, campaign_state)
