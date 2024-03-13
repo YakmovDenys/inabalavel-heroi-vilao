@@ -20247,3 +20247,2356 @@ class GameEmulator:
         registry = self._campaign_player_registry(
             str(campaign.id), self._session_factory
         )
+        by_slug = registry.get("by_slug", {})
+        actor_slug = str(default_meta.get("actor_player_slug") or "").strip()
+        visible_player_slugs: List[str] = []
+        visible_actor_ids: List[str] = []
+
+        raw_player_slugs = raw_visibility.get("player_slugs")
+        if isinstance(raw_player_slugs, list):
+            player_items = raw_player_slugs
+        elif isinstance(raw_player_slugs, str):
+            player_items = [raw_player_slugs]
+        else:
+            player_items = []
+
+        seen_player_slugs: set[str] = set()
+        for item in player_items:
+            slug = self._player_slug_key(item)
+            if not slug or slug in seen_player_slugs:
+                continue
+            resolved = by_slug.get(slug)
+            if resolved is None:
+                continue
+            seen_player_slugs.add(slug)
+            visible_player_slugs.append(slug)
+            resolved_actor_id = resolved.get("actor_id")
+            if isinstance(resolved_actor_id, str) and resolved_actor_id:
+                visible_actor_ids.append(resolved_actor_id)
+
+        if scope in {"private", "limited", "local"} and actor_slug:
+            if actor_slug not in seen_player_slugs:
+                visible_player_slugs.insert(0, actor_slug)
+                seen_player_slugs.add(actor_slug)
+            actor_actor_id = default_meta.get("actor_actor_id")
+            if isinstance(actor_actor_id, str) and actor_actor_id and actor_actor_id not in visible_actor_ids:
+                visible_actor_ids.insert(0, actor_actor_id)
+
+        aware_npc_slugs: List[str] = []
+        characters = self.get_campaign_characters(campaign)
+        raw_npc_slugs = raw_visibility.get("npc_slugs")
+        if isinstance(raw_npc_slugs, list):
+            npc_items = raw_npc_slugs
+        elif isinstance(raw_npc_slugs, str):
+            npc_items = [raw_npc_slugs]
+        else:
+            npc_items = []
+        seen_npc_slugs: set[str] = set()
+        for item in npc_items:
+            slug = str(item or "").strip()
+            if not slug or slug in seen_npc_slugs:
+                continue
+            if isinstance(characters, dict) and self._resolve_existing_character_slug(
+                characters, slug
+            ):
+                resolved_slug = self._resolve_existing_character_slug(characters, slug)
+                if resolved_slug and resolved_slug not in seen_npc_slugs:
+                    aware_npc_slugs.append(resolved_slug)
+                    seen_npc_slugs.add(resolved_slug)
+
+        reason = self._trim_text(str(raw_visibility.get("reason") or "").strip(), 240)
+        location_key = str(default_meta.get("location_key") or "").strip()
+        return {
+            "scope": scope,
+            "actor_player_slug": actor_slug or None,
+            "actor_actor_id": default_meta.get("actor_actor_id"),
+            "visible_player_slugs": visible_player_slugs,
+            "visible_actor_ids": visible_actor_ids,
+            "location_key": location_key or None,
+            "context_key": str(raw_visibility.get("context_key") or "").strip() or None,
+            "aware_npc_slugs": aware_npc_slugs,
+            "reason": reason or None,
+            "source": "model",
+        }
+
+    @staticmethod
+    def _resolved_turn_visibility_keys(
+        turn_visibility: Dict[str, object],
+        *,
+        scene_output_raw: object,
+        player_state_update: object,
+        fallback_location_key: str = "",
+    ) -> Dict[str, Optional[str]]:
+        location_key = ""
+        context_key = ""
+        if isinstance(scene_output_raw, dict):
+            location_key = str(scene_output_raw.get("location_key") or "").strip()
+            context_key = str(scene_output_raw.get("context_key") or "").strip()
+        if not location_key and isinstance(player_state_update, dict):
+            location_key = str(player_state_update.get("location") or "").strip()
+        if not location_key:
+            location_key = str(
+                turn_visibility.get("location_key") or fallback_location_key or ""
+            ).strip()
+        if not context_key:
+            context_key = str(turn_visibility.get("context_key") or "").strip()
+        return {
+            "location_key": location_key or None,
+            "context_key": context_key or None,
+        }
+
+    def _turn_visible_to_npc(
+        self,
+        turn: Turn,
+        npc_slug: str,
+        participant_aliases: Optional[Dict[str, str]] = None,
+    ) -> bool:
+        """Check whether *npc_slug* would plausibly know about *turn*.
+
+        An NPC "knows" about a turn if:
+        - The turn has public scope, OR
+        - The NPC appeared as speaker/actor/listener/aware_npc in any beat
+        """
+        meta = self._safe_turn_meta(turn)
+        visibility = meta.get("visibility")
+        if isinstance(visibility, dict):
+            scope = str(visibility.get("scope") or "").strip().lower()
+            if scope in {"", "public"}:
+                return True
+        elif not visibility:
+            # Legacy turns without visibility metadata -- treat as public
+            return True
+
+        slug_norm = self._player_slug_key(npc_slug)
+        if participant_aliases and slug_norm in participant_aliases:
+            slug_norm = participant_aliases[slug_norm]
+        if not slug_norm:
+            return False
+
+        def _canonical_slug(raw: object) -> str:
+            slug = self._player_slug_key(raw)
+            if participant_aliases and slug in participant_aliases:
+                return participant_aliases[slug]
+            return slug
+
+        # Check scene_output beats for NPC presence
+        scene_output = meta.get("scene_output")
+        if isinstance(scene_output, dict):
+            beats = scene_output.get("beats")
+            if isinstance(beats, list):
+                for beat in beats:
+                    if not isinstance(beat, dict):
+                        continue
+                    if _canonical_slug(beat.get("speaker")) == slug_norm:
+                        return True
+                    for field in ("actors", "listeners", "aware_npc_slugs"):
+                        entries = beat.get(field)
+                        if isinstance(entries, list):
+                            for entry in entries:
+                                if _canonical_slug(entry) == slug_norm:
+                                    return True
+
+        # Check turn-level visibility participant lists
+        if isinstance(visibility, dict):
+            for field in ("visible_player_slugs",):
+                raw = visibility.get(field)
+                if isinstance(raw, list):
+                    for entry in raw:
+                        if _canonical_slug(entry) == slug_norm:
+                            return True
+
+        return False
+
+    def _participant_aliases_for_lcd(
+        self,
+        campaign_id: str,
+        *,
+        characters: Optional[Dict[str, dict]] = None,
+    ) -> Dict[str, str]:
+        """Return unambiguous player/NPC aliases used by LCD filtering."""
+        alias_targets: Dict[str, set[str]] = {}
+
+        def _add_alias(raw: object, canonical: object) -> None:
+            alias = self._player_slug_key(raw)
+            target = self._player_slug_key(canonical)
+            if alias and target:
+                alias_targets.setdefault(alias, set()).add(target)
+
+        registry = self._campaign_player_registry(str(campaign_id), self._session_factory)
+        for raw_actor_id, info in registry.get("by_actor_id", {}).items():
+            actor_id = str(raw_actor_id or "").strip()
+            if not actor_id or not isinstance(info, dict):
+                continue
+            name = str(info.get("name") or "").strip()
+            canonical_slug = (
+                self._player_slug_key(name)
+                or self._player_slug_key(info.get("slug"))
+                or self._player_visibility_slug(actor_id)
+            )
+            if not canonical_slug:
+                continue
+            _add_alias(info.get("slug"), canonical_slug)
+            _add_alias(name, canonical_slug)
+            _add_alias(actor_id, canonical_slug)
+            _add_alias(self._player_visibility_slug(actor_id), canonical_slug)
+            if name:
+                for part in re.split(r"[\s\-]+", name):
+                    if len(part) >= 3:
+                        _add_alias(part, canonical_slug)
+
+        character_rows = characters
+        if character_rows is None:
+            with self._session_factory() as session:
+                campaign = session.get(Campaign, str(campaign_id))
+            character_rows = self.get_campaign_characters(campaign) if campaign is not None else {}
+        if isinstance(character_rows, dict):
+            for raw_slug, row in character_rows.items():
+                canonical_slug = self._player_slug_key(raw_slug)
+                if not canonical_slug:
+                    continue
+                _add_alias(raw_slug, canonical_slug)
+                if isinstance(row, dict):
+                    name = str(row.get("name") or "").strip()
+                    _add_alias(name, canonical_slug)
+                    if name:
+                        for part in re.split(r"[\s\-]+", name):
+                            if len(part) >= 3:
+                                _add_alias(part, canonical_slug)
+
+        return {
+            alias: next(iter(targets))
+            for alias, targets in alias_targets.items()
+            if len(targets) == 1
+        }
+
+    def _turn_visible_to_all_scene_npcs(
+        self,
+        turn: Turn,
+        npc_slugs: set[str],
+        participant_aliases: Optional[Dict[str, str]] = None,
+    ) -> bool:
+        """Return True only if ALL listed NPCs would know about this turn."""
+        for npc_slug in npc_slugs:
+            if not self._turn_visible_to_npc(
+                turn,
+                npc_slug,
+                participant_aliases=participant_aliases,
+            ):
+                return False
+        return True
+
+    def _actor_local_player_turn_visible_to_scene_lcd(
+        self,
+        turn: Turn,
+        *,
+        viewer_actor_id: str,
+        viewer_location_key_norm: str,
+    ) -> bool:
+        if str(getattr(turn, "kind", "") or "").strip() != "player":
+            return False
+        if str(getattr(turn, "actor_id", "") or "").strip() != str(
+            viewer_actor_id or ""
+        ).strip():
+            return False
+        meta = self._safe_turn_meta(turn)
+        visibility = meta.get("visibility")
+        scope = "public"
+        turn_location_keys = {
+            self._normalize_location_key(meta.get("location_key")),
+        }
+        if isinstance(visibility, dict):
+            scope = str(visibility.get("scope") or "").strip().lower() or "public"
+            turn_location_keys.add(
+                self._normalize_location_key(visibility.get("location_key"))
+            )
+        if scope in {"private", "limited"}:
+            return False
+        if scope in {"", "public"}:
+            return True
+        turn_location_keys = {key for key in turn_location_keys if key}
+        return bool(
+            scope == "local"
+            and viewer_location_key_norm
+            and turn_location_keys
+            and viewer_location_key_norm in turn_location_keys
+        )
+
+    def _beat_visible_to_all_scene_npcs(
+        self,
+        beat: Dict[str, object],
+        npc_slugs: set[str],
+        participant_aliases: Optional[Dict[str, str]] = None,
+    ) -> bool:
+        if not npc_slugs:
+            return True
+        beat_visibility = str(beat.get("visibility") or "").strip().lower()
+        if beat_visibility in {"", "public"}:
+            return True
+
+        def _canonical_slug(raw: object) -> str:
+            slug = self._player_slug_key(raw)
+            if participant_aliases and slug in participant_aliases:
+                return participant_aliases[slug]
+            return slug
+
+        beat_npc_slugs = {
+            _canonical_slug(entry)
+            for entry in (
+                list(beat.get("actors") or [])
+                + list(beat.get("listeners") or [])
+                + list(beat.get("aware_npc_slugs") or [])
+                + [beat.get("speaker")]
+            )
+            if _canonical_slug(entry)
+        }
+        return all(
+            _canonical_slug(npc_slug) in beat_npc_slugs
+            for npc_slug in npc_slugs
+            if _canonical_slug(npc_slug)
+        )
+
+    def _recent_turn_receiver_hints(
+        self,
+        campaign: Campaign,
+        *,
+        viewer_actor_id: str,
+        party_snapshot: List[Dict[str, object]],
+        player_state: Dict[str, object],
+    ) -> Dict[str, List[str]]:
+        player_slugs: List[str] = []
+        seen_player_slugs: set[str] = set()
+        for entry in party_snapshot:
+            if not isinstance(entry, dict):
+                continue
+            raw_actor_id = entry.get("actor_id")
+            actor_id = str(raw_actor_id or "").strip()
+            if actor_id and actor_id == viewer_actor_id:
+                continue
+            slug = self._player_slug_key(
+                entry.get("player_slug") or entry.get("name") or ""
+            )
+            if slug and slug not in seen_player_slugs:
+                seen_player_slugs.add(slug)
+                player_slugs.append(slug)
+        npc_slugs = sorted(self._active_scene_npc_slugs(campaign, player_state))
+        return {
+            "player_slugs": player_slugs[:8],
+            "npc_slugs": npc_slugs[:12],
+        }
+
+    def _turn_relevant_to_scene_receivers(
+        self,
+        turn: Turn,
+        *,
+        requested_player_slugs: set[str],
+        requested_npc_slugs: set[str],
+    ) -> bool:
+        meta = self._safe_turn_meta(turn)
+        visibility = meta.get("visibility")
+        if not isinstance(visibility, dict):
+            return False
+        scope = str(visibility.get("scope") or "").strip().lower()
+        if scope not in {"private", "limited"}:
+            return False
+
+        aware_npc_slugs = {
+            str(item or "").strip()
+            for item in list(visibility.get("aware_npc_slugs") or [])
+            if str(item or "").strip()
+        }
+
+        visible_player_slugs = {
+            self._player_slug_key(item)
+            for item in list(visibility.get("visible_player_slugs") or [])
+            if self._player_slug_key(item)
+        }
+        player_match = True
+        npc_match = True
+        if requested_player_slugs:
+            player_match = bool(
+                visible_player_slugs.intersection(requested_player_slugs)
+            )
+        if requested_npc_slugs:
+            npc_match = bool(aware_npc_slugs.intersection(requested_npc_slugs))
+        return player_match and npc_match
+
+    def _turn_relevant_to_requested_npc_history(
+        self,
+        turn: Turn,
+        *,
+        requested_npc_slugs: set[str],
+    ) -> bool:
+        for raw_slug in requested_npc_slugs:
+            npc_slug = self._player_slug_key(raw_slug)
+            if npc_slug and self._turn_visible_to_npc(turn, npc_slug):
+                return True
+        return False
+
+    def _turn_visible_in_recent_turns_context(
+        self,
+        turn: Turn,
+        *,
+        viewer_actor_id: str,
+        viewer_slug: str,
+        viewer_location_key: str,
+        viewer_private_context_key: str,
+    ) -> bool:
+        meta = self._safe_turn_meta(turn)
+        if bool(meta.get("suppress_context")):
+            return False
+        if str(getattr(turn, "actor_id", "") or "").strip() == str(viewer_actor_id or "").strip():
+            return True
+        visibility = meta.get("visibility")
+        if isinstance(visibility, dict):
+            scope = str(visibility.get("scope") or "").strip().lower()
+            turn_context_key = str(
+                visibility.get("context_key") or meta.get("context_key") or ""
+            ).strip()
+            turn_location_keys = {
+                k for k in (
+                    self._normalize_location_key(visibility.get("location_key")),
+                    self._normalize_location_key(meta.get("location_key")),
+                ) if k
+            }
+            viewer_location_key_norm = self._normalize_location_key(viewer_location_key)
+            if scope in {"", "public"}:
+                return True
+            if scope == "local":
+                return bool(
+                    viewer_location_key_norm
+                    and turn_location_keys
+                    and viewer_location_key_norm in turn_location_keys
+                ) or self._viewer_participated_in_turn_scene_output(
+                    turn,
+                    viewer_actor_id=viewer_actor_id,
+                    viewer_slug=viewer_slug,
+                )
+            if scope in {"private", "limited"} and turn_context_key:
+                return self._turn_visible_to_viewer(
+                    turn,
+                    viewer_actor_id,
+                    viewer_slug,
+                    viewer_location_key,
+                )
+            return False
+        return self._turn_visible_to_viewer(
+            turn,
+            viewer_actor_id,
+            viewer_slug,
+            viewer_location_key,
+        )
+
+    def _recent_turns_text_for_viewer(
+        self,
+        campaign: Campaign,
+        turns: List[Turn],
+        *,
+        viewer_actor_id: str,
+        viewer_slug: str,
+        viewer_location_key: str,
+        viewer_private_context_key: str,
+        requested_player_slugs: set[str],
+        requested_npc_slugs: set[str],
+        scene_npc_slugs: Optional[set[str]] = None,
+        focus_on_requested_receivers: bool = False,
+    ) -> str:
+        recent_lines: List[str] = []
+        _OOC_RE = re.compile(r"^\s*\[OOC\b", re.IGNORECASE)
+        _ERROR_PHRASES = (
+            "a hollow silence answers",
+            "the world shifts, but nothing clear emerges",
+        )
+        viewer_location_key_norm = self._normalize_location_key(viewer_location_key)
+        registry = self._campaign_player_registry(
+            str(campaign.id), self._session_factory
+        )
+        player_names: Dict[str, str] = {}
+        participant_aliases: Dict[str, str] = {}
+        for raw_actor_id, info in registry.get("by_actor_id", {}).items():
+            actor_id = str(raw_actor_id or "").strip()
+            if not actor_id:
+                continue
+            name = str(info.get("name") or "").strip()
+            if name:
+                player_names[actor_id] = name
+            canonical_slug = (
+                self._player_slug_key(name)
+                or self._player_slug_key(info.get("slug"))
+                or self._player_visibility_slug(actor_id)
+            )
+            if canonical_slug:
+                alias_values = [
+                    info.get("slug"),
+                    name,
+                    actor_id,
+                    self._player_visibility_slug(actor_id),
+                ]
+                if name:
+                    alias_values.extend(
+                        part for part in re.split(r"[\s\-]+", name) if len(part) >= 3
+                    )
+                for raw_alias in alias_values:
+                    alias_slug = self._player_slug_key(raw_alias)
+                    if alias_slug:
+                        participant_aliases[alias_slug] = canonical_slug
+        participant_aliases = self._participant_aliases_for_lcd(
+            str(campaign.id),
+            characters=self.get_campaign_characters(campaign),
+        )
+
+        _is_individual_clocks = self._time_model_from_state(
+            self.get_campaign_state(campaign)
+        ) == self.TIME_MODEL_INDIVIDUAL_CLOCKS
+        for turn in turns:
+            content = (turn.content or "").strip()
+            if not content:
+                continue
+            meta = self._safe_turn_meta(turn)
+            if bool(meta.get("suppress_context")):
+                continue
+            if focus_on_requested_receivers and (
+                requested_player_slugs or requested_npc_slugs
+            ):
+                visible = False
+            else:
+                visible = self._turn_visible_in_recent_turns_context(
+                    turn,
+                    viewer_actor_id=viewer_actor_id,
+                    viewer_slug=viewer_slug,
+                    viewer_location_key=viewer_location_key,
+                    viewer_private_context_key=viewer_private_context_key,
+                )
+            if (
+                not visible
+                and (requested_player_slugs or requested_npc_slugs)
+                and not scene_npc_slugs
+                and turn.actor_id == viewer_actor_id
+                and self._turn_relevant_to_scene_receivers(
+                    turn,
+                    requested_player_slugs=requested_player_slugs,
+                    requested_npc_slugs=requested_npc_slugs,
+                )
+            ):
+                visible = True
+            if (
+                not visible
+                and requested_npc_slugs
+                and not scene_npc_slugs
+                and self._turn_relevant_to_requested_npc_history(
+                    turn,
+                    requested_npc_slugs=requested_npc_slugs,
+                )
+            ):
+                visible = True
+            if not visible:
+                continue
+            # LCD filtering: skip turns that scene NPCs don't know about
+            if scene_npc_slugs and not self._turn_visible_to_all_scene_npcs(
+                turn,
+                scene_npc_slugs,
+                participant_aliases=participant_aliases,
+            ):
+                if not self._actor_local_player_turn_visible_to_scene_lcd(
+                    turn,
+                    viewer_actor_id=viewer_actor_id,
+                    viewer_location_key_norm=viewer_location_key_norm,
+                ):
+                    continue
+
+            _strip_time = (
+                _is_individual_clocks
+                and str(getattr(turn, "actor_id", "") or "").strip() != str(viewer_actor_id or "").strip()
+            )
+            scene_output_lines = self._scene_output_recent_lines(
+                turn,
+                self.get_campaign_state(campaign),
+                meta.get("scene_output"),
+                viewer_actor_id=viewer_actor_id,
+                viewer_slug=viewer_slug,
+                viewer_location_key=viewer_location_key,
+                viewer_private_context_key=viewer_private_context_key,
+                requested_npc_slugs=requested_npc_slugs,
+                scene_npc_slugs=scene_npc_slugs,
+                participant_aliases=participant_aliases,
+                strip_time=_strip_time,
+            )
+            if scene_output_lines and turn.kind == "narrator":
+                recent_lines.extend(scene_output_lines)
+                continue
+
+            campaign_state = self.get_campaign_state(campaign)
+            if turn.kind == "player":
+                if _OOC_RE.match(content):
+                    continue
+                clipped = self._strip_inventory_mentions(content)
+                if not clipped:
+                    continue
+                name = player_names.get(str(turn.actor_id or ""))
+                recent_lines.extend(
+                    self._recent_turn_fallback_lines(
+                        turn,
+                        campaign_state,
+                        content_text=clipped,
+                        player_name=name,
+                        strip_time=_strip_time,
+                    )
+                )
+            elif turn.kind == "narrator":
+                if content.lower() in _ERROR_PHRASES:
+                    continue
+                clipped = self._strip_narration_footer(content)
+                if not clipped:
+                    continue
+                recent_lines.extend(
+                    self._recent_turn_fallback_lines(
+                        turn,
+                        campaign_state,
+                        content_text=clipped,
+                        strip_time=_strip_time,
+                    )
+                )
+        return "\n".join(recent_lines) if recent_lines else "None"
+
+    def _recent_turns_location_hint(
+        self,
+        turns: List[Turn],
+        *,
+        viewer_actor_id: str,
+        viewer_slug: str,
+        viewer_location_key: str,
+        viewer_private_context_key: str,
+    ) -> Dict[str, str]:
+        current_location = str(viewer_location_key or "").strip().lower() or "unknown-room"
+        current_location_norm = self._normalize_location_key(current_location)
+        last_other_location = ""
+        for turn in reversed(turns):
+            if not self._turn_visible_to_viewer(
+                turn,
+                viewer_actor_id,
+                viewer_slug,
+                viewer_location_key,
+            ):
+                continue
+            meta = self._safe_turn_meta(turn)
+            visibility = meta.get("visibility")
+            turn_location = ""
+            if isinstance(visibility, dict):
+                turn_location = str(visibility.get("location_key") or "").strip().lower()
+            if not turn_location:
+                turn_location = str(meta.get("location_key") or "").strip().lower()
+            if not turn_location:
+                continue
+            if self._normalize_location_key(turn_location) != current_location_norm:
+                last_other_location = turn_location
+                break
+        return {
+            "current_location_key": current_location,
+            "last_other_location_key": last_other_location or "none",
+        }
+
+    def _recent_turn_fallback_lines(
+        self,
+        turn: Turn,
+        campaign_state: Dict[str, object],
+        *,
+        content_text: str,
+        player_name: str = "",
+        strip_time: bool = False,
+    ) -> List[str]:
+        text = str(content_text or "").strip()
+        if not text:
+            return []
+        turn_number = int(getattr(turn, "id", 0) or 0)
+        index = (
+            campaign_state.get(self.TURN_TIME_INDEX_KEY)
+            if isinstance(campaign_state, dict)
+            else {}
+        )
+        if not isinstance(index, dict):
+            index = {}
+        entry = index.get(str(turn_number))
+        meta = self._safe_turn_meta(turn)
+        visibility = meta.get("visibility")
+        scope = "public"
+        visible_actor_ids: List[str] = []
+        aware_npc_slugs: List[str] = []
+        actor_slug = ""
+        location_key = str(meta.get("location_key") or "").strip() or None
+        context_key = str(meta.get("context_key") or "").strip() or None
+        if isinstance(visibility, dict):
+            scope = str(visibility.get("scope") or "").strip().lower() or "public"
+            actor_slug = self._player_slug_key(
+                visibility.get("actor_player_slug") or ""
+            )
+            location_key = (
+                str(visibility.get("location_key") or location_key or "").strip()
+                or None
+            )
+            context_key = (
+                str(visibility.get("context_key") or context_key or "").strip()
+                or None
+            )
+            for item in list(visibility.get("visible_actor_ids") or []):
+                actor_id = str(item or "").strip()
+                if actor_id and actor_id not in visible_actor_ids:
+                    visible_actor_ids.append(actor_id)
+            aware_npc_slugs = [
+                str(item or "").strip()
+                for item in list(visibility.get("aware_npc_slugs") or [])
+                if str(item or "").strip()
+            ]
+        if not actor_slug and turn.kind == "player":
+            actor_slug = self._player_slug_key(player_name) or f"player-{turn.actor_id}"
+        time_source = entry if isinstance(entry, dict) else meta.get("game_time")
+        beat_type = "player_action" if turn.kind == "player" else "narration"
+        speaker = actor_slug or ("narrator" if turn.kind == "narrator" else "player")
+        actors = [actor_slug] if actor_slug else []
+        beat = {
+            "kind": "beat",
+            "turn_id": turn_number,
+            "index": 0,
+            "type": beat_type,
+            "speaker": speaker,
+            "actors": actors,
+            "listeners": [],
+            "visibility": scope,
+            "visible_actor_ids": visible_actor_ids,
+            "aware_npc_slugs": aware_npc_slugs,
+            "location_key": location_key,
+            "context_key": context_key,
+            "text": text,
+        }
+        if isinstance(time_source, dict) and not strip_time:
+            beat["day"] = (
+                self._coerce_non_negative_int(time_source.get("day", 1), default=1) or 1
+            )
+            beat["hour"] = min(
+                23,
+                max(0, self._coerce_non_negative_int(time_source.get("hour", 0), default=0)),
+            )
+            beat["minute"] = min(
+                59,
+                max(
+                    0,
+                    self._coerce_non_negative_int(time_source.get("minute", 0), default=0),
+                ),
+            )
+        return [
+            json.dumps(
+                self._prune_recent_turn_output_row(beat),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        ]
+
+    # Keys that are TTS-only and should never appear in context output
+    _RECENT_TURN_STRIP_KEYS = {"index", "vocal_intensity"}
+
+    @staticmethod
+    def _prune_recent_turn_output_row(row: object) -> dict[str, object]:
+        if not isinstance(row, dict):
+            return {}
+        cleaned: dict[str, object] = {}
+        for key, value in row.items():
+            if str(key) in GameEmulator._RECENT_TURN_STRIP_KEYS:
+                continue
+            normalized = value
+            if isinstance(normalized, str):
+                normalized = normalized.strip()
+                if key == "visibility" and normalized.lower() == "local":
+                    continue
+            elif isinstance(normalized, list):
+                normalized = [
+                    item.strip() if isinstance(item, str) else item
+                    for item in normalized
+                    if (item.strip() if isinstance(item, str) else item) not in {"", None}
+                ]
+            elif isinstance(normalized, dict):
+                normalized = {
+                    inner_key: inner_value
+                    for inner_key, inner_value in normalized.items()
+                    if inner_value not in ("", None, [], {})
+                }
+            if normalized in ("", None, [], {}):
+                continue
+            cleaned[str(key)] = normalized
+        return cleaned
+
+    def _scene_output_text_from_raw(self, raw_scene_output: object) -> str:
+        if not isinstance(raw_scene_output, dict):
+            return ""
+        raw_beats = raw_scene_output.get("beats")
+        if not isinstance(raw_beats, list):
+            return ""
+        texts: List[str] = []
+        for beat in raw_beats:
+            if not isinstance(beat, dict):
+                continue
+            text = str(
+                beat.get("text") or beat.get("summary") or ""
+            ).strip()
+            if not text:
+                continue
+            texts.append(text)
+        if not texts:
+            return ""
+        return self._trim_text("\n\n".join(texts), self.MAX_NARRATION_CHARS)
+
+    def _normalize_scene_output(
+        self,
+        campaign: Campaign,
+        raw_scene_output: object,
+        *,
+        fallback_narration: str,
+        turn_visibility: Dict[str, object],
+        fallback_location_key: str,
+        actor_actor_id: Optional[str],
+        actor_player_slug: str,
+    ) -> Optional[Dict[str, object]]:
+        base_visibility = (
+            str(turn_visibility.get("scope") or "").strip().lower() or "local"
+        )
+        base_visible_actor_ids: List[str] = []
+        for item in list(turn_visibility.get("visible_actor_ids") or []):
+            actor_id = str(item or "").strip()
+            if actor_id:
+                base_visible_actor_ids.append(actor_id)
+        base_aware_npc_slugs = [
+            str(item or "").strip()
+            for item in list(turn_visibility.get("aware_npc_slugs") or [])
+            if str(item or "").strip()
+        ]
+        scene_output = raw_scene_output if isinstance(raw_scene_output, dict) else {}
+        raw_beats = scene_output.get("beats")
+        if not isinstance(raw_beats, list):
+            raw_beats = []
+
+        characters = self.get_campaign_characters(campaign)
+        beats: List[Dict[str, object]] = []
+        for raw_beat in raw_beats[:24]:
+            if not isinstance(raw_beat, dict):
+                continue
+            text = str(
+                raw_beat.get("text") or raw_beat.get("summary") or ""
+            ).strip()
+            if not text:
+                continue
+            beat_visibility = (
+                str(raw_beat.get("visibility") or "").strip().lower() or base_visibility
+            )
+            if beat_visibility not in {"public", "private", "limited", "local"}:
+                beat_visibility = base_visibility
+            reasoning = self._trim_text(
+                str(raw_beat.get("reasoning") or "").strip(),
+                180,
+            )
+            if not reasoning:
+                if beat_visibility == "private":
+                    reasoning = "Private beat for the acting character."
+                elif beat_visibility == "limited":
+                    reasoning = "Limited beat for explicit participants."
+                elif beat_visibility == "local":
+                    reasoning = "Visible to the current room."
+                else:
+                    reasoning = "Public beat visible to everyone."
+            beat_type = str(raw_beat.get("type") or "narration").strip().lower() or "narration"
+            speaker = str(raw_beat.get("speaker") or "narrator").strip() or "narrator"
+            actors: List[str] = []
+            raw_actors = raw_beat.get("actors")
+            if isinstance(raw_actors, list):
+                for item in raw_actors:
+                    actor_text = str(item or "").strip()
+                    if actor_text and actor_text not in actors:
+                        actors.append(actor_text)
+            elif isinstance(raw_actors, str):
+                actor_text = str(raw_actors or "").strip()
+                if actor_text:
+                    actors.append(actor_text)
+            if not actors and speaker and speaker != "narrator":
+                actors.append(speaker)
+
+            listeners: List[str] = []
+            raw_listeners = raw_beat.get("listeners")
+            if isinstance(raw_listeners, list):
+                for item in raw_listeners:
+                    listener_text = str(item or "").strip()
+                    if listener_text and listener_text not in listeners:
+                        listeners.append(listener_text)
+            elif isinstance(raw_listeners, str):
+                listener_text = str(raw_listeners or "").strip()
+                if listener_text:
+                    listeners.append(listener_text)
+
+            visible_actor_ids: List[str] = []
+            raw_aware_ids = raw_beat.get("visible_actor_ids")
+            if not isinstance(raw_aware_ids, list):
+                raw_aware_ids = raw_beat.get("aware_actor_ids")
+            if isinstance(raw_aware_ids, list):
+                for item in raw_aware_ids:
+                    aware_id = str(item or "").strip()
+                    if aware_id and aware_id not in visible_actor_ids:
+                        visible_actor_ids.append(aware_id)
+            if not visible_actor_ids and beat_visibility in {"private", "limited"}:
+                for item in base_visible_actor_ids:
+                    if item not in visible_actor_ids:
+                        visible_actor_ids.append(item)
+            if not visible_actor_ids and beat_visibility == "private" and actor_actor_id is not None:
+                visible_actor_ids.append(str(actor_actor_id))
+
+            aware_npc_slugs: List[str] = []
+            raw_aware_npcs = raw_beat.get("aware_npc_slugs")
+            if isinstance(raw_aware_npcs, list):
+                for item in raw_aware_npcs:
+                    candidate = str(item or "").strip()
+                    if not candidate:
+                        continue
+                    resolved = (
+                        self._resolve_existing_character_slug(characters, candidate)
+                        if isinstance(characters, dict)
+                        else None
+                    )
+                    final_slug = resolved or candidate
+                    if final_slug not in aware_npc_slugs:
+                        aware_npc_slugs.append(final_slug)
+            if not aware_npc_slugs and beat_visibility in {"private", "limited"}:
+                for slug in base_aware_npc_slugs:
+                    if slug not in aware_npc_slugs:
+                        aware_npc_slugs.append(slug)
+
+            beat_location_key = (
+                str(raw_beat.get("location_key") or "").strip()
+                or str(scene_output.get("location_key") or "").strip()
+                or str(turn_visibility.get("location_key") or "").strip()
+                or str(fallback_location_key or "").strip()
+            )
+            aware_npc_slugs = self._filter_aware_npc_slugs_for_location_key(
+                campaign,
+                beat_location_key,
+                aware_npc_slugs,
+            )
+            beat_context_key = (
+                str(raw_beat.get("context_key") or "").strip()
+                or str(scene_output.get("context_key") or "").strip()
+                or str(turn_visibility.get("context_key") or "").strip()
+            )
+            beats.append(
+                {
+                    "reasoning": reasoning,
+                    "type": beat_type,
+                    "speaker": speaker,
+                    "actors": actors,
+                    "listeners": listeners,
+                    "visibility": beat_visibility,
+                    "visible_actor_ids": visible_actor_ids,
+                    "aware_npc_slugs": aware_npc_slugs,
+                    "text": self._trim_text(text, self.MAX_NARRATION_CHARS),
+                    "location_key": beat_location_key or None,
+                    "context_key": beat_context_key or None,
+                }
+            )
+
+        if not beats:
+            fallback_text = str(fallback_narration or "").strip()
+            if not fallback_text:
+                return None
+            beats = [
+                {
+                    "reasoning": "Compatibility fallback from plain narration.",
+                    "type": "narration",
+                    "speaker": "narrator",
+                    "actors": [],
+                    "listeners": [],
+                    "visibility": base_visibility,
+                    "visible_actor_ids": base_visible_actor_ids
+                    if base_visibility in {"private", "limited"}
+                    else ([] if actor_actor_id is None or base_visibility != "private" else [str(actor_actor_id)]),
+                    "aware_npc_slugs": base_aware_npc_slugs if base_visibility in {"private", "limited"} else [],
+                    "text": self._trim_text(fallback_text, self.MAX_NARRATION_CHARS),
+                    "location_key": str(turn_visibility.get("location_key") or fallback_location_key or "").strip() or None,
+                    "context_key": str(turn_visibility.get("context_key") or "").strip() or None,
+                }
+            ]
+
+        rendered_text = self._trim_text(
+            "\n\n".join(str(beat.get("text") or "").strip() for beat in beats if str(beat.get("text") or "").strip()),
+            self.MAX_NARRATION_CHARS,
+        )
+
+        normalized = {
+            "location_key": (
+                str(scene_output.get("location_key") or "").strip()
+                or str(turn_visibility.get("location_key") or "").strip()
+                or str(fallback_location_key or "").strip()
+                or None
+            ),
+            "context_key": (
+                str(scene_output.get("context_key") or "").strip()
+                or str(turn_visibility.get("context_key") or "").strip()
+                or None
+            ),
+            "actor_player_slug": actor_player_slug or None,
+            "beats": beats,
+            "rendered_text": rendered_text or None,
+        }
+        return normalized
+
+    def _scene_output_rendered_text(
+        self, scene_output: Optional[Dict[str, object]]
+    ) -> str:
+        if not isinstance(scene_output, dict):
+            return ""
+        beats = scene_output.get("beats")
+        if not isinstance(beats, list):
+            return ""
+        texts = [
+            str(beat.get("text") or "").strip()
+            for beat in beats
+            if isinstance(beat, dict) and str(beat.get("text") or "").strip()
+        ]
+        if not texts:
+            return ""
+        return self._trim_text("\n\n".join(texts), self.MAX_NARRATION_CHARS)
+
+    def _scene_output_jsonl(
+        self,
+        *,
+        turn_id: Optional[int],
+        game_time: Dict[str, int],
+        scene_output: Optional[Dict[str, object]],
+        turn_visibility: Optional[Dict[str, object]],
+    ) -> str:
+        if not isinstance(scene_output, dict):
+            return ""
+        beats = scene_output.get("beats")
+        if not isinstance(beats, list) or not beats:
+            return ""
+        lines: List[str] = []
+        header = {
+            "kind": "turn",
+            "turn_id": turn_id,
+            "day": self._coerce_non_negative_int(game_time.get("day", 1), default=1) if isinstance(game_time, dict) else 1,
+            "hour": self._coerce_non_negative_int(game_time.get("hour", 0), default=0) if isinstance(game_time, dict) else 0,
+            "minute": self._coerce_non_negative_int(game_time.get("minute", 0), default=0) if isinstance(game_time, dict) else 0,
+            "location_key": scene_output.get("location_key"),
+            "context_key": scene_output.get("context_key"),
+            "visibility": str((turn_visibility or {}).get("scope") or "").strip().lower() or "local",
+        }
+        lines.append(
+            json.dumps(
+                self._prune_recent_turn_output_row(header),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        )
+        for beat_index, beat in enumerate(beats):
+            if not isinstance(beat, dict):
+                continue
+            raw_vi = beat.get("vocal_intensity")
+            vocal_intensity = None
+            if raw_vi is not None:
+                try:
+                    vocal_intensity = max(0.0, min(2.0, float(raw_vi)))
+                except (TypeError, ValueError):
+                    pass
+            line = {
+                "kind": "beat",
+                "turn_id": turn_id,
+                "index": beat_index,
+                "reasoning": self._context_reasoning_value(beat.get("reasoning")),
+                "type": str(beat.get("type") or "narration").strip(),
+                "speaker": str(beat.get("speaker") or "narrator").strip(),
+                "actors": list(beat.get("actors") or []),
+                "listeners": list(beat.get("listeners") or []),
+                "visibility": str(beat.get("visibility") or "local").strip(),
+                "visible_actor_ids": list(beat.get("visible_actor_ids") or []),
+                "aware_npc_slugs": list(beat.get("aware_npc_slugs") or []),
+                "location_key": beat.get("location_key"),
+                "context_key": beat.get("context_key"),
+                "vocal_intensity": vocal_intensity,
+                "text": str(beat.get("text") or "").strip(),
+            }
+            lines.append(
+                json.dumps(
+                    self._prune_recent_turn_output_row(line),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            )
+        return "\n".join(lines)
+
+    def _scene_output_recent_lines(
+        self,
+        turn: Turn,
+        campaign_state: Dict[str, object],
+        scene_output: object,
+        *,
+        viewer_actor_id: Optional[str] = None,
+        viewer_slug: str = "",
+        viewer_location_key: str = "",
+        viewer_private_context_key: str = "",
+        requested_npc_slugs: Optional[set[str]] = None,
+        scene_npc_slugs: Optional[set[str]] = None,
+        participant_aliases: Optional[Dict[str, str]] = None,
+        strip_time: bool = False,
+    ) -> List[str]:
+        if not isinstance(scene_output, dict):
+            return []
+        beats = scene_output.get("beats")
+        if not isinstance(beats, list) or not beats:
+            return []
+        turn_number = int(getattr(turn, "id", 0) or 0)
+        time_index = campaign_state.get(self.TURN_TIME_INDEX_KEY) if isinstance(campaign_state, dict) else {}
+        if not isinstance(time_index, dict):
+            time_index = {}
+        entry = time_index.get(str(turn_number))
+        meta = self._safe_turn_meta(turn)
+        time_source = entry if isinstance(entry, dict) else meta.get("game_time")
+        beat_lines: List[str] = []
+        meta_location_key_norm = self._normalize_location_key(meta.get("location_key"))
+        fallback_location_key = self._normalize_location_key(
+            scene_output.get("location_key")
+        )
+        fallback_context_key = str(scene_output.get("context_key") or "").strip()
+        viewer_slug_key = self._player_slug_key(viewer_slug)
+        viewer_location_key_norm = self._normalize_location_key(viewer_location_key)
+        viewer_private_context_key_norm = str(viewer_private_context_key or "").strip()
+        is_actor_turn = str(getattr(turn, "actor_id", "") or "").strip() == str(viewer_actor_id or "").strip()
+
+        def _canonical_slug(raw: object) -> str:
+            slug = self._player_slug_key(raw)
+            if participant_aliases and slug in participant_aliases:
+                return participant_aliases[slug]
+            return slug
+
+        for beat_index, beat in enumerate(beats):
+            if not isinstance(beat, dict):
+                continue
+            beat_visibility = str(beat.get("visibility") or "local").strip().lower() or "local"
+            beat_location_keys = {
+                k for k in (
+                    self._normalize_location_key(beat.get("location_key")),
+                    fallback_location_key,
+                    meta_location_key_norm,
+                ) if k
+            }
+            beat_context_key = (
+                str(beat.get("context_key") or "").strip()
+                or fallback_context_key
+            )
+            beat_visible_actor_ids: List[str] = []
+            for item in list(beat.get("visible_actor_ids") or []):
+                aware_id = str(item or "").strip()
+                if aware_id and aware_id not in beat_visible_actor_ids:
+                    beat_visible_actor_ids.append(aware_id)
+            beat_actor_listener_slugs = {
+                _canonical_slug(item)
+                for item in list(beat.get("actors") or []) + list(beat.get("listeners") or [])
+                if _canonical_slug(item)
+            }
+            beat_visible = False
+            if beat_visibility in {"", "public"}:
+                beat_visible = True
+            elif beat_visibility == "local":
+                beat_visible = bool(
+                    is_actor_turn
+                    or (
+                        viewer_actor_id is not None
+                        and str(viewer_actor_id).strip() in beat_visible_actor_ids
+                    )
+                    or (viewer_slug_key and viewer_slug_key in beat_actor_listener_slugs)
+                    or (
+                        viewer_location_key_norm
+                        and beat_location_keys
+                        and viewer_location_key_norm in beat_location_keys
+                    )
+                    or any(
+                        self._state_container_matches_location(
+                            viewer_location_key,
+                            str(raw_location or ""),
+                        )
+                        for raw_location in (
+                            beat.get("location_key"),
+                            scene_output.get("location_key"),
+                            meta.get("location_key"),
+                        )
+                        if viewer_location_key and str(raw_location or "").strip()
+                    )
+                )
+            elif beat_visibility in {"private", "limited"}:
+                beat_visible = (
+                    (viewer_actor_id is not None and str(viewer_actor_id) in beat_visible_actor_ids)
+                    or (viewer_slug_key and viewer_slug_key in beat_actor_listener_slugs)
+                    or (
+                        viewer_private_context_key_norm
+                        and beat_context_key
+                        and viewer_private_context_key_norm == beat_context_key
+                    )
+                )
+            if not beat_visible and requested_npc_slugs and not scene_npc_slugs:
+                beat_npc_slugs = {
+                    _canonical_slug(e)
+                    for e in (
+                        list(beat.get("actors") or [])
+                        + list(beat.get("listeners") or [])
+                        + list(beat.get("aware_npc_slugs") or [])
+                        + [beat.get("speaker")]
+                    )
+                    if _canonical_slug(e)
+                }
+                requested_npc_keys = {
+                    _canonical_slug(npc)
+                    for npc in requested_npc_slugs
+                    if _canonical_slug(npc)
+                }
+                if beat_npc_slugs.intersection(requested_npc_keys):
+                    beat_visible = True
+            if not beat_visible:
+                continue
+            if scene_npc_slugs and not self._beat_visible_to_all_scene_npcs(
+                beat,
+                scene_npc_slugs,
+                participant_aliases=participant_aliases,
+            ):
+                continue
+            raw_vi = beat.get("vocal_intensity")
+            vi_val = None
+            if raw_vi is not None:
+                try:
+                    vi_val = max(0.0, min(2.0, float(raw_vi)))
+                except (TypeError, ValueError):
+                    pass
+            beat_row = {
+                "kind": "beat",
+                "turn_id": turn_number,
+                "index": beat_index,
+                "reasoning": self._context_reasoning_value(beat.get("reasoning")),
+                "type": str(beat.get("type") or "narration").strip(),
+                "speaker": str(beat.get("speaker") or "narrator").strip(),
+                "actors": list(beat.get("actors") or []),
+                "listeners": list(beat.get("listeners") or []),
+                "visibility": str(beat.get("visibility") or "local").strip(),
+                "visible_actor_ids": beat_visible_actor_ids,
+                "aware_npc_slugs": list(beat.get("aware_npc_slugs") or []),
+                "location_key": beat.get("location_key"),
+                "context_key": beat.get("context_key"),
+                "vocal_intensity": vi_val,
+                "text": str(beat.get("text") or "").strip(),
+            }
+            if isinstance(time_source, dict) and not strip_time:
+                beat_row["day"] = self._coerce_non_negative_int(time_source.get("day", 1), default=1) or 1
+                beat_row["hour"] = min(23, max(0, self._coerce_non_negative_int(time_source.get("hour", 0), default=0)))
+                beat_row["minute"] = min(59, max(0, self._coerce_non_negative_int(time_source.get("minute", 0), default=0)))
+            beat_lines.append(
+                json.dumps(
+                    self._prune_recent_turn_output_row(beat_row),
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            )
+        if not beat_lines:
+            return []
+        return beat_lines
+
+    def _compute_recent_turns_metadata(
+        self,
+        recent_turns: List[Turn],
+        *,
+        viewer_actor_id: str,
+        viewer_slug: str,
+    ) -> Dict[str, object]:
+        """Compute quantitative metadata from loaded recent_turns for dynamic RECENT_TURNS_NOTE."""
+        turn_count = len(recent_turns)
+        time_span_minutes = 0
+        if turn_count >= 2:
+            first_created = getattr(recent_turns[-1], "created_at", None)
+            last_created = getattr(recent_turns[0], "created_at", None)
+            if first_created and last_created:
+                try:
+                    delta = (last_created - first_created).total_seconds()
+                    time_span_minutes = max(0, int(delta / 60))
+                except Exception:
+                    pass
+        speaker_counts: Dict[str, int] = {}
+        listener_counts: Dict[str, int] = {}
+        private_turn_count = 0
+        viewer_last_turn_ago = turn_count  # default: never acted
+        viewer_slug_lower = (viewer_slug or "").strip().lower()
+        for idx, turn in enumerate(recent_turns):
+            meta = self._safe_turn_meta(turn)
+            visibility = meta.get("visibility")
+            if isinstance(visibility, dict):
+                scope = str(visibility.get("scope") or "").strip().lower()
+                if scope in {"private", "limited"}:
+                    private_turn_count += 1
+            # Check if viewer acted this turn
+            actor_slug = ""
+            if isinstance(visibility, dict):
+                actor_slug = str(visibility.get("actor_player_slug") or "").strip().lower()
+            if not actor_slug:
+                actor_slug = self._player_slug_key(meta.get("actor_player_slug") or "")
+            if viewer_slug_lower and actor_slug == viewer_slug_lower and idx < viewer_last_turn_ago:
+                viewer_last_turn_ago = idx
+            # Extract speakers/listeners from beats
+            scene_output = meta.get("scene_output")
+            if isinstance(scene_output, dict):
+                beats = scene_output.get("beats")
+                if isinstance(beats, list):
+                    for beat in beats:
+                        if not isinstance(beat, dict):
+                            continue
+                        spk = str(beat.get("speaker") or "").strip()
+                        if spk and spk != "narrator":
+                            speaker_counts[spk] = speaker_counts.get(spk, 0) + 1
+                        for lis in (beat.get("listeners") or []):
+                            lis_str = str(lis or "").strip()
+                            if lis_str:
+                                listener_counts[lis_str] = listener_counts.get(lis_str, 0) + 1
+        active_speakers = [
+            name for name, _ in sorted(speaker_counts.items(), key=lambda x: -x[1])
+        ][:6]
+        active_listeners = sorted(listener_counts.items(), key=lambda x: -x[1])[:6]
+        return {
+            "turn_count": turn_count,
+            "time_span_minutes": time_span_minutes,
+            "active_speakers": active_speakers,
+            "active_listeners": active_listeners,
+            "private_turn_count": private_turn_count,
+            "viewer_last_turn_ago": viewer_last_turn_ago if viewer_last_turn_ago < turn_count else None,
+        }
+
+    def _turn_embedding_metadata(
+        self,
+        *,
+        visibility: Optional[Dict[str, object]],
+        actor_player_slug: object,
+        location_key: object,
+        session_id: object,
+    ) -> Dict[str, object]:
+        visibility = visibility if isinstance(visibility, dict) else {}
+        return {
+            "actor_player_slug": self._player_slug_key(actor_player_slug),
+            "visibility_scope": str(visibility.get("scope") or "public").strip().lower(),
+            "visible_player_slugs": list(visibility.get("visible_player_slugs") or []),
+            "visible_actor_ids": list(visibility.get("visible_actor_ids") or []),
+            "aware_npc_slugs": list(visibility.get("aware_npc_slugs") or []),
+            "location_key": str(location_key or "").strip(),
+            "session_id": session_id,
+        }
+
+    def _memory_tool_text_value(self, text: object, max_chars: int = 4000) -> str:
+        value = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+        if len(value) > max_chars:
+            value = value[:max_chars].rsplit(" ", 1)[0].strip() + "..."
+        return value
+
+    def _memory_tool_jsonl(self, records: List[Dict[str, object]]) -> str:
+        lines: List[str] = []
+        for record in records:
+            if not isinstance(record, dict):
+                continue
+            lines.append(json.dumps(record, ensure_ascii=True, separators=(",", ":")))
+        return "\n".join(lines) if lines else "None"
+
+    # ── State Update / Merge ──────────────────────────────────────────────
+
+    def _merge_state_update_with_conflict_resolution(
+        self,
+        authoritative_state: Dict[str, object],
+        delta_update: Dict[str, object],
+    ) -> Dict[str, object]:
+        """Deep-merge *delta_update* into *authoritative_state* with per-key
+        conflict resolution suitable for concurrent Phase 3 commits.
+
+        Rules:
+        * ``game_time`` -- monotonic max (keeps the later time).
+        * ``current_chapter`` / ``current_scene`` -- left for the normal
+          advancement guards that run after this merge.
+        * Nested dicts -- shallow merge (``{**current[key], **delta[key]}``).
+        * Scalar keys -- last-writer-wins (delta overwrites).
+        * ``None`` values -- delete the key (existing ``_apply_state_update``
+          behaviour).
+        """
+        if not isinstance(delta_update, dict):
+            return authoritative_state
+
+        # Handle game_time monotonic-max separately.
+        delta_time = delta_update.get("game_time")
+        if isinstance(delta_time, dict) and delta_time:
+            current_time = authoritative_state.get("game_time", {})
+            if isinstance(current_time, dict):
+                delta_minutes = self._game_time_to_total_minutes(delta_time)
+                current_minutes = self._game_time_to_total_minutes(current_time)
+                if delta_minutes > current_minutes:
+                    authoritative_state["game_time"] = delta_time
+                # else: keep current -- it's already further ahead.
+            else:
+                authoritative_state["game_time"] = delta_time
+            delta_update = {k: v for k, v in delta_update.items() if k != "game_time"}
+
+        # Merge remaining keys.
+        pruned_keys: List[str] = []
+        for key, value in delta_update.items():
+            if value is None:
+                authoritative_state.pop(key, None)
+                pruned_keys.append(key)
+            elif (
+                isinstance(value, str)
+                and value.strip().lower() in self._COMPLETED_VALUES
+            ):
+                authoritative_state.pop(key, None)
+                pruned_keys.append(key)
+            elif isinstance(value, dict):
+                existing = authoritative_state.get(key)
+                if isinstance(existing, dict):
+                    # Shallow merge: delta keys overwrite, existing keys retained.
+                    merged = {**existing, **value}
+                    # Honour None deletes within nested dict.
+                    merged = {k: v for k, v in merged.items() if v is not None}
+                    authoritative_state[key] = merged
+                else:
+                    authoritative_state[key] = value
+            else:
+                authoritative_state[key] = value
+
+        if pruned_keys:
+            self._auto_resolve_stale_plot_threads(authoritative_state, pruned_keys)
+        return authoritative_state
+
+    def _merge_character_updates(
+        self,
+        existing_chars: Dict[str, object],
+        delta_updates: Dict[str, object],
+    ) -> Dict[str, object]:
+        """Per-slug merge for character_updates with conflict resolution.
+
+        * Same NPC updated by two turns: merge mutable fields (last-writer-wins
+          per field).
+        * Deletion from either turn: deletion wins.
+        * New NPC from either turn: add.
+        """
+        if not isinstance(delta_updates, dict):
+            return existing_chars
+        for slug, delta_char in delta_updates.items():
+            if delta_char is None:
+                # Deletion wins.
+                existing_chars.pop(slug, None)
+                continue
+            existing = existing_chars.get(slug)
+            if existing is None or not isinstance(existing, dict):
+                existing_chars[slug] = delta_char
+            elif isinstance(delta_char, dict):
+                # Per-field merge.
+                for field_key, field_val in delta_char.items():
+                    if field_val is None:
+                        existing.pop(field_key, None)
+                    else:
+                        existing[field_key] = field_val
+        return existing_chars
+
+    def _ensure_minimum_state_update_contract(
+        self,
+        campaign_state: Dict[str, object],
+        state_update: object,
+    ) -> Dict[str, object]:
+        out = dict(state_update) if isinstance(state_update, dict) else {}
+        current_time = self._extract_game_time_snapshot(campaign_state)
+        start_day_of_week = self._campaign_start_day_of_week(campaign_state)
+        provided_time = out.get("game_time")
+        if isinstance(provided_time, dict):
+            out["game_time"] = self._game_time_from_total_minutes(
+                self._game_time_to_total_minutes(provided_time),
+                start_day_of_week=start_day_of_week,
+            )
+        else:
+            out["game_time"] = self._game_time_from_total_minutes(
+                self._game_time_to_total_minutes(current_time),
+                start_day_of_week=start_day_of_week,
+            )
+        if bool(campaign_state.get("on_rails", False)):
+            out["current_chapter"] = self._coerce_non_negative_int(
+                out.get("current_chapter", campaign_state.get("current_chapter", 0)),
+                default=self._coerce_non_negative_int(
+                    campaign_state.get("current_chapter", 0), default=0
+                ),
+            )
+            out["current_scene"] = self._coerce_non_negative_int(
+                out.get("current_scene", campaign_state.get("current_scene", 0)),
+                default=self._coerce_non_negative_int(
+                    campaign_state.get("current_scene", 0), default=0
+                ),
+            )
+            return out
+
+        active_chapters = self._chapters_for_prompt(
+            campaign_state,
+            active_only=True,
+            limit=1,
+        )
+        active_row = active_chapters[0] if active_chapters else {}
+        default_chapter = self._chapter_slug_key(
+            active_row.get("slug") or campaign_state.get("current_chapter")
+        )
+        default_scene = self._chapter_slug_key(
+            active_row.get("current_scene") or campaign_state.get("current_scene")
+        )
+
+        chapter_slug = self._chapter_slug_key(out.get("current_chapter"))
+        scene_slug = self._chapter_slug_key(out.get("current_scene"))
+
+        # Guard: reject chapter/scene slugs that don't match the chapter plan.
+        # This prevents the model from hallucinating old or nonexistent values.
+        all_chapters = self._chapter_plan_from_state(campaign_state)
+        if chapter_slug and all_chapters and chapter_slug not in all_chapters:
+            self._game_log(
+                "CHAPTER REGRESSION BLOCKED",
+                f"Model sent current_chapter={chapter_slug!r} which is not in "
+                f"chapter plan {sorted(all_chapters.keys())!r}; falling back to {default_chapter!r}",
+            )
+            chapter_slug = ""
+        resolved_chapter = chapter_slug or default_chapter or ""
+        if scene_slug and resolved_chapter and resolved_chapter in all_chapters:
+            valid_scenes = all_chapters[resolved_chapter].get("scenes") or []
+            if valid_scenes and scene_slug not in valid_scenes:
+                self._game_log(
+                    "SCENE REGRESSION BLOCKED",
+                    f"Model sent current_scene={scene_slug!r} which is not in "
+                    f"chapter {resolved_chapter!r} scenes {valid_scenes!r}; falling back to {default_scene!r}",
+                )
+                scene_slug = ""
+        out["current_chapter"] = resolved_chapter
+        out["current_scene"] = scene_slug or default_scene or ""
+        return out
+
+    def _guard_state_null_character_prunes(
+        self,
+        state_update: object,
+        existing_chars: Dict[str, dict],
+        *,
+        resolution_context: str = "",
+        campaign_state: Optional[Dict[str, object]] = None,
+    ) -> Dict[str, object]:
+        if not isinstance(state_update, dict):
+            return {}
+        if not isinstance(existing_chars, dict):
+            return dict(state_update)
+        candidate_deletes: Dict[str, object] = {}
+        for raw_key, value in state_update.items():
+            if value is not None:
+                continue
+            resolved = self._resolve_existing_character_slug(existing_chars, raw_key)
+            if resolved:
+                candidate_deletes[str(raw_key)] = None
+        if not candidate_deletes:
+            return dict(state_update)
+        allowed_deletes = self._sanitize_character_removals(
+            existing_chars,
+            candidate_deletes,
+            resolution_context=resolution_context,
+            campaign_state=campaign_state,
+            counter_key="state_character_prune_blocked",
+        )
+        out = dict(state_update)
+        for raw_key in candidate_deletes.keys():
+            if raw_key not in allowed_deletes:
+                out.pop(raw_key, None)
+        return out
+
+    def _sanitize_character_removals(
+        self,
+        existing_chars: Dict[str, dict],
+        updates: object,
+        *,
+        resolution_context: str = "",
+        campaign_state: Optional[Dict[str, object]] = None,
+        counter_key: str = "character_remove_blocked",
+    ) -> Dict[str, object]:
+        if not isinstance(updates, dict):
+            return {}
+        # Character deletion is now fully model-controlled (reasoning + structured updates).
+        # Keep this hook for compatibility, but do not block removals.
+        return dict(updates)
+
+    def _normalize_story_progression(self, value: object) -> Optional[Dict[str, object]]:
+        if not isinstance(value, dict):
+            return None
+        target = " ".join(str(value.get("target") or "").strip().lower().split())
+        target = target.replace("_", "-")
+        allowed_targets = {"hold", "next-scene", "next-chapter"}
+        if target not in allowed_targets:
+            target = "hold"
+        advance_raw = value.get("advance")
+        if isinstance(advance_raw, bool):
+            advance = advance_raw
+        else:
+            advance_text = " ".join(str(advance_raw or "").strip().lower().split())
+            advance = advance_text in {"1", "true", "yes", "y", "advance"}
+        if target == "hold":
+            advance = False
+        reason = " ".join(str(value.get("reason") or "").strip().split())[:300]
+        return {
+            "advance": advance,
+            "target": target,
+            "reason": reason,
+        }
+
+    def _apply_story_progression_hint(
+        self,
+        campaign_state: Dict[str, object],
+        story_progression: Optional[Dict[str, object]],
+        state_update: Dict[str, object],
+    ) -> bool:
+        if not bool(campaign_state.get("on_rails", False)):
+            return False
+        if not isinstance(state_update, dict):
+            return False
+        if "current_chapter" in state_update or "current_scene" in state_update:
+            return False
+        if not isinstance(story_progression, dict):
+            return False
+        if not bool(story_progression.get("advance")):
+            return False
+
+        outline = campaign_state.get("story_outline")
+        if not isinstance(outline, dict):
+            return False
+        chapters = outline.get("chapters")
+        if not isinstance(chapters, list) or not chapters:
+            return False
+
+        old_ch = self._coerce_non_negative_int(
+            campaign_state.get("current_chapter", 0), default=0
+        )
+        old_sc = self._coerce_non_negative_int(
+            campaign_state.get("current_scene", 0), default=0
+        )
+        old_ch = min(old_ch, len(chapters) - 1)
+        current_entry = chapters[old_ch] if 0 <= old_ch < len(chapters) else {}
+        scenes = current_entry.get("scenes")
+        if not isinstance(scenes, list):
+            scenes = []
+
+        target = str(story_progression.get("target") or "hold")
+        new_ch = old_ch
+        new_sc = old_sc
+        if target == "next-chapter":
+            if old_ch + 1 >= len(chapters):
+                return False
+            new_ch = old_ch + 1
+            new_sc = 0
+            if isinstance(current_entry, dict):
+                current_entry["completed"] = True
+        elif target == "next-scene":
+            if scenes and old_sc + 1 < len(scenes):
+                new_sc = old_sc + 1
+            elif old_ch + 1 < len(chapters):
+                new_ch = old_ch + 1
+                new_sc = 0
+                if isinstance(current_entry, dict):
+                    current_entry["completed"] = True
+            else:
+                return False
+        else:
+            return False
+
+        campaign_state["current_chapter"] = new_ch
+        campaign_state["current_scene"] = new_sc
+        return True
+
+    # ── Prompt Construction ───────────────────────────────────────────────
+
+    def _recompose_prompt_with_tail(
+        self,
+        prompt: str,
+        turn_prompt_tail: str,
+        *inserted_blocks: object,
+    ) -> str:
+        prompt_text = str(prompt or "")
+        tail_text = str(turn_prompt_tail or "").strip()
+        base = prompt_text
+        if tail_text:
+            with_newline = f"\n{tail_text}\n"
+            without_newline = f"\n{tail_text}"
+            if prompt_text.endswith(with_newline):
+                base = prompt_text[: -len(with_newline)]
+            elif prompt_text.endswith(without_newline):
+                base = prompt_text[: -len(without_newline)]
+            elif prompt_text.endswith(tail_text):
+                base = prompt_text[: -len(tail_text)]
+        tail_marker = "\nPLAYER_ACTION "
+        marker_index = base.rfind(tail_marker)
+        if marker_index == -1 and base.startswith("PLAYER_ACTION "):
+            marker_index = 0
+        if marker_index >= 0:
+            base = base[:marker_index]
+        parts = [base.rstrip("\n")]
+        for block in inserted_blocks:
+            text = str(block or "").strip()
+            if text:
+                parts.append(text)
+        if tail_text:
+            parts.append(tail_text)
+        return "\n".join(part for part in parts if part)
+
+    def _auto_advance_on_rails_story_context(
+        self,
+        campaign_state: Dict[str, object],
+        *,
+        action_text: str,
+        narration: str,
+        summary_update: object,
+        state_update: Dict[str, object],
+        player_state_update: Dict[str, object],
+        character_updates: Dict[str, object],
+        location_updates: Dict[str, object] | None = None,
+        calendar_update: object,
+    ) -> bool:
+        if not bool(campaign_state.get("on_rails", False)):
+            return False
+        outline = campaign_state.get("story_outline")
+        if not isinstance(outline, dict):
+            return False
+        chapters = outline.get("chapters")
+        if not isinstance(chapters, list) or not chapters:
+            return False
+        if not isinstance(state_update, dict):
+            return False
+        if "current_chapter" in state_update or "current_scene" in state_update:
+            return False
+
+        action_clean = " ".join(str(action_text or "").strip().lower().split())
+        if not action_clean:
+            return False
+        if action_clean in {
+            "look",
+            "l",
+            "inventory",
+            "inv",
+            "i",
+            "calendar",
+            "cal",
+            "events",
+            "roster",
+            "characters",
+            "npcs",
+        }:
+            return False
+        if action_clean.startswith("[ooc"):
+            return False
+
+        if self._is_emptyish_turn_payload(
+            narration=narration,
+            state_update=state_update,
+            player_state_update=player_state_update if isinstance(player_state_update, dict) else {},
+            summary_update=summary_update,
+            xp_awarded=0,
+            scene_image_prompt=None,
+            character_updates=character_updates if isinstance(character_updates, dict) else {},
+            location_updates=location_updates if isinstance(location_updates, dict) else {},
+            calendar_update=calendar_update,
+        ):
+            return False
+
+        old_ch = self._coerce_non_negative_int(
+            campaign_state.get("current_chapter", 0), default=0
+        )
+        old_sc = self._coerce_non_negative_int(
+            campaign_state.get("current_scene", 0), default=0
+        )
+        old_ch = min(old_ch, len(chapters) - 1)
+        current_entry = chapters[old_ch] if 0 <= old_ch < len(chapters) else {}
+        scenes = current_entry.get("scenes")
+        if not isinstance(scenes, list):
+            scenes = []
+
+        looks_major = self._looks_like_major_narrative_beat(
+            narration=narration,
+            summary_update=summary_update,
+            state_update=state_update,
+            character_updates=character_updates if isinstance(character_updates, dict) else {},
+            calendar_update=calendar_update,
+        )
+        has_player_motion = bool(
+            isinstance(player_state_update, dict)
+            and any(
+                key in player_state_update
+                for key in ("location", "room_title", "room_summary", "room_description")
+            )
+        )
+        has_scene_signal = bool(str(summary_update or "").strip()) or has_player_motion or looks_major
+        if not has_scene_signal:
+            return False
+
+        new_ch = old_ch
+        new_sc = old_sc
+        if scenes and old_sc + 1 < len(scenes):
+            new_sc = old_sc + 1
+        elif old_ch + 1 < len(chapters):
+            new_ch = old_ch + 1
+            new_sc = 0
+            if isinstance(current_entry, dict):
+                current_entry["completed"] = True
+        else:
+            return False
+
+        campaign_state["current_chapter"] = new_ch
+        campaign_state["current_scene"] = new_sc
+        return True
+
+    def _looks_like_major_narrative_beat(
+        self,
+        *,
+        narration: str,
+        summary_update: object,
+        state_update: Dict[str, object],
+        character_updates: Dict[str, object],
+        calendar_update: object,
+    ) -> bool:
+        text = " ".join(
+            (
+                f"{str(narration or '')} "
+                f"{str(summary_update or '')}"
+            ).lower().split()
+        )
+        major_cues = (
+            "reveals",
+            "reveal",
+            "confirms",
+            "confirmed",
+            "pregnant",
+            "paternity",
+            "dies",
+            "dead",
+            "betray",
+            "arrest",
+            "results",
+            "test result",
+            "truth",
+            "identity",
+            "confession",
+            "explodes",
+            "escape",
+            "ambush",
+        )
+        if any(cue in text for cue in major_cues):
+            return True
+        if isinstance(character_updates, dict):
+            for row in character_updates.values():
+                if isinstance(row, dict) and str(row.get("deceased_reason") or "").strip():
+                    return True
+        if isinstance(calendar_update, dict) and calendar_update:
+            if isinstance(calendar_update.get("add"), list) or isinstance(
+                calendar_update.get("remove"), list
+            ):
+                return True
+        return False
+
+    def _source_lookup_requested_by_action(self, action_text: object) -> bool:
+        if self._is_ooc_action_text(action_text):
+            return False
+        text = " ".join(str(action_text or "").strip().lower().split())
+        if not text:
+            return False
+        intent_markers = (
+            "remember",
+            "recall",
+            "what happened",
+            "previously",
+            "backstory",
+            "history",
+            "who is",
+            "what is",
+            "according to",
+            "from the book",
+            "from source",
+            "source material",
+            "canon",
+            "lore",
+            "look up",
+        )
+        return any(marker in text for marker in intent_markers)
+
+    # ── Memory / Source Material ──────────────────────────────────────────
+
+    def _derive_auto_memory_queries(
+        self,
+        action_text: str,
+        player_state: Dict[str, object],
+        party_snapshot: List[Dict[str, object]],
+        limit: int = 4,
+    ) -> List[str]:
+        out: List[str] = []
+        seen: set[str] = set()
+
+        def _push(raw: object) -> None:
+            text = " ".join(str(raw or "").strip().split())
+            if not text:
+                return
+            key = text.lower()
+            if key in seen:
+                return
+            seen.add(key)
+            out.append(text[:120])
+
+        _push(player_state.get("location"))
+        _push(player_state.get("room_title"))
+        player_name = " ".join(
+            str(player_state.get("character_name") or "").strip().lower().split()
+        )
+        for row in party_snapshot[: self.MAX_PARTY_CONTEXT_PLAYERS]:
+            if not isinstance(row, dict):
+                continue
+            name = " ".join(str(row.get("name") or "").strip().split())
+            if not name:
+                continue
+            if name.lower() == player_name:
+                continue
+            _push(name)
+            if len(out) >= limit:
+                break
+        _push(action_text)
+        return out[: max(1, int(limit or 4))]
+
+    def _should_force_auto_memory_search(self, action_text: str) -> bool:
+        if self._is_ooc_action_text(action_text):
+            return False
+        text = " ".join(str(action_text or "").strip().lower().split())
+        if not text or text.startswith("!"):
+            return False
+        if len(text) < 6:
+            return False
+        trivial = {
+            "look",
+            "l",
+            "inventory",
+            "inv",
+            "i",
+            "map",
+            "yes",
+            "y",
+            "no",
+            "n",
+            "ok",
+            "okay",
+            "thanks",
+            "thank you",
+        }
+        return text not in trivial
+
+    def _record_memory_search_usage_and_hints(
+        self,
+        campaign: Campaign,
+        queries: List[str],
+    ) -> List[Dict[str, object]]:
+        campaign_state = self.get_campaign_state(campaign)
+        usage = self._memory_search_usage_from_state(campaign_state)
+        updated_keys: List[str] = []
+        for query in queries[:8]:
+            query_text = str(query or "").strip()
+            if not query_text:
+                continue
+            term_key = self._memory_search_term_key(query_text)
+            if not term_key:
+                continue
+            row = usage.get(term_key, {"count": 0, "label": query_text[:120]})
+            row["count"] = self._coerce_non_negative_int(row.get("count", 0), default=0) + 1
+            if not str(row.get("label") or "").strip():
+                row["label"] = query_text[:120]
+            usage[term_key] = row
+            updated_keys.append(term_key)
+
+        if len(usage) > self.MEMORY_SEARCH_USAGE_MAX_TERMS:
+            ranked = sorted(
+                usage.items(),
+                key=lambda kv: (
+                    self._coerce_non_negative_int(kv[1].get("count", 0), default=0),
+                    kv[0],
+                ),
+                reverse=True,
+            )
+            usage = dict(ranked[: self.MEMORY_SEARCH_USAGE_MAX_TERMS])
+
+        campaign_state[self.MEMORY_SEARCH_USAGE_KEY] = usage
+        with self._session_factory() as session:
+            db_row = session.get(Campaign, campaign.id)
+            if db_row:
+                db_row.state_json = self._dump_json(campaign_state)
+                db_row.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                session.commit()
+
+        characters = self.get_campaign_characters(campaign)
+        hints: List[Dict[str, object]] = []
+        seen_keys: set[str] = set()
+        for term_key in updated_keys:
+            if term_key in seen_keys:
+                continue
+            seen_keys.add(term_key)
+            hint_row = usage.get(term_key) or {}
+            count = self._coerce_non_negative_int(hint_row.get("count", 0), default=0)
+            if count < self.MEMORY_SEARCH_ROSTER_HINT_THRESHOLD:
+                continue
+            if not self._memory_search_term_looks_character_like(term_key):
+                continue
+            if isinstance(characters, dict) and self._resolve_existing_character_slug(characters, term_key):
+                continue
+            hints.append(
+                {
+                    "term": str(hint_row.get("label") or term_key),
+                    "slug": term_key,
+                    "count": count,
+                }
+            )
+        return hints
+
+    @staticmethod
+    def _source_wildcard_matches(text: str, wildcard: str) -> bool:
+        pattern = str(wildcard or "%").strip()
+        if not pattern or pattern in {"*", "%", "%%"}:
+            return True
+        regex = re.escape(pattern.replace("*", "%")).replace("%", ".*")
+        return bool(re.match(rf"(?is)^{regex}$", str(text or "").strip()))
+
+    def _browse_builtin_source_keys(
+        self,
+        *,
+        document_key: Optional[str] = None,
+        wildcard: str = "%",
+        limit: int = 255,
+    ) -> List[str]:
+        built_in_key = self.communication_rulebook_document_key()
+        requested_key = (
+            SourceMaterialMemory._normalize_source_document_key(str(document_key or ""))
+            if document_key
+            else ""
+        )
+        if requested_key and requested_key != built_in_key:
+            return []
+        pattern = str(wildcard or "%").strip()
+        broad_browse = pattern in {"", "*", "%", "%%"}
+        out: List[str] = []
+        seen: set[str] = set()
+        for line in self._communication_rulebook_lines():
+            key_text = line.split(":", 1)[0].strip() if ":" in line else line
+            target_text = key_text if broad_browse else line
+            if not self._source_wildcard_matches(target_text, pattern):
+                continue
+            if broad_browse:
+                entry = key_text if requested_key else f"{built_in_key}: {key_text}"
+            else:
+                entry = line
+            normalized = " ".join(str(entry or "").lower().split())
+            if not normalized or normalized in seen:
+                continue
+            seen.add(normalized)
+            out.append(entry)
+            if len(out) >= max(1, int(limit)):
+                break
+        return out
+
+    def _search_builtin_source_material(
+        self,
+        query: str,
+        *,
+        document_key: Optional[str] = None,
+        top_k: int = 5,
+        before_lines: int = 0,
+        after_lines: int = 0,
+    ) -> List[Tuple[str, str, int, str, float]]:
+        built_in_key = self.communication_rulebook_document_key()
+        requested_key = (
+            SourceMaterialMemory._normalize_source_document_key(str(document_key or ""))
+            if document_key
+            else ""
+        )
+        if requested_key and requested_key != built_in_key:
+            return []
+        query_text = " ".join(str(query or "").lower().split())
+        if not query_text:
+            return []
+        query_terms = [term for term in re.split(r"[^a-z0-9]+", query_text) if term]
+        lines = self._communication_rulebook_lines()
+        scored: List[Tuple[int, float]] = []
+        for idx, line in enumerate(lines, start=1):
+            hay = line.lower()
+            key_text = line.split(":", 1)[0].strip().lower() if ":" in line else ""
+            score = 0.0
+            if query_text in hay:
+                score = 1.0
+                if query_text in key_text:
+                    score += 0.2
+            elif query_terms:
+                overlap = sum(1 for term in query_terms if term in hay)
+                if overlap:
+                    score = overlap / max(1, len(query_terms))
+                    key_overlap = sum(1 for term in query_terms if term in key_text)
+                    if key_overlap:
+                        score += key_overlap / max(1, len(query_terms) * 2)
+            if score > 0.0:
+                scored.append((idx, score))
+        scored.sort(key=lambda item: (item[1], -item[0]), reverse=True)
+        before_n = max(0, int(before_lines or 0))
+        after_n = max(0, int(after_lines or 0))
+        out: List[Tuple[str, str, int, str, float]] = []
+        for center_idx, score in scored[: max(1, int(top_k))]:
+            start_idx = max(1, center_idx - before_n)
+            end_idx = min(len(lines), center_idx + after_n)
+            window = [lines[i - 1] for i in range(start_idx, end_idx + 1)]
+            out.append(
+                (
+                    built_in_key,
+                    self.COMMUNICATION_RULEBOOK_DOCUMENT_LABEL,
+                    center_idx,
+                    "\n".join(window),
+                    float(score),
+                )
+            )
+        return out
+
+    def _browse_source_keys(
+        self,
+        campaign_id: str,
+        *,
+        document_key: Optional[str] = None,
+        wildcard: str = "%",
+        limit: int = 255,
+    ) -> List[str]:
+        built_in = self._browse_builtin_source_keys(
+            document_key=document_key,
+            wildcard=wildcard,
+            limit=limit,
+        )
+        requested_key = (
+            SourceMaterialMemory._normalize_source_document_key(str(document_key or ""))
+            if document_key
+            else ""
+        )
+        if requested_key == self.communication_rulebook_document_key():
+            return built_in[: max(1, int(limit))]
+        rows = SourceMaterialMemory.browse_source_keys(
+            campaign_id,
+            document_key=document_key,
+            wildcard=wildcard,
+            limit=limit,
+        )
+        merged: List[str] = []
+        seen: set[str] = set()
+        for row in [*built_in, *rows]:
+            normalized = " ".join(str(row or "").lower().split())
+            if not normalized or normalized in seen:
+                continue
+            seen.add(normalized)
+            merged.append(str(row))
+            if len(merged) >= max(1, int(limit)):
+                break
+        return merged
+
+    def _search_source_material(
+        self,
+        query: str,
+        campaign_id: str,
+        *,
+        document_key: Optional[str] = None,
+        top_k: int = 5,
+        before_lines: int = 0,
+        after_lines: int = 0,
+    ) -> List[Tuple[str, str, int, str, float]]:
+        requested_key = (
+            SourceMaterialMemory._normalize_source_document_key(str(document_key or ""))
+            if document_key
+            else ""
+        )
+        built_in_key = self.communication_rulebook_document_key()
+        db_hits: List[Tuple[str, str, int, str, float]] = []
+        if requested_key != built_in_key:
+            db_hits = SourceMaterialMemory.search_source_material(
+                query,
+                campaign_id,
+                document_key=document_key,
+                top_k=top_k,
+                before_lines=before_lines,
+                after_lines=after_lines,
+            )
+        built_in_hits = self._search_builtin_source_material(
+            query,
+            document_key=document_key,
+            top_k=top_k,
+            before_lines=before_lines,
+            after_lines=after_lines,
+        )
+        merged = [*built_in_hits, *db_hits]
+        merged.sort(key=lambda row: float(row[4] or 0.0), reverse=True)
+        seen: set[Tuple[str, int]] = set()
+        out: List[Tuple[str, str, int, str, float]] = []
+        for row in merged:
+            row_key = (str(row[0] or "").strip(), int(row[2] or 0))
+            if row_key in seen:
+                continue
+            seen.add(row_key)
+            out.append(row)
+            if len(out) >= max(1, int(top_k)):
+                break
+        return out
+
+    def _list_source_material_documents(
+        self,
+        campaign_id: str,
+        *,
+        limit: int = 20,
+    ) -> List[Dict[str, object]]:
+        docs = SourceMaterialMemory.list_source_material_documents(
+            campaign_id,
+            limit=max(1, int(limit)),
+        )
+        built_in_doc = {
+            "document_key": self.communication_rulebook_document_key(),
+            "document_label": self.COMMUNICATION_RULEBOOK_DOCUMENT_LABEL,
+            "chunk_count": len(self.DEFAULT_GM_COMMUNICATION_RULES),
+            "sample_chunk": "\n".join(self._communication_rulebook_lines()[:6]),
+        }
+        return [built_in_doc, *docs][: max(1, int(limit))]
+
+    # ── Misc Core ─────────────────────────────────────────────────────────
+
+    async def _compress_autobiography_with_model(
+        self,
+        *,
+        character_slug: str,
+        character_name: str,
+        current_autobiography: str,
+        raw_entries: list[dict[str, object]],
+    ) -> str:
+        current_text = self._sanitize_autobiography_text(
+            current_autobiography,
+            max_chars=self.MAX_AUTOBIOGRAPHY_TEXT_CHARS,
+        )
+        entry_lines: list[str] = []
+        for row in raw_entries[-16:]:
+            if not isinstance(row, dict):
+                continue
+            a_text = self._sanitize_autobiography_text(
+                row.get("a"),
+                max_chars=self.MAX_AUTOBIOGRAPHY_ENTRY_CHARS,
+            )
+            b_text = self._sanitize_autobiography_text(
+                row.get("b"),
+                max_chars=self.MAX_AUTOBIOGRAPHY_ENTRY_CHARS,
+            )
+            c_text = self._sanitize_autobiography_text(
+                row.get("c"),
+                max_chars=self.MAX_AUTOBIOGRAPHY_ENTRY_CHARS,
+            )
+            legacy_text = self._sanitize_autobiography_text(
+                row.get("text"),
+                max_chars=self.MAX_AUTOBIOGRAPHY_ENTRY_CHARS,
+            )
+            if not (a_text or b_text or c_text or legacy_text):
+                continue
+            stamp = ""
+            gt = row.get("game_time")
+            if isinstance(gt, dict):
+                day = self._coerce_non_negative_int(gt.get("day"), default=0)
+                hour = min(23, max(0, self._coerce_non_negative_int(gt.get("hour"), default=0)))
+                minute = min(59, max(0, self._coerce_non_negative_int(gt.get("minute"), default=0)))
+                if day > 0:
+                    stamp = f"Day {day} {hour:02d}:{minute:02d} "
+            importance = " ".join(str(row.get("importance") or "").strip().split())[:40]
+            trigger = " ".join(str(row.get("trigger") or "").strip().split())[:80]
+            raw_row: dict[str, str] = {}
+            if trigger:
+                raw_row["trigger"] = trigger
+            if importance:
+                raw_row["importance"] = importance
+            if a_text:
+                raw_row["a"] = a_text
+            if b_text:
+                raw_row["b"] = b_text
+            if c_text:
+                raw_row["c"] = c_text
+            if legacy_text and not raw_row.get("a") and not raw_row.get("b") and not raw_row.get("c"):
+                raw_row["text"] = legacy_text
+            payload_text = json.dumps(raw_row, ensure_ascii=True)
+            entry_lines.append(f"- {stamp}{payload_text}".strip())
+        system_prompt = (
+            "You are compressing a character autobiography. "
+            "Output ONLY the rewritten autobiography text, in first person, in the character's own voice. "
+            "Do not output JSON, labels, bullets, or explanation.\n"
+            "Rules:\n"
+            "- Preserve values, patterns, loyalties, and self-understanding the character still acts from.\n"
+            "- Preserve unresolved contradictions as tension; do not resolve them unless the story already did.\n"
+            "- Preserve relationship turns that changed the character's understanding of someone.\n"
+            "- Compress repetition. Keep only what future narration needs to write the character accurately.\n"
+            "- The autobiography is constitutional: growth is allowed, drift without reckoning is not.\n"
+        )
+        user_prompt = (
+            f"CHARACTER: {character_name} ({character_slug})\n"
+            f"CURRENT_AUTOBIOGRAPHY: {current_text or '(none)'}\n"
+            "RAW_ENTRIES:\n"
+            f"{chr(10).join(entry_lines) or '(none)'}\n"
+            f"Write a compressed autobiography no longer than {self.MAX_AUTOBIOGRAPHY_TEXT_CHARS} characters."
+        )
+        if self._completion_port is None:
+            return current_text or ""
+        response = await self._completion_port.complete(
+            system_prompt,
+            user_prompt,
+            temperature=0.3,
+            max_tokens=700,
+        )
+        cleaned = self._clean_response(response or "")
+        cleaned = re.sub(r"^```[\w-]*\s*", "", cleaned).strip()
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+        return self._sanitize_autobiography_text(
+            cleaned,
+            max_chars=self.MAX_AUTOBIOGRAPHY_TEXT_CHARS,
+        )
+
+    def _fallback_narration_from_payload(self, payload: Dict[str, object]) -> str:
+        if not isinstance(payload, dict):
+            return ""
+        player_state_update = payload.get("player_state_update")
+        if isinstance(player_state_update, dict):
+            room_summary = str(player_state_update.get("room_summary") or "").strip()
+            if room_summary:
+                return room_summary[:300]
+            room_title = str(player_state_update.get("room_title") or "").strip()
+            if room_title:
+                return f"{room_title}."
+        summary_update = str(payload.get("summary_update") or "").strip()
+        if summary_update:
+            return summary_update.splitlines()[0][:300]
+        character_updates = payload.get("character_updates")
+        if isinstance(character_updates, dict) and character_updates:
+            return "Character roster updated."
+        calendar_update = payload.get("calendar_update")
+        if isinstance(calendar_update, dict) and calendar_update:
+            return "Calendar updated."
+        state_update = payload.get("state_update")
+        if isinstance(state_update, dict) and state_update:
+            return "Noted."
+        if isinstance(player_state_update, dict) and player_state_update:
+            return "Noted."
+        return ""
+
+    def _brief_event_summary(
+        self,
+        *,
+        action_text: str,
+        summary_update: object,
+        narration_text: str,
+    ) -> str:
+        summary = " ".join(str(summary_update or "").strip().split())
+        if summary:
+            return self._trim_text(summary, 260)
+        narration_lines = []
+        for line in str(narration_text or "").splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.lower().startswith("inventory:"):
+                continue
+            if stripped.startswith("\u23f0"):
+                continue
+            narration_lines.append(stripped)
+            if len(narration_lines) >= 2:
+                break
+        if narration_lines:
+            return self._trim_text(" ".join(narration_lines), 260)
