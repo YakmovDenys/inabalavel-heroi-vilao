@@ -310,3 +310,25 @@ class TestPreLLMPuzzleMinigame:
     def test_minigame_move_validation(self):
         challenge = MinigameChallenge(
             game_type="tic_tac_toe",
+            opponent_slug="npc",
+            stakes="pride",
+        )
+        game = MinigameEngine.new_game(challenge)
+        context = TurnContext(
+            campaign_id="c1",
+            actor_id="a1",
+            session_id=None,
+            action="center",
+            campaign_state={"_active_minigame": game.to_dict()},
+            campaign_summary="",
+            campaign_characters={},
+            player_state={},
+            player_level=1,
+            player_xp=0,
+            recent_turns=[],
+            start_row_version=1,
+            now=None,
+        )
+        turn_input = ResolveTurnInput(campaign_id="c1", actor_id="a1", action="center")
+        GameEngine._pre_llm_puzzle_minigame(context, turn_input)
+        result = context.campaign_state.get("_minigame_result")
