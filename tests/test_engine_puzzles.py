@@ -268,3 +268,24 @@ class TestPreLLMPuzzleMinigame:
             player_state={},
             player_level=1,
             player_xp=0,
+            recent_turns=[],
+            start_row_version=1,
+            now=None,
+        )
+        turn_input = ResolveTurnInput(campaign_id="c1", actor_id="a1", action="hint")
+        GameEngine._pre_llm_puzzle_minigame(context, turn_input)
+        result = context.campaign_state.get("_puzzle_result")
+        assert "hint" in result
+        assert result["hint"] == "tick tock"
+
+    def test_puzzle_give_up(self):
+        puzzle = PuzzleState(
+            puzzle_type="riddle",
+            context="test",
+            difficulty="easy",
+            question="test",
+            answer="clock",
+            max_attempts=3,
+        )
+        context = TurnContext(
+            campaign_id="c1",
