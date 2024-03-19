@@ -247,3 +247,24 @@ class TestPreLLMPuzzleMinigame:
         assert result is not None
         assert result["correct"] is False
 
+    def test_puzzle_hint(self):
+        puzzle = PuzzleState(
+            puzzle_type="riddle",
+            context="test",
+            difficulty="easy",
+            question="test",
+            answer="clock",
+            hints=["tick tock", "on the wall"],
+            max_attempts=3,
+        )
+        context = TurnContext(
+            campaign_id="c1",
+            actor_id="a1",
+            session_id=None,
+            action="hint",
+            campaign_state={"_active_puzzle": puzzle.to_dict()},
+            campaign_summary="",
+            campaign_characters={},
+            player_state={},
+            player_level=1,
+            player_xp=0,
