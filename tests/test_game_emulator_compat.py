@@ -37,3 +37,24 @@ def test_game_compat_play_action_returns_narration(uow_factory, session_factory,
         assert "\n\nInventory: empty" in out
 
     asyncio.run(run_test())
+
+
+def test_game_compat_begin_end_claim(uow_factory, session_factory, seed_campaign_and_actor):
+    async def run_test():
+        llm = StubLLM(LLMTurnOutput(narration="noop"))
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+
+        campaign_id, err = await compat.begin_turn(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+        assert campaign_id == seed_campaign_and_actor["campaign_id"]
+        assert err is None
+
+        # duplicate begin while claimed -> old behavior shape returns (None, None)
+        campaign_id2, err2 = await compat.begin_turn(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+        assert campaign_id2 is None
+        assert err2 is None
+
+        compat.end_turn(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+        campaign_id3, err3 = await compat.begin_turn(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+        assert campaign_id3 == seed_campaign_and_actor["campaign_id"]
+        assert err3 is None
