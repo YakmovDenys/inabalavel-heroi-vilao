@@ -58,3 +58,25 @@ def test_game_compat_begin_end_claim(uow_factory, session_factory, seed_campaign
         campaign_id3, err3 = await compat.begin_turn(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
         assert campaign_id3 == seed_campaign_and_actor["campaign_id"]
         assert err3 is None
+
+    asyncio.run(run_test())
+
+
+def test_game_compat_register_timer_message(uow_factory, session_factory, seed_campaign_and_actor):
+    async def run_test():
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="timer scene",
+                timer_instruction=TimerInstruction(delay_seconds=60, event_text="Event"),
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+
+        compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+
+        result = await engine.resolve_turn(
+            ResolveTurnInput(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="wait",
