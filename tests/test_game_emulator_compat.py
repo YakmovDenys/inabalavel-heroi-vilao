@@ -80,3 +80,25 @@ def test_game_compat_register_timer_message(uow_factory, session_factory, seed_c
                 campaign_id=seed_campaign_and_actor["campaign_id"],
                 actor_id=seed_campaign_and_actor["actor_id"],
                 action="wait",
+            )
+        )
+        assert result.status == "ok"
+
+        ok = compat.register_timer_message(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            message_id="12345",
+            channel_id="chan-a",
+        )
+        assert ok is True
+
+        with session_factory() as session:
+            timer = session.execute(select(Timer).where(Timer.campaign_id == seed_campaign_and_actor["campaign_id"])) .scalars().first()
+            assert timer is not None
+            assert timer.status == "scheduled_bound"
+            assert timer.external_message_id == "12345"
+            assert timer.external_channel_id == "chan-a"
+
+    asyncio.run(run_test())
+
+
+def test_game_compat_returns_live_objects_post_commit(uow_factory, session_factory, seed_campaign_and_actor):
