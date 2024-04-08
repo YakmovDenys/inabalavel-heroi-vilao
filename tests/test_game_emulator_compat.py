@@ -145,3 +145,24 @@ def test_game_compat_record_turn_message_ids_and_rewind_by_message_id(
             action="turn 2",
         )
         compat.record_turn_message_ids(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            user_message_id="u-2",
+            bot_message_id="b-2",
+        )
+        with session_factory() as session:
+            turn_ids = [
+                turn_id
+                for turn_id in session.execute(
+                    select(Turn.id)
+                    .where(Turn.campaign_id == seed_campaign_and_actor["campaign_id"])
+                    .order_by(Turn.id.asc())
+                )
+                .scalars()
+                .all()
+            ]
+            for turn_id in turn_ids:
+                session.add(
+                    Embedding(
+                        turn_id=turn_id,
+                        campaign_id=seed_campaign_and_actor["campaign_id"],
+                        kind="narrator",
