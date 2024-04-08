@@ -102,3 +102,24 @@ def test_game_compat_register_timer_message(uow_factory, session_factory, seed_c
 
 
 def test_game_compat_returns_live_objects_post_commit(uow_factory, session_factory, seed_campaign_and_actor):
+    llm = StubLLM(LLMTurnOutput(narration="noop"))
+    engine = GameEngine(uow_factory=uow_factory, llm=llm)
+    compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+
+    campaign = compat.get_or_create_campaign(
+        namespace="default",
+        name="main",
+        created_by_actor_id=seed_campaign_and_actor["actor_id"],
+    )
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+
+    assert campaign.name == "main"
+    assert player.level == 1
+    assert player.xp == 0
+
+
+def test_game_compat_record_turn_message_ids_and_rewind_by_message_id(
+    uow_factory, session_factory, seed_campaign_and_actor
+):
+    async def run_test():
+        llm = StubLLM(LLMTurnOutput(narration="Compat narration"))
