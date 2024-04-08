@@ -188,3 +188,24 @@ def test_game_compat_record_turn_message_ids_and_rewind_by_message_id(
                     .where(Turn.campaign_id == seed_campaign_and_actor["campaign_id"])
                     .order_by(Turn.id.asc())
                 )
+                .scalars()
+                .all()
+            )
+            assert [t.id for t in turns] == [1, 2]
+            embeddings = (
+                session.execute(
+                    select(Embedding.turn_id)
+                    .where(Embedding.campaign_id == seed_campaign_and_actor["campaign_id"])
+                    .order_by(Embedding.turn_id.asc())
+                )
+                .scalars()
+                .all()
+            )
+            assert embeddings == [1, 2]
+
+    asyncio.run(run_test())
+
+
+def test_game_compat_rewind_fallback_uses_user_message_id(
+    uow_factory, session_factory, seed_campaign_and_actor
+):
