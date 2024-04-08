@@ -166,3 +166,25 @@ def test_game_compat_record_turn_message_ids_and_rewind_by_message_id(
                         turn_id=turn_id,
                         campaign_id=seed_campaign_and_actor["campaign_id"],
                         kind="narrator",
+                        content=f"turn-{turn_id}",
+                        embedding=b"\x00\x01",
+                    )
+                )
+            session.commit()
+
+        rewind_result = compat.execute_rewind(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            target_discord_message_id="b-1",
+        )
+        assert rewind_result is not None
+        rewind_turn_id, deleted_count = rewind_result
+        assert rewind_turn_id == 2
+        assert deleted_count == 2
+
+        with session_factory() as session:
+            turns = (
+                session.execute(
+                    select(Turn)
+                    .where(Turn.campaign_id == seed_campaign_and_actor["campaign_id"])
+                    .order_by(Turn.id.asc())
+                )
