@@ -231,3 +231,24 @@ def test_game_compat_rewind_fallback_uses_user_message_id(
             campaign_id=seed_campaign_and_actor["campaign_id"],
             actor_id=seed_campaign_and_actor["actor_id"],
             action="turn 2",
+        )
+        compat.record_turn_message_ids(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            user_message_id="u-2",
+            bot_message_id="b-2",
+        )
+
+        with session_factory() as session:
+            first_narrator = (
+                session.execute(
+                    select(Turn)
+                    .where(Turn.campaign_id == seed_campaign_and_actor["campaign_id"])
+                    .where(Turn.kind == "narrator")
+                    .where(Turn.external_user_message_id == "u-1")
+                    .order_by(Turn.id.asc())
+                )
+                .scalars()
+                .first()
+            )
+            assert first_narrator is not None
+            first_narrator.external_message_id = None
