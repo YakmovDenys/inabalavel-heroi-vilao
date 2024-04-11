@@ -209,3 +209,25 @@ def test_game_compat_record_turn_message_ids_and_rewind_by_message_id(
 def test_game_compat_rewind_fallback_uses_user_message_id(
     uow_factory, session_factory, seed_campaign_and_actor
 ):
+    async def run_test():
+        llm = StubLLM(LLMTurnOutput(narration="Compat narration"))
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+
+        compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+
+        await compat.play_action(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            actor_id=seed_campaign_and_actor["actor_id"],
+            action="turn 1",
+        )
+        compat.record_turn_message_ids(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            user_message_id="u-1",
+            bot_message_id="b-1",
+        )
+
+        await compat.play_action(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            actor_id=seed_campaign_and_actor["actor_id"],
+            action="turn 2",
