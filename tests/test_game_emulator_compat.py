@@ -252,3 +252,25 @@ def test_game_compat_rewind_fallback_uses_user_message_id(
             )
             assert first_narrator is not None
             first_narrator.external_message_id = None
+            session.commit()
+
+        rewind_result = compat.execute_rewind(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            target_discord_message_id="u-1",
+        )
+        assert rewind_result is not None
+        rewind_turn_id, deleted_count = rewind_result
+        assert rewind_turn_id == 2
+        assert deleted_count == 2
+
+    asyncio.run(run_test())
+
+
+def test_game_compat_rewind_channel_scope_only_deletes_that_surface(
+    uow_factory, session_factory, seed_campaign_and_actor
+):
+    async def run_test():
+        llm = StubLLM(LLMTurnOutput(narration="Compat narration"))
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+
