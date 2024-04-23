@@ -274,3 +274,24 @@ def test_game_compat_rewind_channel_scope_only_deletes_that_surface(
         engine = GameEngine(uow_factory=uow_factory, llm=llm)
         compat = GameEmulator(game_engine=engine, session_factory=session_factory)
 
+        compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+
+        session_a = compat.get_or_create_session(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            surface="discord",
+            surface_key="discord:100",
+            surface_channel_id="100",
+        )
+        session_b = compat.get_or_create_session(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            surface="discord",
+            surface_key="discord:200",
+            surface_channel_id="200",
+        )
+
+        await compat.play_action(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            actor_id=seed_campaign_and_actor["actor_id"],
+            action="a1",
+            session_id=session_a.id,
+        )
