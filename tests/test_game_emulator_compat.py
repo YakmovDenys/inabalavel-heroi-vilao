@@ -295,3 +295,25 @@ def test_game_compat_rewind_channel_scope_only_deletes_that_surface(
             action="a1",
             session_id=session_a.id,
         )
+        compat.record_turn_message_ids(seed_campaign_and_actor["campaign_id"], "u-1", "b-1")
+
+        await compat.play_action(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            actor_id=seed_campaign_and_actor["actor_id"],
+            action="b1",
+            session_id=session_b.id,
+        )
+        compat.record_turn_message_ids(seed_campaign_and_actor["campaign_id"], "u-2", "b-2")
+
+        await compat.play_action(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            actor_id=seed_campaign_and_actor["actor_id"],
+            action="a2",
+            session_id=session_a.id,
+        )
+        compat.record_turn_message_ids(seed_campaign_and_actor["campaign_id"], "u-3", "b-3")
+        with session_factory() as session:
+            turn_ids = (
+                session.execute(
+                    select(Turn.id)
+                    .where(Turn.campaign_id == seed_campaign_and_actor["campaign_id"])
