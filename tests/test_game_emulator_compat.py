@@ -317,3 +317,24 @@ def test_game_compat_rewind_channel_scope_only_deletes_that_surface(
                 session.execute(
                     select(Turn.id)
                     .where(Turn.campaign_id == seed_campaign_and_actor["campaign_id"])
+                    .order_by(Turn.id.asc())
+                )
+                .scalars()
+                .all()
+            )
+            for turn_id in turn_ids:
+                session.add(
+                    Embedding(
+                        turn_id=turn_id,
+                        campaign_id=seed_campaign_and_actor["campaign_id"],
+                        kind="narrator",
+                        content=f"turn-{turn_id}",
+                        embedding=b"\x00\x01",
+                    )
+                )
+            session.commit()
+
+        rewind_result = compat.execute_rewind(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            target_discord_message_id="b-1",
+            channel_id="100",
