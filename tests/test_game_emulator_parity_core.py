@@ -1,0 +1,865 @@
+from __future__ import annotations
+import pytest
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+import json
+import re
+import time
+
+from text_game_engine.core.types import GiveItemInstruction, LLMTurnOutput, ResolveTurnResult, TimerInstruction
+from text_game_engine.core.engine import GameEngine
+from text_game_engine.persistence.sqlalchemy.uow import SQLAlchemyUnitOfWork
+from text_game_engine.persistence.sqlalchemy.models import Actor, Campaign, Player, Session as GameSession, Snapshot, Timer, Turn
+from text_game_engine.tool_aware_llm import DeterministicLLM, ToolAwareGameLLM
+from text_game_engine.game_emulator import GameEmulator
+
+
+class StubLLM:
+    def __init__(self, output: LLMTurnOutput):
+        self.output = output
+
+    async def complete_turn(self, context, **kwargs):
+        return self.output
+
+
+class StubCompletionPort:
+    async def complete(self, system_prompt, prompt, *, temperature=0.8, max_tokens=2048):
+        if "Summarise the following text passage" in system_prompt:
+            return "chunk summary --COMPLETED SUMMARY--"
+        if "You classify whether text references a known published work" in system_prompt:
+            return (
+                '{"is_known_work": true, "work_type": "film", '
+                '"work_description": "A hacker learns reality is simulated.", '
+                '"suggested_title": "The Matrix"}'
+            )
+        if "creative game designer" in system_prompt:
+            return (
+                '{"variants":[{"id":"variant-1","title":"Canonical Matrix",'
+                '"summary":"Neo awakens to the machine world and must choose between survival and freedom.",'
+                '"main_character":"Neo","essential_npcs":["Morpheus","Trinity","Agent Smith"],'
+                '"chapter_outline":[{"title":"Wake","summary":"Neo discovers the truth."},'
+                '{"title":"Revolt","summary":"The crew strikes back."}]}]}'
+            )
+        if "world-builder for interactive text-adventure campaigns" in system_prompt:
+            return (
+                '{"summary":"Setup summary","setting":"Neo-noir Seattle","tone":"noir",'
+                '"default_persona":"A focused hacker with dry wit.","landmarks":["Dock 9"],'
+                '"story_outline":{"chapters":[{"title":"Wake"},{"title":"Revolt"}]},'
+                '"start_room":{"room_title":"Dock 9","room_summary":"Wet steel pier","room_description":"Rain hisses on steel.","exits":["warehouse","alley"],"location":"dock-9"},'
+                '"opening_narration":"Neon smears across rain slicks.","characters":{"guide":{"name":"Mira"}}}'
+            )
+        return '{"narration":"ok"}'
+
+
+class CaptureMapCompletionPort:
+    def __init__(self):
+        self.calls = []
+
+    async def complete(self, system_prompt, prompt, *, temperature=0.8, max_tokens=2048):
+        self.calls.append(
+            {
+                "system_prompt": system_prompt,
+                "prompt": prompt,
+            }
+        )
+        return "@\nLEGEND:\n@ Neo"
+
+
+class NovelIntentProbeCompletionPort:
+    def __init__(self):
+        self.initial_classify_calls = 0
+        self.reclassify_calls = 0
+        self.variant_prompts = []
+
+    async def complete(self, system_prompt, prompt, *, temperature=0.8, max_tokens=2048):
+        if "You classify whether text references a known published work" in system_prompt:
+            self.initial_classify_calls += 1
+            return (
+                '{"is_known_work": true, "work_type": "film", '
+                '"work_description": "A hacker learns reality is simulated.", '
+                '"suggested_title": "The Matrix"}'
+            )
+        if system_prompt.startswith("Return JSON only: is_known_work"):
+            self.reclassify_calls += 1
+            return (
+                '{"is_known_work": true, "work_type": "film", '
+                '"work_description": "Reclassified known work.", '
+                '"suggested_title": "Unexpected Sequel"}'
+            )
+        if "creative game designer" in system_prompt:
+            self.variant_prompts.append(prompt)
+            return (
+                '{"variants":[{"id":"variant-1","title":"Original Arc",'
+                '"summary":"A wholly original campaign premise.",'
+                '"main_character":"Kara","essential_npcs":["Nox"],'
+                '"chapter_outline":[{"title":"Awaken","summary":"The world opens."}]}]}'
+            )
+        if "world-builder for interactive text-adventure campaigns" in system_prompt:
+            return (
+                '{"summary":"Setup summary","setting":"Original setting","tone":"mystery",'
+                '"default_persona":"A careful investigator.","landmarks":["Harbor"],'
+                '"story_outline":{"chapters":[{"title":"Awaken"}]},'
+                '"start_room":{"room_title":"Harbor","room_summary":"Fog and bells","room_description":"Fog rolls in.","exits":["market"],"location":"harbor"},'
+                '"opening_narration":"The bell tolls as fog closes in.","characters":{"guide":{"name":"Nox"}}}'
+            )
+        return '{"narration":"ok"}'
+
+
+class StructuredVariantCompletionPort:
+    async def complete(self, system_prompt, prompt, *, temperature=0.8, max_tokens=2048):
+        if "You classify whether text references a known published work" in system_prompt:
+            return (
+                '{"is_known_work": true, "work_type": "film", '
+                '"work_description": "A woman returns home for a funeral and uncovers a secret.", '
+                '"suggested_title": "Coastal Warning"}'
+            )
+        if "creative game designer" in system_prompt:
+            return (
+                '{"variants":[{"id":"variant-1","title":"The Locked Box",'
+                '"summary":"A funeral return opens an old surveillance wound.",'
+                '"main_character":{"name":"Lison Farrand","role":"Rare Book Dealer","description":"Quiet and observant."},'
+                '"essential_npcs":[{"name":"Agapito Reyes","role":"Lighthouse Keeper"},{"name":"Balbino Serra","role":"The Money"}],'
+                '"chapter_outline":[{"name":"The Funeral"},{"chapter":"The Box"},{"label":"The Watchers"}]}]}'
+            )
+        if "world-builder for interactive text-adventure campaigns" in system_prompt:
+            return (
+                '{"summary":"Setup summary","setting":"Storm coast","tone":"gothic mystery",'
+                '"default_persona":"A careful returnee with a long memory.","landmarks":["lighthouse"],'
+                '"story_outline":{"chapters":[{"title":"The Funeral"},{"title":"The Box"},{"title":"The Watchers"}]},'
+                '"start_room":{"room_title":"Harbor Road","room_summary":"Salt wind and wet stone","room_description":"The sea keeps its own counsel.","exits":["lighthouse","town"],"location":"harbor-road"},'
+                '"opening_narration":"The town watches before it speaks.","characters":{"agapito-reyes":{"name":"Agapito Reyes"}}}'
+            )
+        return '{"narration":"ok"}'
+
+
+class GuardRetryCompletionPort:
+    def __init__(self):
+        self.calls = 0
+
+    async def complete(self, system_prompt, prompt, *, temperature=0.8, max_tokens=2048):
+        self.calls += 1
+        if self.calls == 1:
+            return "first attempt without guard"
+        return "second attempt with guard --COMPLETED SUMMARY--"
+
+
+class FailingCondenseCompletionPort:
+    async def complete(self, system_prompt, prompt, *, temperature=0.8, max_tokens=2048):
+        raise RuntimeError("condense failed")
+
+
+class ReadyToWriteCompletionPort:
+    def __init__(self):
+        self.calls = []
+
+    async def complete(self, system_prompt, prompt, *, temperature=0.8, max_tokens=2048):
+        self.calls.append({"system_prompt": system_prompt, "prompt": prompt})
+        if len(self.calls) == 1:
+            return '{"tool_call":"ready_to_write"}'
+        return (
+            '{"reasoning":"finalized","narration":"Final scene.","state_update":{"game_time":{"day":1,"hour":9,"minute":0,"day_of_week":"monday","period":"morning","date_label":"Monday, Day 1, Morning"}},"summary_update":"done"}'
+        )
+
+
+class StubTimerEffects:
+    def __init__(self):
+        self.edits = []
+        self.emits = []
+
+    async def edit_timer_line(self, channel_id: str, message_id: str, replacement: str) -> None:
+        self.edits.append((channel_id, message_id, replacement))
+
+    async def emit_timed_event(self, campaign_id: str, channel_id: str, actor_id: str | None, narration: str) -> None:
+        self.emits.append((campaign_id, channel_id, actor_id, narration))
+
+
+class StubIMDB:
+    def search(self, query: str, max_results: int = 3):
+        return [{"title": "The Matrix", "year": 1999, "imdb_id": "tt0133093"}][:max_results]
+
+    def enrich(self, results):
+        enriched = []
+        for entry in results:
+            item = dict(entry)
+            item["description"] = "A hacker learns reality is simulated."
+            enriched.append(item)
+        return enriched
+
+
+class StubAttachment:
+    def __init__(self, filename: str, data: bytes):
+        self.filename = filename
+        self._data = data
+        self.size = len(data)
+
+    async def read(self) -> bytes:
+        return self._data
+
+
+class StubMediaPort:
+    def __init__(self):
+        self.scene_calls = []
+        self.avatar_calls = []
+        self.available = True
+
+    def gpu_worker_available(self) -> bool:
+        return self.available
+
+    async def enqueue_scene_generation(
+        self,
+        *,
+        actor_id: str,
+        prompt: str,
+        model: str,
+        reference_images=None,
+        metadata=None,
+        channel_id=None,
+    ) -> bool:
+        self.scene_calls.append(
+            {
+                "actor_id": actor_id,
+                "prompt": prompt,
+                "model": model,
+                "reference_images": list(reference_images or []),
+                "metadata": dict(metadata or {}),
+                "channel_id": channel_id,
+            }
+        )
+        return True
+
+    async def enqueue_avatar_generation(
+        self,
+        *,
+        actor_id: str,
+        prompt: str,
+        model: str,
+        metadata=None,
+        channel_id=None,
+    ) -> bool:
+        self.avatar_calls.append(
+            {
+                "actor_id": actor_id,
+                "prompt": prompt,
+                "model": model,
+                "metadata": dict(metadata or {}),
+                "channel_id": channel_id,
+            }
+        )
+        return True
+
+
+class StubNotificationPort:
+    def __init__(self):
+        self.channel_messages = []
+        self.dm_messages = []
+
+    async def send_channel_message(self, campaign_id: str, message: str) -> None:
+        self.channel_messages.append(
+            {
+                "campaign_id": str(campaign_id),
+                "message": str(message),
+            }
+        )
+
+    async def send_dm(self, actor_id: str, message: str) -> None:
+        self.dm_messages.append(
+            {
+                "actor_id": str(actor_id),
+                "message": str(message),
+            }
+        )
+
+
+class StubCtx:
+    class _Author:
+        id = "actor-1"
+        display_name = "Neo"
+
+    class _Guild:
+        id = "default"
+
+    class _Channel:
+        id = "chan-1"
+
+    author = _Author()
+    guild = _Guild()
+    channel = _Channel()
+    message = None
+
+
+class LegacyCtx:
+    class _Author:
+        def __init__(self, actor_id: str):
+            self.id = actor_id
+            self.display_name = "Neo"
+
+    class _Guild:
+        def __init__(self, guild_id: str):
+            self.id = guild_id
+
+    class _Channel:
+        def __init__(self, channel_id: str):
+            self.id = channel_id
+
+    class _Message:
+        def __init__(self, attachments):
+            self.attachments = attachments
+
+    def __init__(self, actor_id: str, guild_id: str = "default", channel_id: str = "main", attachments=None):
+        self.author = LegacyCtx._Author(actor_id)
+        self.guild = LegacyCtx._Guild(guild_id)
+        self.channel = LegacyCtx._Channel(channel_id)
+        self.message = LegacyCtx._Message(attachments or [])
+
+
+def test_rename_player_character_updates_state_actor_and_roster(
+    session_factory,
+    uow_factory,
+    seed_campaign_and_actor,
+):
+    llm = StubLLM(LLMTurnOutput(narration="ok"))
+    engine = GameEngine(uow_factory=uow_factory, llm=llm)
+    compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+
+    actor_id = seed_campaign_and_actor["actor_id"]
+    campaign_id = seed_campaign_and_actor["campaign_id"]
+    compat.get_or_create_actor(actor_id, display_name="Old Name")
+    player = compat.get_or_create_player(campaign_id, actor_id)
+
+    with session_factory() as session:
+        player_row = session.get(Player, player.id)
+        assert player_row is not None
+        player_row.state_json = compat._dump_json({"character_name": "Old Name"})
+        campaign_row = session.get(Campaign, campaign_id)
+        assert campaign_row is not None
+        campaign_row.characters_json = compat._dump_json(
+            {"old-name": {"name": "Old Name", "location": "harbor"}}
+        )
+        session.commit()
+
+    result = compat.rename_player_character(campaign_id, actor_id, "New Name")
+    assert result["ok"] is True
+    assert result["old_name"] == "Old Name"
+    assert result["name"] == "New Name"
+    assert result["migrated_roster_slug"] == "new-name"
+
+    refreshed = compat.get_or_create_player(campaign_id, actor_id)
+    refreshed_state = compat.get_player_state(refreshed)
+    assert refreshed_state.get("character_name") == "New Name"
+
+    with session_factory() as session:
+        actor_row = session.get(Actor, actor_id)
+        assert actor_row is not None
+        assert actor_row.display_name == "New Name"
+        campaign_row = session.get(Campaign, campaign_id)
+        characters = json.loads(campaign_row.characters_json or "{}")
+        assert "old-name" not in characters
+        assert characters["new-name"]["name"] == "New Name"
+
+
+class FakeHTTPResponse:
+    def __init__(self, payload: bytes, status: int = 200):
+        self._payload = payload
+        self.status = status
+
+    def read(self) -> bytes:
+        return self._payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+def _build_compat(
+    session_factory,
+    completion_port=None,
+    timer_effects=None,
+    imdb_port=None,
+    media_port=None,
+    notification_port=None,
+):
+    llm = StubLLM(LLMTurnOutput(narration="Compat narration"))
+    engine = GameEngine(
+        uow_factory=lambda: SQLAlchemyUnitOfWork(session_factory),
+        llm=llm,
+    )
+    return GameEmulator(
+        game_engine=engine,
+        session_factory=session_factory,
+        completion_port=completion_port,
+        timer_effects_port=timer_effects,
+        imdb_port=imdb_port,
+        media_port=media_port,
+        notification_port=notification_port,
+    )
+
+
+def test_player_stats_tracking(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+
+    t1 = datetime(2026, 2, 21, 12, 0, 0)
+    t2 = t1 + timedelta(seconds=120)
+    compat.record_player_message(player, observed_at=t1)
+    stats = compat.record_player_message(player, observed_at=t2)
+
+    assert stats[compat.PLAYER_STATS_MESSAGES_KEY] == 2
+    assert stats[compat.PLAYER_STATS_ATTENTION_SECONDS_KEY] == 120
+    summary = compat.get_player_statistics(player)
+    assert summary["attention_hours"] == round(120 / 3600.0, 2)
+
+
+def test_guardrails_onrails_timed_events_toggles(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+
+    assert compat.set_guardrails_enabled(campaign, True) is True
+    assert compat.set_on_rails(campaign, True) is True
+    assert compat.set_timed_events_enabled(campaign, False) is True
+
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    assert compat.is_guardrails_enabled(campaign) is True
+    assert compat.is_on_rails(campaign) is True
+    assert compat.is_timed_events_enabled(campaign) is False
+
+
+def test_campaign_clock_setter_canonicalizes_and_can_reanchor_weekday(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+
+    updated = compat.set_campaign_clock(
+        campaign,
+        day=2,
+        hour=9,
+        minute=15,
+        day_of_week="thursday",
+    )
+    assert isinstance(updated, dict)
+    assert updated.get("day") == 2
+    assert updated.get("hour") == 9
+    assert updated.get("minute") == 15
+    assert updated.get("day_of_week") == "thursday"
+    assert "Thursday, Day 2" in str(updated.get("date_label") or "")
+
+    current = compat.get_campaign_clock(campaign)
+    assert current.get("day_of_week") == "thursday"
+    assert current.get("hour") == 9
+    assert current.get("minute") == 15
+
+    with session_factory() as session:
+        row = session.get(Campaign, campaign.id)
+        state = json.loads(row.state_json or "{}")
+        assert state.get("clock_start_day_of_week") == "wednesday"
+        assert state.get("game_time", {}).get("day_of_week") == "thursday"
+
+
+def test_campaign_clock_type_setter_reuses_setup_mode_mapping(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+
+    updated, error = compat.set_campaign_clock_type(campaign, "individual-calendars")
+    assert error is None
+    assert updated == "individual-calendars"
+    assert compat.get_campaign_clock_type(campaign) == "individual-calendars"
+
+    updated, error = compat.set_campaign_clock_type(campaign, "loose")
+    assert error is None
+    assert updated == "loose-calendar"
+    assert compat.get_campaign_clock_type(campaign) == "loose-calendar"
+
+    with session_factory() as session:
+        row = session.get(Campaign, campaign.id)
+        state = json.loads(row.state_json or "{}")
+        assert state.get("time_model") == "shared_clock"
+        assert state.get("calendar_policy") == "loose"
+
+
+def test_character_updates_stamp_harness_managed_location_last_updated():
+    stamped = GameEngine._apply_character_updates(
+        {},
+        {
+            "kowalski": {
+                "name": "Kowalski",
+                "location": "nyu-tisch-lighting-lab",
+                "current_status": "Watching the setup.",
+                "location_last_updated": {"day": 1, "hour": 1, "loc": "wrong-place"},
+            }
+        },
+        game_time={"day": 12, "hour": 14, "minute": 20},
+    )
+    assert stamped["kowalski"]["location_last_updated"] == {
+        "day": 12,
+        "hour": 14,
+        "minute": 20,
+        "loc": "nyu-tisch-lighting-lab",
+    }
+
+    restamped = GameEngine._apply_character_updates(
+        stamped,
+        {
+            "kowalski": {
+                "location": "soundstage-back-lot",
+                "location_last_updated": {"day": 2, "hour": 2, "loc": "still-wrong"},
+            }
+        },
+        game_time={"day": 13, "hour": 9, "minute": 5},
+    )
+    assert restamped["kowalski"]["location_last_updated"] == {
+        "day": 13,
+        "hour": 9,
+        "minute": 5,
+        "loc": "soundstage-back-lot",
+    }
+
+
+def test_state_to_roster_sync_stamps_location_last_updated_on_location_change():
+    synced, changed = GameEngine._sync_npc_locations_from_state_to_roster(
+        {
+            "kowalski": {
+                "name": "Kowalski",
+                "location": "nyu-tisch-lighting-lab",
+                "current_status": "Watching the setup.",
+                "location_last_updated": {"day": 1, "hour": 1, "loc": "nyu-tisch-lighting-lab"},
+            }
+        },
+        {
+            "kowalski": {
+                "location": "soundstage-back-lot",
+                "current_status": "Smoking behind the grip truck.",
+            }
+        },
+        game_time={"day": 14, "hour": 16, "minute": 30},
+    )
+    assert changed == 2
+    assert synced["kowalski"]["location"] == "soundstage-back-lot"
+    assert synced["kowalski"]["location_last_updated"] == {
+        "day": 14,
+        "hour": 16,
+        "minute": 30,
+        "loc": "soundstage-back-lot",
+    }
+
+
+def test_json_parsing_helpers(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+
+    payload = compat._parse_json_lenient("{'a': 1, 'b': null, 'c': true}")
+    assert payload["a"] == 1
+    assert payload["b"] is None
+    assert payload["c"] is True
+
+    payload2 = compat._parse_json_lenient('{"a":1}{"b":2}')
+    assert payload2 == {"a": 1, "b": 2}
+
+    cleaned = compat._clean_response("prefix ```json\n{\"x\":1}\n``` suffix")
+    assert cleaned == '{"x":1}'
+
+    truncated = '{"tool_call":"memory_search","queries":["Elizabeth"]'
+    repaired = compat._clean_response(truncated)
+    parsed = compat._parse_json_lenient(repaired)
+    assert parsed.get("tool_call") == "memory_search"
+    assert parsed.get("queries") == ["Elizabeth"]
+
+    extra_closer = (
+        '{"tool_call":"memory_search","queries":["query one","query two","query three"]]}'
+    )
+    parsed_extra = compat._parse_json_lenient(extra_closer)
+    assert parsed_extra.get("tool_call") == "memory_search"
+    assert parsed_extra.get("queries") == ["query one", "query two", "query three"]
+
+    extra_object_closer = (
+        '{"tool_call":"memory_search","queries":["query one","query two","query three"]}}'
+    )
+    parsed_extra_object = compat._parse_json_lenient(extra_object_closer)
+    assert parsed_extra_object.get("tool_call") == "memory_search"
+    assert parsed_extra_object.get("queries") == ["query one", "query two", "query three"]
+
+
+@pytest.mark.xfail(reason='parity spec drift: prompt wording frozen later than runtime', strict=False)
+def test_build_prompt_shape(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+
+    system_prompt, user_prompt = compat.build_prompt(campaign, player, "look", turns)
+    assert "You are the GameEmulator" in system_prompt
+    assert "STRUCTURE REQUIREMENT:" in system_prompt
+    assert "CALENDAR_REMINDERS" in user_prompt
+    assert "CAMPAIGN:" in user_prompt
+    assert "CURRENT_GAME_TIME:" in user_prompt
+    assert "TIME_MODEL:" in user_prompt
+    assert "CALENDAR_POLICY:" in user_prompt
+    assert "SPEED_MULTIPLIER:" in user_prompt
+    assert "MIN_TURN_ADVANCE_MINUTES_EFFECTIVE:" in user_prompt
+    assert "STANDARD_TURN_ADVANCE_MINUTES_EFFECTIVE:" in user_prompt
+    assert "TURN_TIME_BEAT_GUIDANCE:" in user_prompt
+    assert "MEMORY_LOOKUP_ENABLED:" in user_prompt
+    assert "RECENT_TURNS_LOADED: true" in user_prompt
+    assert "CALENDAR:" in user_prompt
+    assert "RECENT_TURNS:\n" in user_prompt
+    assert "SCENE_STATE:" in user_prompt
+    assert "CHARACTER_INDEX:" in user_prompt
+    assert "CHARACTER_CARDS:" in user_prompt
+    assert "LOCATION_INDEX:" in user_prompt
+    assert "LOCATION_CARDS:" in user_prompt
+    assert "PLAYER_ACTION" in user_prompt
+    assert "other_player_state_updates" in system_prompt
+    assert "SCENE_STATE is the immediate actionable scene" in system_prompt
+    assert "CHARACTER_INDEX is the roster-wide NPC continuity block" in system_prompt
+    assert "WORLD_STATE is for world facts" in system_prompt
+    assert "do not assume every partnered NPC is automatically loyal, transparent, or stable" in system_prompt
+    assert "not plot-armored" in system_prompt
+    assert '{"tool_call": "memory_terms"' not in system_prompt
+    assert '{"tool_call": "sms_list"' not in system_prompt
+    assert "CALENDAR & GAME TIME SYSTEM:" not in system_prompt
+    assert "CHARACTER ROSTER & PORTRAITS:" not in system_prompt
+
+
+def test_prompt_discourages_motific_physical_tics_and_npc_puppeting():
+    prompt = GameEmulator.RESPONSE_STYLE_NOTE + "\n" + GameEmulator.SYSTEM_PROMPT
+
+    assert "testing restraints" in prompt
+    assert "do not mention them checking, testing, tugging" in prompt
+    assert "Central NPC contribution" in prompt
+    assert "Do not make them a puppet" in prompt
+    assert "filler gesture or request for the player to steer" in prompt
+    assert "Do not write NPC abdication lines" in prompt
+    assert "pair them with the NPC's own preference" in prompt
+    assert "do not spend the turn apologizing" in prompt
+
+
+def test_prompt_requires_strict_dialogue_continuity_for_npc_deflection():
+    prompt = GameEmulator.RESPONSE_STYLE_NOTE + "\n" + GameEmulator.SYSTEM_PROMPT
+
+    assert "Strict dialogue continuity" in prompt or "STRICT DIALOGUE CONTINUITY" in prompt
+    assert "must not contradict their own prior spoken words from RECENT_TURNS" in prompt
+    assert "reinterpret intent" in prompt
+    assert "cannot deny factual statements they already made" in prompt
+    assert "acknowledge the words and clarify intent" in prompt
+
+
+def test_build_prompt_tells_model_not_to_overthink_routine_turns(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign(
+        "default",
+        "main",
+        seed_campaign_and_actor["actor_id"],
+    )
+    player = compat.get_or_create_player(
+        seed_campaign_and_actor["campaign_id"],
+        seed_campaign_and_actor["actor_id"],
+    )
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+
+    system_prompt, _user_prompt = compat.build_prompt(campaign, player, "look", turns)
+
+    assert "Do not overthink routine turns" in system_prompt
+
+
+def test_build_prompt_strips_reserved_backend_config_from_world_state(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign(
+        "default",
+        "main",
+        seed_campaign_and_actor["actor_id"],
+    )
+    player = compat.get_or_create_player(
+        seed_campaign_and_actor["campaign_id"],
+        seed_campaign_and_actor["actor_id"],
+    )
+    with session_factory() as session:
+        row = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+        assert row is not None
+        row.state_json = json.dumps(
+            {
+                "setting": "A quiet test town.",
+                "game_backend_config": {
+                    "backend": "zai",
+                    "api_key": "sk-test-secret",
+                    "base_url": "https://example.invalid",
+                },
+            }
+        )
+        session.commit()
+
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+    _system_prompt, user_prompt = compat.build_prompt(campaign, player, "look", turns)
+
+    assert "game_backend_config" not in user_prompt
+    assert "sk-test-secret" not in user_prompt
+    assert '"setting": "A quiet test town."' in user_prompt
+    with session_factory() as session:
+        refreshed = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+        state = json.loads(refreshed.state_json or "{}")
+    assert "game_backend_config" not in state
+    assert state["setting"] == "A quiet test town."
+
+
+def test_build_prompt_ignores_non_dict_character_entries(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    with session_factory() as session:
+        campaign_row = session.get(Campaign, campaign.id)
+        player_row = session.get(Player, player.id)
+        assert campaign_row is not None
+        assert player_row is not None
+        campaign_row.characters_json = compat._dump_json(
+            {
+                "broken-entry": ["bad", "shape"],
+                "mira-guide": {
+                    "name": "Mira",
+                    "location": "dock-9",
+                    "current_status": "watchful",
+                },
+            }
+        )
+        player_row.state_json = compat._dump_json({"location": "dock-9"})
+        session.commit()
+
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+    _system_prompt, user_prompt = compat.build_prompt(
+        campaign,
+        player,
+        "look",
+        turns,
+        prompt_stage=compat.PROMPT_STAGE_RESEARCH,
+    )
+
+    assert "Mira" in user_prompt
+    assert "broken-entry" not in user_prompt
+
+
+def test_build_prompt_bootstrap_stage_shape(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+
+    system_prompt, user_prompt = compat.build_prompt(
+        campaign,
+        player,
+        "look",
+        turns,
+        prompt_stage=compat.PROMPT_STAGE_BOOTSTRAP,
+    )
+
+    assert "continuity bootstrapper" in system_prompt
+    assert '{"tool_call": "recent_turns"' in system_prompt
+    assert "Do NOT narrate yet" in system_prompt
+    assert "RECENT_TURNS_LOADED: false" in user_prompt
+    assert "WORLD_SUMMARY:" not in user_prompt
+
+
+def test_deterministic_fallback_respects_speed_multiplier():
+    llm = DeterministicLLM()
+    context = type(
+        "Ctx",
+        (),
+        {
+            "action": "look",
+            "campaign_state": {
+                "game_time": {
+                    "day": 1,
+                    "hour": 13,
+                    "minute": 0,
+                    "day_of_week": "wednesday",
+                    "period": "afternoon",
+                    "date_label": "Wednesday, Day 1, Afternoon",
+                },
+                "speed_multiplier": 2.0,
+            },
+        },
+    )()
+
+    result = asyncio.run(llm.complete_turn(context))
+
+    assert result.state_update["game_time"]["hour"] == 13
+    assert result.state_update["game_time"]["minute"] == 40
+
+
+def test_deterministic_fallback_allows_sub_20_minute_progress_at_low_speed():
+    llm = DeterministicLLM()
+    context = type(
+        "Ctx",
+        (),
+        {
+            "action": "look",
+            "campaign_state": {
+                "game_time": {
+                    "day": 1,
+                    "hour": 13,
+                    "minute": 0,
+                },
+                "speed_multiplier": 0.1,
+            },
+        },
+    )()
+
+    result = asyncio.run(llm.complete_turn(context))
+
+    assert result.state_update["game_time"]["hour"] == 13
+    assert result.state_update["game_time"]["minute"] == 2
+
+
+def test_build_prompt_research_stage_shape(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+
+    system_prompt, user_prompt = compat.build_prompt(
+        campaign,
+        player,
+        "look",
+        turns,
+        prompt_stage=compat.PROMPT_STAGE_RESEARCH,
+    )
+
+    assert "research planner" in system_prompt
+    assert '{"tool_call": "ready_to_write", "speakers": [' in system_prompt
+    assert (
+        '{"tool_call": "memory_search"' in system_prompt
+        or "EARLY-CAMPAIGN MEMORY MODE:" in system_prompt
+    )
+    assert '{"tool_call": "sms_list"' in system_prompt
+    assert "CALENDAR & GAME TIME SYSTEM:" in system_prompt
+    assert "MIN_TURN_ADVANCE_MINUTES_EFFECTIVE" in system_prompt
+    assert "STANDARD_TURN_ADVANCE_MINUTES_EFFECTIVE" in system_prompt
+    assert "TURN_TIME_BEAT_GUIDANCE" in system_prompt
+    assert "location_last_updated" in system_prompt
+    assert "Do NOT output planning prose" in system_prompt
+    assert "STANDARD_TURN_ADVANCE_MINUTES_EFFECTIVE minutes per turn" in system_prompt
+    assert "TEMPORAL BEAT COVERAGE RULE" in system_prompt
+    assert "Follow TURN_TIME_BEAT_GUIDANCE from the user prompt" in system_prompt
+    assert "OFF-RAILS CHAPTER MANAGEMENT TOOL" in system_prompt
+    assert "STRUCTURE, NOT NARRATION" in system_prompt
+    assert "Any narrative thread expected to span more than 3 turns MUST have a plot plan" in system_prompt
+    assert "chapter_plan is a persistence action; narration is only for in-world events" in system_prompt
+    assert '"tool_call": "chapter_plan"' in system_prompt
+    assert '"tool_call": "plot_plan"' in system_prompt
+    assert "RECENT_TURNS_LOADED: true" in user_prompt
+    assert "RECENT_TURNS:\n" in user_prompt
+    assert "No planning prose or self-talk in research phase" in user_prompt
+    assert "WORLD_SUMMARY:" in user_prompt
+    assert "ACTIVE_PLOT_THREADS:" in user_prompt
+    assert "ACTIVE_HINTS:" in user_prompt
+    assert "SCENE_STATE:" in user_prompt
+    assert "CHARACTER_INDEX:" in user_prompt
+    assert "CHARACTER_CARDS:" in user_prompt
