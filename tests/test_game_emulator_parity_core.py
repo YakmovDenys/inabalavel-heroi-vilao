@@ -863,3 +863,231 @@ def test_build_prompt_research_stage_shape(session_factory, seed_campaign_and_ac
     assert "SCENE_STATE:" in user_prompt
     assert "CHARACTER_INDEX:" in user_prompt
     assert "CHARACTER_CARDS:" in user_prompt
+    assert "LOCATION_INDEX:" in user_prompt
+    assert "LOCATION_CARDS:" in user_prompt
+
+
+def test_build_prompt_normalizes_persisted_entity_state_into_cards(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    with session_factory() as session:
+        row = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+        row.characters_json = json.dumps(
+            {
+                "yasmin-devereaux": {
+                    "name": "Yasmin Devereaux",
+                    "location": "hotel-lobby",
+                    "current_status": "Watching the desk.",
+                }
+            }
+        )
+        row.state_json = json.dumps(
+            {
+                "yasmin_devereaux_mood": "guarded",
+                "hotel_lobby_security": "Desk clerk watches arrivals.",
+            }
+        )
+        player_row = (
+            session.query(Player)
+            .filter(Player.campaign_id == seed_campaign_and_actor["campaign_id"])
+            .filter(Player.actor_id == seed_campaign_and_actor["actor_id"])
+            .one()
+        )
+        player_state = json.loads(player_row.state_json or "{}")
+        player_state["location"] = "hotel-lobby"
+        player_state["room_title"] = "Hotel Lobby"
+        player_state["room_summary"] = "Marble lobby and brass desk."
+        player_row.state_json = json.dumps(player_state)
+        session.commit()
+
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+    _system_prompt, user_prompt = compat.build_prompt(campaign, player, "look", turns)
+
+    with session_factory() as session:
+        refreshed = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+        normalized_state = json.loads(refreshed.state_json or "{}")
+        normalized_characters = json.loads(refreshed.characters_json or "{}")
+    assert "yasmin_devereaux_mood" not in normalized_state
+    assert "hotel_lobby_security" not in normalized_state
+    assert normalized_characters["yasmin-devereaux"]["mood"] == "guarded"
+    assert normalized_state[compat.LOCATION_CARDS_STATE_KEY]["hotel-lobby"]["security"] == "Desk clerk watches arrivals."
+    assert '"mood": "guarded"' in user_prompt
+    assert '"slug": "hotel-lobby"' in user_prompt
+
+
+def test_build_prompt_scene_state_derives_active_tensions_from_world_state(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    with session_factory() as session:
+        row = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+        row.characters_json = json.dumps(
+            {
+                "yasmin-devereaux": {
+                    "name": "Yasmin Devereaux",
+                    "location": "hotel-lobby",
+                    "current_status": "Watching the desk.",
+                    "relationship": "Brittle with Chace.",
+                }
+            }
+        )
+        row.state_json = json.dumps(
+            {
+                "ring-pressure": {
+                    "character_slug": "yasmin-devereaux",
+                    "location_slug": "hotel-lobby",
+                    "status": "The engagement ring has turned the room sharp.",
+                }
+            }
+        )
+        player_row = (
+            session.query(Player)
+            .filter(Player.campaign_id == seed_campaign_and_actor["campaign_id"])
+            .filter(Player.actor_id == seed_campaign_and_actor["actor_id"])
+            .one()
+        )
+        player_state = json.loads(player_row.state_json or "{}")
+        player_state["location"] = "hotel-lobby"
+        player_state["room_title"] = "Hotel Lobby"
+        player_state["room_summary"] = "Marble lobby and brass desk."
+        player_row.state_json = json.dumps(player_state)
+        session.commit()
+
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+    _system_prompt, user_prompt = compat.build_prompt(campaign, player, "look", turns)
+
+    assert '"active_tensions"' in user_prompt
+    assert "The engagement ring has turned the room sharp." in user_prompt
+    assert '"source": "world_state:ring-pressure"' in user_prompt
+
+
+def test_build_prompt_offrails_ignores_legacy_chapters_and_uses_plot_threads(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    with session_factory() as session:
+        row = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+        row.state_json = json.dumps(
+            {
+                "on_rails": False,
+                "chapters": [
+                    {
+                        "title": "Legacy Chapter Leak",
+                        "summary": "This should not appear in off-rails prompt context.",
+                        "status": "active",
+                    }
+                ],
+                "_plot_threads": {
+                    "ring-pressure": {
+                        "thread": "ring-pressure",
+                        "setup": "Yasmin is cornered by the engagement fallout.",
+                        "intended_payoff": "The ring pressure forces a direct conversation.",
+                        "hint": "The ring keeps catching the light whenever she moves.",
+                        "status": "active",
+                        "updated_turn": 10,
+                    }
+                },
+            }
+        )
+        session.commit()
+
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+    system_prompt, user_prompt = compat.build_prompt(
+        campaign,
+        player,
+        "look",
+        turns,
+        prompt_stage=compat.PROMPT_STAGE_RESEARCH,
+    )
+
+    assert "Legacy Chapter Leak" not in user_prompt
+    assert "ACTIVE SUBPLOTS:" in user_prompt
+    assert "ring-pressure" in user_prompt
+    assert "OFF-RAILS CHAPTER MANAGEMENT TOOL" in system_prompt
+    assert '"tool_call": "chapter_plan"' in system_prompt
+    assert '"tool_call": "plot_plan"' in system_prompt
+
+
+def test_build_prompt_keeps_autobiography_out_of_character_cards(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    with session_factory() as session:
+        row = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+        row.characters_json = json.dumps(
+            {
+                "yasmin-devereaux": {
+                    "name": "Yasmin Devereaux",
+                    "location": "hotel-lobby",
+                    "current_status": "Watching the desk.",
+                    "speech_style": "Controlled and exact.",
+                    "autobiography": "She writes herself as flint wrapped in velvet.",
+                }
+            }
+        )
+        player_row = (
+            session.query(Player)
+            .filter(Player.campaign_id == seed_campaign_and_actor["campaign_id"])
+            .filter(Player.actor_id == seed_campaign_and_actor["actor_id"])
+            .one()
+        )
+        player_state = json.loads(player_row.state_json or "{}")
+        player_state["location"] = "hotel-lobby"
+        player_state["room_title"] = "Hotel Lobby"
+        player_state["room_summary"] = "Marble lobby and brass desk."
+        player_row.state_json = json.dumps(player_state)
+        session.commit()
+
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+    _system_prompt, user_prompt = compat.build_prompt(campaign, player, "look", turns)
+
+    cards_match = re.search(r"CHARACTER_CARDS:\s*(\[.*?\])\nLOCATION_INDEX:", user_prompt, re.DOTALL)
+    assert cards_match is not None
+    cards_block = cards_match.group(1)
+    assert '"autobiography"' not in cards_block
+    assert "AUTOBIOGRAPHIES:" in user_prompt
+    assert "She writes herself as flint wrapped in velvet." in user_prompt
+
+
+def test_build_prompt_character_index_is_slim_and_moves_shared_schema_to_common_keys(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    with session_factory() as session:
+        row = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+        row.characters_json = json.dumps(
+            {
+                "gwen": {
+                    "name": "Gwen",
+                    "age": "34",
+                    "gender": "cis-female",
+                    "location": "hotel-lobby",
+                    "location_last_updated": {"day": 12, "hour": 14, "minute": 20, "loc": "hotel-lobby"},
+                    "current_status": "Watching the desk.",
+                    "speech_style": "Short sentences.",
+                    "allegiance": "The configuration.",
+                    "personality": "Professional, observant, wry.",
+                },
+                "yasmin-devereaux": {
+                    "name": "Yasmin Devereaux",
+                    "age": "29",
+                    "gender": "cis-female",
+                    "location": "rosedale-apartment-4c",
+                    "current_status": "Off-scene.",
+                    "relationship": "Engaged.",
