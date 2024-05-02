@@ -1091,3 +1091,232 @@ def test_build_prompt_character_index_is_slim_and_moves_shared_schema_to_common_
                     "location": "rosedale-apartment-4c",
                     "current_status": "Off-scene.",
                     "relationship": "Engaged.",
+                    "speech_style": "Sharp and quick.",
+                    "personality": "Rebellious and thrill-seeking.",
+                },
+            }
+        )
+        player_row = (
+            session.query(Player)
+            .filter(Player.campaign_id == seed_campaign_and_actor["campaign_id"])
+            .filter(Player.actor_id == seed_campaign_and_actor["actor_id"])
+            .one()
+        )
+        player_state = json.loads(player_row.state_json or "{}")
+        player_state["location"] = "hotel-lobby"
+        player_state["room_title"] = "Hotel Lobby"
+        player_state["room_summary"] = "Marble lobby and brass desk."
+        player_row.state_json = json.dumps(player_state)
+        session.commit()
+
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+    _system_prompt, user_prompt = compat.build_prompt(campaign, player, "look", turns)
+
+    common_keys_match = re.search(r"CHARACTER_INDEX_COMMON_KEYS:\s*(\[.*?\])\nCHARACTER_INDEX:", user_prompt, re.DOTALL)
+    assert common_keys_match is not None
+    common_keys = json.loads(common_keys_match.group(1))
+    assert "age" in common_keys
+    assert "gender" in common_keys
+    assert "speech_style" in common_keys
+
+    character_index_match = re.search(r"CHARACTER_INDEX:\s*(\[.*?\])\nCHARACTER_CARDS:", user_prompt, re.DOTALL)
+    assert character_index_match is not None
+    character_index = json.loads(character_index_match.group(1))
+    hotel_bucket = next(row for row in character_index if row.get("location") == "hotel-lobby")
+    rosedale_bucket = next(row for row in character_index if row.get("location") == "rosedale-apartment-4c")
+    gwen_index = next(row for row in hotel_bucket["characters"] if row.get("slug") == "gwen")
+    yasmin_index = next(row for row in rosedale_bucket["characters"] if row.get("slug") == "yasmin-devereaux")
+
+    assert gwen_index["name"] == "Gwen"
+    assert gwen_index["age"] == "34"
+    assert gwen_index.get("current_status") is None
+    assert gwen_index.get("available_keys") is None
+    assert gwen_index.get("critical") is None
+    assert yasmin_index["name"] == "Yasmin Devereaux"
+    assert yasmin_index["age"] == "29"
+    assert yasmin_index.get("current_status") is None
+    assert yasmin_index.get("available_keys") is None
+    assert yasmin_index.get("critical") is None
+
+    world_characters_match = re.search(r"WORLD_CHARACTERS:\s*(\[.*?\])\nPLAYER_CARD:", user_prompt, re.DOTALL)
+    assert world_characters_match is not None
+    world_characters = json.loads(world_characters_match.group(1))
+    gwen_world = next(row for row in world_characters if row.get("slug") == "gwen")
+    yasmin_world = next(row for row in world_characters if row.get("slug") == "yasmin-devereaux")
+    assert gwen_world == {
+        "slug": "gwen",
+        "name": "Gwen",
+        "location": "hotel-lobby",
+        "current_status": "Watching the desk.",
+    }
+    assert yasmin_world == {
+        "slug": "yasmin-devereaux",
+        "name": "Yasmin Devereaux",
+        "location": "rosedale-apartment-4c",
+        "current_status": "Off-scene.",
+    }
+
+    cards_match = re.search(r"CHARACTER_CARDS:\s*(\[.*?\])\nLOCATION_INDEX:", user_prompt, re.DOTALL)
+    assert cards_match is not None
+    character_cards = json.loads(cards_match.group(1))
+    assert {row.get("slug") for row in character_cards} == {"gwen"}
+    gwen_card = character_cards[0]
+    assert "priority" not in gwen_card
+    assert gwen_card["location_last_updated"] == {"day": 12, "hour": 14, "minute": 20, "loc": "hotel-lobby"}
+    assert gwen_card["personality"] == "Professional, observant, wry."
+    assert gwen_card.get("compact") is None or gwen_card["compact"].get("speech_style") is None
+    assert gwen_card.get("expanded") is None or gwen_card["expanded"].get("speech_style") is None
+
+
+@pytest.mark.xfail(reason='parity spec drift: prompt wording frozen later than runtime', strict=False)
+def test_build_prompt_hides_internal_card_shape_keys_from_character_cards(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    with session_factory() as session:
+        row = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+        row.characters_json = json.dumps(
+            {
+                "penny-reynolds": {
+                    "name": "Penny Reynolds",
+                    "age": "18",
+                    "gender": "cis-female",
+                    "location": "tony-condo-interior",
+                    "current_status": "At the table, waiting.",
+                    "relationships": {"tony": {"dynamic": "family by choice"}},
+                    "compact": {
+                        "relationships": "{\"tony\": {\"dynamic\": \"family by choice\"}}",
+                    },
+                    "expanded": {
+                        "relationships": {"tony": {"dynamic": "family by choice"}},
+                    },
+                    "priority": {
+                        "relationships": "critical",
+                    },
+                }
+            }
+        )
+        player_row = (
+            session.query(Player)
+            .filter(Player.campaign_id == seed_campaign_and_actor["campaign_id"])
+            .filter(Player.actor_id == seed_campaign_and_actor["actor_id"])
+            .one()
+        )
+        player_state = json.loads(player_row.state_json or "{}")
+        player_state["location"] = "tony-condo-interior"
+        player_state["room_title"] = "Tony Condo Interior"
+        player_state["room_summary"] = "Dining table, low light."
+        player_row.state_json = json.dumps(player_state)
+        session.commit()
+
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+    _system_prompt, user_prompt = compat.build_prompt(campaign, player, "look", turns)
+
+    index_match = re.search(r"CHARACTER_INDEX:\s*(\[.*?\])\nCHARACTER_CARDS:", user_prompt, re.DOTALL)
+    assert index_match is not None
+    character_index = json.loads(index_match.group(1))
+    penny_index = next(row for row in character_index if row.get("slug") == "penny-reynolds")
+    assert "compact" not in penny_index["available_keys"]
+    assert "expanded" not in penny_index["available_keys"]
+    assert "priority" not in penny_index["available_keys"]
+
+    cards_match = re.search(r"CHARACTER_CARDS:\s*(\[.*?\])\nLOCATION_INDEX:", user_prompt, re.DOTALL)
+    assert cards_match is not None
+    character_cards = json.loads(cards_match.group(1))
+    penny_card = next(row for row in character_cards if row.get("slug") == "penny-reynolds")
+    assert "compact" not in penny_card["available_keys"]
+    assert "expanded" not in penny_card["available_keys"]
+    assert "priority" not in penny_card["available_keys"]
+    assert penny_card["compact"].get("compact") is None
+    assert penny_card["compact"].get("expanded") is None
+    assert penny_card["compact"].get("priority") is None
+    assert penny_card["expanded"].get("compact") is None
+    assert penny_card["expanded"].get("expanded") is None
+    assert penny_card["expanded"].get("priority") is None
+    assert '"compact": "{' not in cards_match.group(1)
+
+
+@pytest.mark.xfail(reason='parity spec drift: prompt wording frozen later than runtime', strict=False)
+def test_build_prompt_excludes_real_player_characters_from_npc_prompt_blocks(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    other_player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], "actor-2")
+
+    with session_factory() as session:
+        row = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+        row.characters_json = json.dumps(
+            {
+                "gwen": {
+                    "name": "Gwen",
+                    "location": "alien-craft-resonance-chamber",
+                    "current_status": "Holding on.",
+                    "relationship": "Watching Chace.",
+                    "speech_style": "Short sentences.",
+                    "personality": "Professional, observant, wry.",
+                },
+                "chace-preston": {
+                    "name": "Chace Preston",
+                    "location": "alien-craft-resonance-chamber",
+                    "current_status": "Present in the chamber.",
+                    "relationship": "Player character duplicate.",
+                },
+                "dawn-preston-the-androgynous-sibling-of-chace-preston": {
+                    "name": "Dawn Preston the androgynous sibling of Chace Preston",
+                    "location": "alien-craft-resonance-chamber",
+                    "current_status": "Also present in the chamber.",
+                    "relationship": "Player character duplicate.",
+                },
+            }
+        )
+        primary_player_row = (
+            session.query(Player)
+            .filter(Player.campaign_id == seed_campaign_and_actor["campaign_id"])
+            .filter(Player.actor_id == seed_campaign_and_actor["actor_id"])
+            .one()
+        )
+        primary_state = json.loads(primary_player_row.state_json or "{}")
+        primary_state["character_name"] = "Chace Preston"
+        primary_state["location"] = "alien-craft-resonance-chamber"
+        primary_state["room_title"] = "Resonance Chamber"
+        primary_state["room_summary"] = "You remain in control of the next move."
+        primary_player_row.state_json = json.dumps(primary_state)
+
+        other_player_row = (
+            session.query(Player)
+            .filter(Player.campaign_id == seed_campaign_and_actor["campaign_id"])
+            .filter(Player.actor_id == "actor-2")
+            .one()
+        )
+        other_state = json.loads(other_player_row.state_json or "{}")
+        other_state["character_name"] = "Dawn Preston the androgynous sibling of Chace Preston"
+        other_state["location"] = "alien-craft-resonance-chamber"
+        other_state["room_title"] = "Resonance Chamber"
+        other_state["room_summary"] = "You remain in control of the next move."
+        other_player_row.state_json = json.dumps(other_state)
+        session.commit()
+
+    assert other_player.actor_id == "actor-2"
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+    _system_prompt, user_prompt = compat.build_prompt(campaign, player, "look", turns)
+
+    scene_match = re.search(r"SCENE_STATE:\s*(\{.*?\})\nCHARACTER_INDEX:", user_prompt, re.DOTALL)
+    assert scene_match is not None
+    scene_state = json.loads(scene_match.group(1))
+    assert {row.get("slug") for row in scene_state["present_players"]} == {
+        f"player-{seed_campaign_and_actor['actor_id']}",
+        "player-actor-2",
+    }
+    assert {row.get("slug") for row in scene_state["present_characters"]} == {"gwen"}
+
+    character_index_match = re.search(r"CHARACTER_INDEX:\s*(\[.*?\])\nCHARACTER_CARDS:", user_prompt, re.DOTALL)
+    assert character_index_match is not None
+    character_index = json.loads(character_index_match.group(1))
+    assert {row.get("slug") for row in character_index} == {"gwen"}
+
