@@ -1549,3 +1549,232 @@ def test_build_prompt_character_cards_add_birthday_hint_only_on_matching_day(
         )
         player_state = json.loads(player_row.state_json or "{}")
         player_state["location"] = "hotel-lobby"
+        player_state["room_title"] = "Hotel Lobby"
+        player_state["room_summary"] = "Marble lobby and brass desk."
+        player_row.state_json = json.dumps(player_state)
+        session.commit()
+
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+    _system_prompt, user_prompt = compat.build_prompt(campaign, player, "look", turns)
+
+    character_match = re.search(r"CHARACTER_CARDS:\s*(\[.*?\])\nLOCATION_INDEX:", user_prompt, re.DOTALL)
+    assert character_match is not None
+    character_cards = json.loads(character_match.group(1))
+    gwen_card = next(row for row in character_cards if row.get("slug") == "gwen")
+    yasmin_card = next(row for row in character_cards if row.get("slug") == "yasmin-devereaux")
+
+    assert gwen_card["expanded"].get("birthday_hint") is None
+    assert gwen_card["compact"].get("birthday_hint") is None
+    assert "birthday_hint" in gwen_card["available_keys"]
+    assert "created" not in gwen_card["available_keys"]
+    assert gwen_card["expanded"].get("created") is None
+    assert gwen_card["compact"].get("created") is None
+    assert yasmin_card["expanded"].get("birthday_hint") is None
+    assert yasmin_card["compact"].get("birthday_hint") is None
+    assert "birthday_hint" not in yasmin_card["available_keys"]
+    assert "created" not in yasmin_card["available_keys"]
+    character_index_match = re.search(r"CHARACTER_INDEX:\s*(\[.*?\])\nCHARACTER_CARDS:", user_prompt, re.DOTALL)
+    assert character_index_match is not None
+    character_index = json.loads(character_index_match.group(1))
+    gwen_index = next(row for row in character_index if row.get("slug") == "gwen")
+    assert gwen_index["critical"]["birthday_hint"] == "It is this character's birthday today."
+    assert "created" not in gwen_index["available_keys"]
+    assert '"birthday_hint"' not in re.search(r"WORLD_CHARACTERS:\s*(\[.*?\])\nPLAYER_CARD:", user_prompt, re.DOTALL).group(1)
+
+
+def test_ready_to_write_finalization_uses_final_stage_system_prompt(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        completion = ReadyToWriteCompletionPort()
+        engine = GameEngine(
+            uow_factory=lambda: SQLAlchemyUnitOfWork(session_factory),
+            llm=StubLLM(LLMTurnOutput(narration="unused")),
+        )
+        compat = GameEmulator(engine, session_factory, completion_port=completion)
+        tool_llm = ToolAwareGameLLM(
+            session_factory=session_factory,
+            completion_port=completion,
+            temperature=0.8,
+            max_tokens=2048,
+        )
+        tool_llm.bind_emulator(compat)
+
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        player = compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+        turns = compat.get_recent_turns(campaign.id)
+        research_system_prompt, research_user_prompt = compat.build_prompt(
+            campaign,
+            player,
+            "look",
+            turns,
+            prompt_stage=compat.PROMPT_STAGE_RESEARCH,
+        )
+        final_system_prompt, final_user_prompt = compat.build_prompt(
+            campaign,
+            player,
+            "look",
+            turns,
+            prompt_stage=compat.PROMPT_STAGE_FINAL,
+        )
+
+        payload = await tool_llm._resolve_payload(  # noqa: SLF001
+            seed_campaign_and_actor["campaign_id"],
+            seed_campaign_and_actor["actor_id"],
+            "look",
+            research_system_prompt,
+            research_user_prompt,
+            final_system_prompt,
+            final_user_prompt,
+        )
+
+        assert payload is not None
+        assert payload.get("narration") == "Final scene."
+        assert len(completion.calls) == 2
+        assert '"tool_call": "ready_to_write"' in completion.calls[0]["system_prompt"]
+        assert '"tool_call": "ready_to_write"' not in completion.calls[1]["system_prompt"]
+        assert '"tool_call": "plot_plan"' in completion.calls[1]["system_prompt"]
+        assert '"tool_call": "chapter_plan"' in completion.calls[1]["system_prompt"]
+        assert '"tool_call": "song_search"' in completion.calls[0]["system_prompt"]
+        assert '"tool_call": "song_search"' in completion.calls[1]["system_prompt"]
+        assert "tool_calls MUST be the last top-level key" in completion.calls[1]["system_prompt"]
+        assert "STRUCTURE CHECKPOINT" in completion.calls[1]["system_prompt"]
+        assert "tool_calls is REQUIRED" in completion.calls[1]["system_prompt"]
+        assert "Do not replace the required tool call with in-world narration" in completion.calls[1]["system_prompt"]
+        assert "plot_plan triggers" in completion.calls[1]["system_prompt"]
+        assert "chapter_plan triggers" in completion.calls[1]["system_prompt"]
+        assert "CHARACTER EVOLUTION CHECKPOINT" in completion.calls[1]["system_prompt"]
+        assert "character_updates is REQUIRED for that NPC" in completion.calls[1]["system_prompt"]
+        assert "Do not rely on narration, reasoning, or summary_update alone for durable character growth" in completion.calls[1]["system_prompt"]
+        assert "Autobiographies are starting conditions, not reset buttons" in completion.calls[1]["system_prompt"]
+        assert "ACTIVE_PLOT_THREADS CHECKPOINT" in completion.calls[1]["system_prompt"]
+        assert 'You MAY include "tool_calls"' not in completion.calls[1]["system_prompt"]
+        assert "make those beats cover the full span implied by state_update.game_time" in completion.calls[1]["system_prompt"]
+        assert "follow TURN_TIME_BEAT_GUIDANCE for the current minimum span" in completion.calls[1]["system_prompt"]
+        assert "QUALITY_PASS:" in completion.calls[1]["prompt"]
+        assert "silently revise the turn once" in completion.calls[1]["prompt"]
+        assert "NPC self-interest rule" in completion.calls[1]["prompt"]
+        assert "respond from their own lives, dreams, obligations" in completion.calls[1]["prompt"]
+        assert "unless the character card, autobiography, relationship history" in completion.calls[1]["prompt"]
+        assert "PLAYABLE HOOK (required for every in-world turn)" in completion.calls[1]["prompt"]
+        assert "leave one concrete handle the player can immediately respond to or pursue" in completion.calls[1]["prompt"]
+        assert "do not make the player invent the next scene" in completion.calls[1]["prompt"]
+        assert "A playable hook is NOT a generic 'What do you do?'" in completion.calls[1]["prompt"]
+        assert "if the player did nothing next, is something specific still in motion" in completion.calls[1]["prompt"]
+        assert '"kind":"turn"' not in completion.calls[1]["prompt"]
+
+    asyncio.run(run_test())
+
+
+def test_empty_response_repair_reuses_final_output_contract_without_forcing_extra_scene_action(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    class EmptyRepairCompletionPort:
+        def __init__(self):
+            self.calls = []
+
+        async def complete(self, system_prompt, prompt, *, temperature=0.8, max_tokens=2048):
+            self.calls.append({"system_prompt": system_prompt, "prompt": prompt})
+            if len(self.calls) == 1:
+                return '{"tool_call":"ready_to_write"}'
+            if len(self.calls) == 2:
+                return "{}"
+            return (
+                '{"reasoning":"repair","scene_output":{"location_key":"room","context_key":"ooc","beats":[{"type":"narration","speaker":"narrator","text":"[OOC: Copy that.]"}]},'
+                '"state_update":{"game_time":{"day":1,"hour":9,"minute":0,"day_of_week":"monday","period":"morning","date_label":"Monday, Day 1, Morning"}},'
+                '"summary_update":"OOC clarification delivered."}'
+            )
+
+    async def run_test():
+        completion = EmptyRepairCompletionPort()
+        engine = GameEngine(
+            uow_factory=lambda: SQLAlchemyUnitOfWork(session_factory),
+            llm=StubLLM(LLMTurnOutput(narration="unused")),
+        )
+        compat = GameEmulator(engine, session_factory, completion_port=completion)
+        tool_llm = ToolAwareGameLLM(
+            session_factory=session_factory,
+            completion_port=completion,
+            temperature=0.8,
+            max_tokens=2048,
+        )
+        tool_llm.bind_emulator(compat)
+
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        player = compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+        turns = compat.get_recent_turns(campaign.id)
+        research_system_prompt, research_user_prompt = compat.build_prompt(
+            campaign,
+            player,
+            "[OOC: clarify]",
+            turns,
+            prompt_stage=compat.PROMPT_STAGE_RESEARCH,
+        )
+        final_system_prompt, final_user_prompt = compat.build_prompt(
+            campaign,
+            player,
+            "[OOC: clarify]",
+            turns,
+            prompt_stage=compat.PROMPT_STAGE_FINAL,
+        )
+
+        payload = await tool_llm._resolve_payload(  # noqa: SLF001
+            seed_campaign_and_actor["campaign_id"],
+            seed_campaign_and_actor["actor_id"],
+            "[OOC: clarify]",
+            research_system_prompt,
+            research_user_prompt,
+            final_system_prompt,
+            final_user_prompt,
+        )
+
+        assert payload is not None
+        assert len(completion.calls) == 3
+        repair_prompt = completion.calls[2]["prompt"]
+        assert "REQUIRED fields: reasoning, scene_output, state_update (with game_time), summary_update." in repair_prompt
+        assert "scene_output MUST be an object with keys location_key, context_key, and beats." in repair_prompt
+        assert "beats MUST be an array of 1 to 2 beat objects" in repair_prompt
+        assert "one concise valid beat is enough" in repair_prompt
+        assert "scene_output object containing one concrete scene development" not in repair_prompt
+
+    asyncio.run(run_test())
+
+
+def test_empty_response_repair_uses_final_system_prompt_and_rejects_memory_tool_retry(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    class MemoryToolRepairCompletionPort:
+        def __init__(self):
+            self.calls = []
+
+        async def complete(self, system_prompt, prompt, *, temperature=0.8, max_tokens=2048):
+            self.calls.append({"system_prompt": system_prompt, "prompt": prompt})
+            if len(self.calls) == 1:
+                return '{"tool_call":"ready_to_write","speakers":["sarah"],"listeners":["player-actor-1"]}'
+            if len(self.calls) == 2:
+                return "{}"
+            if len(self.calls) == 3:
+                return '{"tool_call":"memory_search","queries":["Sarah older context"]}'
+            return (
+                '{"reasoning":"repair","scene_output":{"location_key":"room","context_key":"repair","beats":[{"reasoning":"The retry stays in final writing mode.","type":"npc_dialogue","speaker":"sarah","actors":["sarah"],"listeners":["player-actor-1"],"visibility":"local","aware_npc_slugs":[],"text":"Sarah stays quiet for a second. \\"I heard you.\\""}]},'
+                '"state_update":{"game_time":{"day":1,"hour":9,"minute":0,"day_of_week":"monday","period":"morning","date_label":"Monday, Day 1, Morning"}},'
+                '"summary_update":"Sarah acknowledges Stephane without adding a new action."}'
+            )
+
+    async def run_test():
+        completion = MemoryToolRepairCompletionPort()
+        engine = GameEngine(
+            uow_factory=lambda: SQLAlchemyUnitOfWork(session_factory),
+            llm=StubLLM(LLMTurnOutput(narration="unused")),
+        )
+        compat = GameEmulator(engine, session_factory, completion_port=completion)
+        tool_llm = ToolAwareGameLLM(
+            session_factory=session_factory,
+            completion_port=completion,
+            temperature=0.8,
+            max_tokens=2048,
+        )
+        tool_llm.bind_emulator(compat)
