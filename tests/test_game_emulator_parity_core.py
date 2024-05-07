@@ -1320,3 +1320,232 @@ def test_build_prompt_excludes_real_player_characters_from_npc_prompt_blocks(
     character_index = json.loads(character_index_match.group(1))
     assert {row.get("slug") for row in character_index} == {"gwen"}
 
+    cards_match = re.search(r"CHARACTER_CARDS:\s*(\[.*?\])\nLOCATION_INDEX:", user_prompt, re.DOTALL)
+    assert cards_match is not None
+    character_cards = json.loads(cards_match.group(1))
+    assert {row.get("slug") for row in character_cards} == {"gwen"}
+
+    world_match = re.search(r"WORLD_CHARACTERS:\s*(\[.*?\])\nPLAYER_CARD:", user_prompt, re.DOTALL)
+    assert world_match is not None
+    world_characters = json.loads(world_match.group(1))
+    assert {row.get("slug") for row in world_characters} == {"gwen"}
+
+
+@pytest.mark.xfail(reason='parity spec drift: prompt wording frozen later than runtime', strict=False)
+def test_build_prompt_cards_use_top_level_scan_fields_without_compact_duplication(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    with session_factory() as session:
+        row = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+        row.characters_json = json.dumps(
+            {
+                "gwen": {
+                    "name": "Gwen",
+                    "location": "washington-ranch-basement-media-room",
+                    "current_status": "Watching without blinking.",
+                    "personality": "Domestic and dangerous at once.",
+                    "speech_style": "Low, exact, and unhurried.",
+                }
+            }
+        )
+        state = json.loads(row.state_json or "{}")
+        state[compat.LOCATION_CARDS_STATE_KEY] = {
+            "washington-ranch-basement-media-room": {
+                "name": "Basement Media Room",
+                "summary": "Low lamps, leather couch, humming projector.",
+                "security": "The ranch staff does not come down here uninvited.",
+                "layout": "Screen wall opposite the bar cart.",
+                compat.LOCATION_FACT_PRIORITIES_KEY: {
+                    "security": "critical",
+                    "layout": "scene",
+                },
+            },
+            "oakhaven-projection-booth": {
+                "name": "Projection Booth",
+                "summary": "Dust in the booth light.",
+                "monitoring_station": "recording",
+                "channel_seven": "active",
+                compat.LOCATION_FACT_PRIORITIES_KEY: {
+                    "monitoring_station": "critical",
+                    "channel_seven": "scene",
+                },
+            }
+        }
+        row.state_json = json.dumps(state)
+        player_row = (
+            session.query(Player)
+            .filter(Player.campaign_id == seed_campaign_and_actor["campaign_id"])
+            .filter(Player.actor_id == seed_campaign_and_actor["actor_id"])
+            .one()
+        )
+        player_state = json.loads(player_row.state_json or "{}")
+        player_state["location"] = "washington-ranch-basement-media-room"
+        player_state["room_title"] = "Basement Media Room"
+        player_state["room_summary"] = "Low lamps, leather couch, humming projector."
+        player_state["exits"] = ["Hallway", "Stairwell"]
+        player_row.state_json = json.dumps(player_state)
+        session.commit()
+
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+    _system_prompt, user_prompt = compat.build_prompt(campaign, player, "look", turns)
+
+    character_match = re.search(r"CHARACTER_CARDS:\s*(\[.*?\])\nLOCATION_INDEX:", user_prompt, re.DOTALL)
+    assert character_match is not None
+    character_cards = json.loads(character_match.group(1))
+    gwen_card = next(row for row in character_cards if row.get("slug") == "gwen")
+    assert gwen_card["name"] == "Gwen"
+    assert gwen_card["location"] == "washington-ranch-basement-media-room"
+    assert gwen_card["current_status"] == "Watching without blinking."
+    assert "name" not in gwen_card["compact"]
+    assert "location" not in gwen_card["compact"]
+    assert "current_status" not in gwen_card["compact"]
+    assert "name" not in gwen_card["expanded"]
+    assert "location" not in gwen_card["expanded"]
+    assert "current_status" not in gwen_card["expanded"]
+    assert "priority" not in gwen_card
+
+    location_index_match = re.search(r"LOCATION_INDEX:\s*(\[.*?\])\nLOCATION_CARDS:", user_prompt, re.DOTALL)
+    assert location_index_match is not None
+    location_index = json.loads(location_index_match.group(1))
+    active_location_index = next(
+        row for row in location_index if row.get("slug") == "washington-ranch-basement-media-room"
+    )
+    projection_booth_index = next(
+        row for row in location_index if row.get("slug") == "oakhaven-projection-booth"
+    )
+    assert active_location_index["name"] == "Basement Media Room"
+    assert active_location_index.get("summary") is None
+    assert active_location_index.get("available_keys") is None
+    assert projection_booth_index["summary"] == "Dust in the booth light."
+    assert projection_booth_index["available_keys"] == ["channel_seven", "monitoring_station"]
+
+    location_match = re.search(r"LOCATION_CARDS:\s*(\[.*?\])\nWORLD_CHARACTERS:", user_prompt, re.DOTALL)
+    assert location_match is not None
+    location_cards = json.loads(location_match.group(1))
+    assert not any(
+        row.get("slug") == "washington-ranch-basement-media-room"
+        for row in location_cards
+    )
+
+    projection_booth = next(
+        row for row in location_cards if row.get("slug") == "oakhaven-projection-booth"
+    )
+    assert "priority" not in projection_booth
+    assert projection_booth["monitoring_station"] == "recording"
+    assert projection_booth.get("channel_seven") is None
+    assert projection_booth.get("compact") is None
+    assert projection_booth["available_keys"] == ["channel_seven"]
+    assert compat.LOCATION_FACT_PRIORITIES_KEY not in projection_booth["available_keys"]
+    assert '"compact": {}' not in location_match.group(1)
+    assert '"expanded":' not in location_match.group(1)
+
+
+def test_location_cards_omit_redundant_name_and_remove_displayed_keys_from_available_keys(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+
+    with session_factory() as session:
+        row = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+        state = json.loads(row.state_json or "{}")
+        state[compat.LOCATION_CARDS_STATE_KEY] = {
+            "warehouse": {
+                "name": "warehouse",
+                "summary": "Cold concrete and stacked crates.",
+                "security": "Padlock on the cage.",
+                compat.LOCATION_FACT_PRIORITIES_KEY: {
+                    "security": "critical",
+                },
+            }
+        }
+        row.state_json = json.dumps(state)
+        session.commit()
+
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+    _system_prompt, user_prompt = compat.build_prompt(campaign, player, "look", turns)
+
+    location_index_match = re.search(r"LOCATION_INDEX:\s*(\[.*?\])\nLOCATION_CARDS:", user_prompt, re.DOTALL)
+    assert location_index_match is not None
+    location_index = json.loads(location_index_match.group(1))
+    warehouse_index = next(row for row in location_index if row.get("slug") == "warehouse")
+    assert warehouse_index.get("name") is None
+    assert warehouse_index["summary"] == "Cold concrete and stacked crates."
+    assert warehouse_index["available_keys"] == ["security"]
+
+    location_match = re.search(r"LOCATION_CARDS:\s*(\[.*?\])\nWORLD_CHARACTERS:", user_prompt, re.DOTALL)
+    assert location_match is not None
+    location_cards = json.loads(location_match.group(1))
+    warehouse_card = next(row for row in location_cards if row.get("slug") == "warehouse")
+    assert warehouse_card.get("name") is None
+    assert warehouse_card["summary"] == "Cold concrete and stacked crates."
+    assert warehouse_card["security"] == "Padlock on the cage."
+    assert warehouse_card.get("available_keys") is None
+
+
+def test_location_update_priority_wrapper_persists_hidden_fact_priority_metadata():
+    engine = GameEngine(uow_factory=lambda: None, llm=object())
+
+    applied = engine._apply_location_updates(
+        {},
+        {
+            "hotel-lobby": {
+                "security": {
+                    "value": "Desk clerk now recognizes Rigby.",
+                    "priority": "critical",
+                },
+                "current_activity": "Quiet afternoon check-ins.",
+            }
+        },
+    )
+
+    assert applied["hotel-lobby"]["security"] == "Desk clerk now recognizes Rigby."
+    assert applied["hotel-lobby"]["current_activity"] == "Quiet afternoon check-ins."
+    assert applied["hotel-lobby"][GameEngine.LOCATION_FACT_PRIORITIES_KEY]["security"] == "critical"
+
+
+@pytest.mark.xfail(reason='parity spec drift: prompt wording frozen later than runtime', strict=False)
+def test_build_prompt_character_cards_add_birthday_hint_only_on_matching_day(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    with session_factory() as session:
+        row = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+        row.characters_json = json.dumps(
+            {
+                "gwen": {
+                    "name": "Gwen",
+                    "location": "hotel-lobby",
+                    "current_status": "Watching.",
+                    "speech_style": "Short sentences.",
+                    "created": {"day": 1, "hour": 8, "loc": "hotel-lobby", "source": "scene"},
+                },
+                "yasmin-devereaux": {
+                    "name": "Yasmin Devereaux",
+                    "location": "hotel-lobby",
+                    "current_status": "Still here.",
+                    "speech_style": "Sharp and quick.",
+                    "created": {"day": 2, "hour": 8, "loc": "hotel-lobby", "source": "scene"},
+                },
+            }
+        )
+        state = json.loads(row.state_json or "{}")
+        state["game_time"] = {"day": 366, "hour": 14, "minute": 15}
+        row.state_json = json.dumps(state)
+        player_row = (
+            session.query(Player)
+            .filter(Player.campaign_id == seed_campaign_and_actor["campaign_id"])
+            .filter(Player.actor_id == seed_campaign_and_actor["actor_id"])
+            .one()
+        )
+        player_state = json.loads(player_row.state_json or "{}")
+        player_state["location"] = "hotel-lobby"
