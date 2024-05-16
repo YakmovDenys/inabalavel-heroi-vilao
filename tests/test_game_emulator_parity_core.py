@@ -1778,3 +1778,232 @@ def test_empty_response_repair_uses_final_system_prompt_and_rejects_memory_tool_
             max_tokens=2048,
         )
         tool_llm.bind_emulator(compat)
+
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        player = compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+        turns = compat.get_recent_turns(campaign.id)
+        research_system_prompt, research_user_prompt = compat.build_prompt(
+            campaign,
+            player,
+            "look",
+            turns,
+            prompt_stage=compat.PROMPT_STAGE_RESEARCH,
+        )
+        final_system_prompt, final_user_prompt = compat.build_prompt(
+            campaign,
+            player,
+            "look",
+            turns,
+            prompt_stage=compat.PROMPT_STAGE_FINAL,
+        )
+
+        payload = await tool_llm._resolve_payload(  # noqa: SLF001
+            seed_campaign_and_actor["campaign_id"],
+            seed_campaign_and_actor["actor_id"],
+            "look",
+            research_system_prompt,
+            research_user_prompt,
+            final_system_prompt,
+            final_user_prompt,
+        )
+
+        assert payload is not None
+        assert payload.get("summary_update") == "Sarah acknowledges Stephane without adding a new action."
+        assert len(completion.calls) == 4
+        assert completion.calls[2]["system_prompt"] == final_system_prompt
+        assert completion.calls[3]["system_prompt"] == final_system_prompt
+        assert '{"tool_call": "memory_search"' not in completion.calls[2]["system_prompt"]
+        assert 'A standalone {"tool_call": "..."} response is invalid in this stage.' in completion.calls[2]["prompt"]
+        assert "RESEARCH_COMPLETE: Context gathering is complete." in completion.calls[2]["prompt"]
+        assert "FINAL_STAGE_TOOL_CALL_REJECTED: previous repair returned standalone tool_call=memory_search" in completion.calls[3]["prompt"]
+
+    asyncio.run(run_test())
+
+
+def test_ready_to_write_lcd_does_not_backfill_older_shared_turns_after_solo_gap(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    class LcdBackfillCompletionPort:
+        def __init__(self):
+            self.calls = []
+
+        async def complete(self, system_prompt, prompt, *, temperature=0.8, max_tokens=2048):
+            self.calls.append({"system_prompt": system_prompt, "prompt": prompt})
+            if len(self.calls) == 1:
+                return '{"tool_call":"ready_to_write","speakers":["penny-reynolds"],"listeners":["tony"]}'
+            return (
+                '{"reasoning":"finalized","narration":"Final scene.","state_update":{"game_time":{"day":3657,"hour":20,"minute":0,"day_of_week":"tuesday","period":"evening","date_label":"Tuesday, Day 3657, Evening"}},"summary_update":"done"}'
+            )
+
+    async def run_test():
+        completion = LcdBackfillCompletionPort()
+        engine = GameEngine(
+            uow_factory=lambda: SQLAlchemyUnitOfWork(session_factory),
+            llm=StubLLM(LLMTurnOutput(narration="unused")),
+        )
+        compat = GameEmulator(engine, session_factory, completion_port=completion)
+        tool_llm = ToolAwareGameLLM(
+            session_factory=session_factory,
+            completion_port=completion,
+            temperature=0.8,
+            max_tokens=2048,
+        )
+        tool_llm.bind_emulator(compat)
+
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        player = compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+
+        with session_factory() as session:
+            row = session.get(Campaign, campaign.id)
+            row.characters_json = json.dumps(
+                {
+                    "penny-reynolds": {
+                        "name": "Penny Reynolds",
+                        "location": "tony-condo-interior",
+                        "current_status": "At the table.",
+                    }
+                }
+            )
+            player_row = session.get(Player, player.id)
+            player_state = json.loads(player_row.state_json or "{}")
+            player_state["character_name"] = "Tony"
+            player_state["location"] = "tony-condo-interior"
+            player_state["room_title"] = "Tony Condo Interior"
+            player_state["room_summary"] = "Candles on the counter."
+            player_row.state_json = json.dumps(player_state)
+
+            session.add(
+                Turn(
+                    campaign_id=campaign.id,
+                    session_id=None,
+                    actor_id=player.actor_id,
+                    kind="narrator",
+                    content="Older shared beat",
+                    meta_json=json.dumps(
+                        {
+                            "game_time": {"day": 3657, "hour": 18, "minute": 15},
+                            "summary_update": "Penny and Tony already shared an earlier conversation beat.",
+                            "visibility": {
+                                "scope": "local",
+                                "actor_player_slug": "tony",
+                                "location_key": "tony-condo-interior",
+                            },
+                            "scene_output": {
+                                "beats": [
+                                    {
+                                        "type": "npc_dialogue",
+                                        "speaker": "penny-reynolds",
+                                        "actors": ["penny-reynolds"],
+                                        "listeners": ["tony"],
+                                        "visibility": "local",
+                                        "text": "Older shared beat with Penny.",
+                                    }
+                                ]
+                            },
+                            "location_key": "tony-condo-interior",
+                        }
+                    ),
+                )
+            )
+
+            for idx in range(130):
+                session.add(
+                    Turn(
+                        campaign_id=campaign.id,
+                        session_id=None,
+                        actor_id=player.actor_id,
+                        kind="narrator",
+                        content=f"Solo gap beat {idx}",
+                        meta_json=json.dumps(
+                            {
+                                "game_time": {"day": 3657, "hour": 18, "minute": 20 + idx},
+                                "visibility": {
+                                    "scope": "local",
+                                    "actor_player_slug": "tony",
+                                    "location_key": "tony-condo-interior",
+                                },
+                                "scene_output": {
+                                    "beats": [
+                                        {
+                                            "type": "action",
+                                            "speaker": "tony",
+                                            "actors": ["tony"],
+                                            "listeners": [],
+                                            "visibility": "local",
+                                            "text": f"Solo gap beat {idx}.",
+                                        }
+                                    ]
+                                },
+                                "location_key": "tony-condo-interior",
+                            }
+                        ),
+                    )
+                )
+
+            session.add(
+                Turn(
+                    campaign_id=campaign.id,
+                    session_id=None,
+                    actor_id=player.actor_id,
+                    kind="player",
+                    content="I ask Penny to stay.",
+                    meta_json=json.dumps(
+                        {
+                            "game_time": {"day": 3657, "hour": 19, "minute": 50},
+                            "summary_update": "Tony directly asks Penny to stay.",
+                            "visibility": {
+                                "scope": "public",
+                                "actor_player_slug": "tony",
+                                "location_key": "tony-condo-interior",
+                            },
+                            "location_key": "tony-condo-interior",
+                        }
+                    ),
+                )
+            )
+
+            session.add(
+                Turn(
+                    campaign_id=campaign.id,
+                    session_id=None,
+                    actor_id=player.actor_id,
+                    kind="narrator",
+                    content="Recent shared beat",
+                    meta_json=json.dumps(
+                        {
+                            "game_time": {"day": 3657, "hour": 19, "minute": 55},
+                            "summary_update": "Penny and Tony reconnect in the current scene.",
+                            "visibility": {
+                                "scope": "local",
+                                "actor_player_slug": "tony",
+                                "location_key": "tony-condo-interior",
+                            },
+                            "scene_output": {
+                                "beats": [
+                                    {
+                                        "type": "npc_dialogue",
+                                        "speaker": "penny-reynolds",
+                                        "actors": ["penny-reynolds"],
+                                        "listeners": ["tony"],
+                                        "visibility": "local",
+                                        "text": "Recent shared beat with Penny.",
+                                    }
+                                ]
+                            },
+                            "location_key": "tony-condo-interior",
+                        }
+                    ),
+                )
+            )
+            session.commit()
+
+        turns = compat.get_recent_turns(campaign.id)
+        research_system_prompt, research_user_prompt = compat.build_prompt(
+            campaign,
+            player,
+            "look",
+            turns,
+            prompt_stage=compat.PROMPT_STAGE_RESEARCH,
+        )
+        final_system_prompt, final_user_prompt = compat.build_prompt(
