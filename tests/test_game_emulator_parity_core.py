@@ -2464,3 +2464,232 @@ def test_resolve_payload_forces_finalization_after_tool_round_limit(
 
         campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
         player = compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+        turns = compat.get_recent_turns(campaign.id)
+        research_system_prompt, research_user_prompt = compat.build_prompt(
+            campaign,
+            player,
+            "text Penny",
+            turns,
+            prompt_stage=compat.PROMPT_STAGE_RESEARCH,
+        )
+        final_system_prompt, final_user_prompt = compat.build_prompt(
+            campaign,
+            player,
+            "text Penny",
+            turns,
+            prompt_stage=compat.PROMPT_STAGE_FINAL,
+        )
+
+        payload = await tool_llm._resolve_payload(  # noqa: SLF001
+            seed_campaign_and_actor["campaign_id"],
+            seed_campaign_and_actor["actor_id"],
+            "text Penny",
+            research_system_prompt,
+            research_user_prompt,
+            final_system_prompt,
+            final_user_prompt,
+        )
+
+        assert payload is not None
+        assert payload.get("narration") == "Chris pockets the phone and waits."
+        assert payload.get("tool_calls")[0]["tool_call"] == "sms_write"
+        assert len(completion.calls) == 3
+        assert "TOOL_ROUND_LIMIT_REACHED" in completion.calls[2]["prompt"]
+        assert "Do NOT call any more tools now. Return final narration/state JSON directly." in completion.calls[2]["prompt"]
+
+    asyncio.run(run_test())
+
+
+def test_ready_to_write_finalization_reexpands_character_and_location_cards(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    class FocusedReadyToWriteCompletionPort:
+        def __init__(self):
+            self.calls = []
+
+        async def complete(self, system_prompt, prompt, *, temperature=0.8, max_tokens=2048):
+            self.calls.append({"system_prompt": system_prompt, "prompt": prompt})
+            if len(self.calls) == 1:
+                return '{"tool_call":"ready_to_write","speakers":["yasmin-devereaux"],"listeners":["player-actor-1"]}'
+            return (
+                '{"reasoning":"finalized","narration":"Final scene.","state_update":{"game_time":{"day":1,"hour":9,"minute":0,"day_of_week":"monday","period":"morning","date_label":"Monday, Day 1, Morning"}},"summary_update":"done"}'
+            )
+
+    async def run_test():
+        completion = FocusedReadyToWriteCompletionPort()
+        engine = GameEngine(
+            uow_factory=lambda: SQLAlchemyUnitOfWork(session_factory),
+            llm=StubLLM(LLMTurnOutput(narration="unused")),
+        )
+        compat = GameEmulator(engine, session_factory, completion_port=completion)
+        tool_llm = ToolAwareGameLLM(
+            session_factory=session_factory,
+            completion_port=completion,
+            temperature=0.8,
+            max_tokens=2048,
+        )
+        tool_llm.bind_emulator(compat)
+
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        player = compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+        with session_factory() as session:
+            row = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            row.characters_json = json.dumps(
+                {
+                    "yasmin-devereaux": {
+                        "name": "Yasmin Devereaux",
+                        "location": "hotel-lobby",
+                        "current_status": "Watching the desk.",
+                        "speech_style": "Controlled and exact.",
+                        "relationship": "Brittle but engaged.",
+                        "relationships": {
+                            "chace-preston": {
+                                "status": "engaged",
+                                "dynamic": "Tense but still committed.",
+                            }
+                        },
+                        "appearance": "Ring catching the lobby light.",
+                    }
+                }
+            )
+            state = json.loads(row.state_json or "{}")
+            state[compat.LOCATION_CARDS_STATE_KEY] = {
+                "hotel-lobby": {
+                    "name": "Hotel Lobby",
+                    "summary": "Marble lobby and brass desk.",
+                    "security": "Clerk watches arrivals.",
+                }
+            }
+            row.state_json = json.dumps(state)
+            player_row = (
+                session.query(Player)
+                .filter(Player.campaign_id == seed_campaign_and_actor["campaign_id"])
+                .filter(Player.actor_id == seed_campaign_and_actor["actor_id"])
+                .one()
+            )
+            player_state = json.loads(player_row.state_json or "{}")
+            player_state.update(
+                {
+                    "location": "hotel-lobby",
+                    "room_title": "Hotel Lobby",
+                    "room_summary": "Marble lobby and brass desk.",
+                }
+            )
+            player_row.state_json = json.dumps(player_state)
+            session.add(
+                Turn(
+                    campaign_id=seed_campaign_and_actor["campaign_id"],
+                    session_id=None,
+                    actor_id=seed_campaign_and_actor["actor_id"],
+                    kind="narrator",
+                    content="Yasmin watches the desk.",
+                    meta_json=json.dumps(
+                        {
+                            "game_time": {"day": 1, "hour": 8, "minute": 30},
+                            "visibility": {
+                                "scope": "local",
+                                "actor_player_slug": "player-actor-1",
+                                "location_key": "hotel-lobby",
+                            },
+                            "location_key": "hotel-lobby",
+                            "scene_output": {
+                                "location_key": "hotel-lobby",
+                                "beats": [
+                                    {
+                                        "reasoning": "Yasmin is present in the lobby.",
+                                        "type": "npc_dialogue",
+                                        "speaker": "yasmin-devereaux",
+                                        "actors": ["yasmin-devereaux"],
+                                        "listeners": ["player-actor-1"],
+                                        "visibility": "local",
+                                        "aware_npc_slugs": [],
+                                        "text": "Yasmin watches the desk.",
+                                    }
+                                ],
+                            },
+                        }
+                    ),
+                )
+            )
+            session.commit()
+        turns = compat.get_recent_turns(campaign.id)
+        research_system_prompt, research_user_prompt = compat.build_prompt(
+            campaign,
+            player,
+            "look",
+            turns,
+            prompt_stage=compat.PROMPT_STAGE_RESEARCH,
+        )
+        final_system_prompt, final_user_prompt = compat.build_prompt(
+            campaign,
+            player,
+            "look",
+            turns,
+            prompt_stage=compat.PROMPT_STAGE_FINAL,
+        )
+
+        payload = await tool_llm._resolve_payload(  # noqa: SLF001
+            seed_campaign_and_actor["campaign_id"],
+            seed_campaign_and_actor["actor_id"],
+            "look",
+            research_system_prompt,
+            research_user_prompt,
+            final_system_prompt,
+            final_user_prompt,
+        )
+
+        assert payload is not None
+        assert payload.get("narration") == "Final scene."
+        assert "FINAL_CHARACTER_CARDS:" in completion.calls[1]["prompt"]
+        assert "yasmin-devereaux" in completion.calls[1]["prompt"]
+        assert '"speech_style": "Controlled and exact."' in completion.calls[1]["prompt"]
+        final_character_match = re.search(r"FINAL_CHARACTER_CARDS:\s*(\[.*?\])\n", completion.calls[1]["prompt"], re.DOTALL)
+        assert final_character_match is not None
+        final_character_block = final_character_match.group(1)
+        assert '"compact":' not in final_character_block
+        assert '"relationships": {"chace-preston": {"status": "engaged", "dynamic": "Tense but still committed."}}' in final_character_block
+        assert '"relationship": "Brittle but engaged."' not in final_character_block
+        assert "SPEAKER_CONTINUITY[yasmin-devereaux]:" not in completion.calls[1]["prompt"]
+        assert completion.calls[1]["prompt"].count("Yasmin watches the desk.") == 1
+        assert "FINAL_LOCATION_CARDS:" in completion.calls[1]["prompt"]
+        assert "hotel-lobby" in completion.calls[1]["prompt"]
+        assert "Let emotional scenes stay practical, unresolved, awkward" in completion.calls[1]["prompt"]
+        assert "Avoid filing-cabinet phrasing:" in completion.calls[1]["prompt"]
+        final_location_match = re.search(r"FINAL_LOCATION_CARDS:\s*(\[.*?\])\n", completion.calls[1]["prompt"], re.DOTALL)
+        assert final_location_match is not None
+        assert '"expanded":' not in final_location_match.group(1)
+        assert "TIMED EVENTS SYSTEM:" in completion.calls[1]["system_prompt"]
+        assert '"set_timer_delay": integer (30-300 seconds)' in completion.calls[1]["system_prompt"]
+
+    asyncio.run(run_test())
+
+
+def test_memory_search_supports_last_results_full_text_and_context_pruning(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    class MemoryRefineCompletionPort:
+        def __init__(self, keep_turn_id: int):
+            self.keep_turn_id = keep_turn_id
+            self.calls = []
+
+        async def complete(self, system_prompt, prompt, *, temperature=0.8, max_tokens=2048):
+            self.calls.append({"system_prompt": system_prompt, "prompt": prompt})
+            if len(self.calls) == 1:
+                return '{"tool_call":"memory_search","queries":["alpha"]}'
+            if len(self.calls) == 2:
+                return json.dumps(
+                    {
+                        "tool_call": "memory_search",
+                        "search_within": "last_results",
+                        "queries": ["beta"],
+                        "full_text": True,
+                        "keep_memory_turns": [self.keep_turn_id],
+                    }
+                )
+            if len(self.calls) == 3:
+                return '{"tool_call":"ready_to_write","speakers":[],"listeners":[]}'
+            return json.dumps(
+                {
+                    "reasoning": "done",
