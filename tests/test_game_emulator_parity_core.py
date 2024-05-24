@@ -2693,3 +2693,232 @@ def test_memory_search_supports_last_results_full_text_and_context_pruning(
             return json.dumps(
                 {
                     "reasoning": "done",
+                    "scene_output": {
+                        "location_key": "dock-9",
+                        "context_key": "",
+                        "beats": [{"text": "Done."}],
+                    },
+                    "state_update": {
+                        "game_time": {
+                            "day": 1,
+                            "hour": 9,
+                            "minute": 0,
+                            "day_of_week": "monday",
+                            "period": "morning",
+                            "date_label": "Monday, Day 1, Morning",
+                        }
+                    },
+                    "summary_update": "done",
+                }
+            )
+
+    async def run_test():
+        compat = _build_compat(session_factory)
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+
+        keep_tail = "KEEP-FULL-TEXT-TAIL"
+        drop_tail = "DROP-FULL-TEXT-TAIL"
+        outside_tail = "OUTSIDE-LAST-RESULTS-TAIL"
+        compat._record_simple_turn_pair(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            session_id=None,
+            action_text="remember alpha",
+            narration=("alpha beta " + ("keep " * 240) + keep_tail),
+        )
+        compat._record_simple_turn_pair(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            session_id=None,
+            action_text="remember alpha again",
+            narration=("alpha only " + ("drop " * 240) + drop_tail),
+        )
+        compat._record_simple_turn_pair(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            session_id=None,
+            action_text="remember beta elsewhere",
+            narration=("beta outside " + ("outside " * 240) + outside_tail),
+        )
+        for index in range(30):
+            compat._record_simple_turn_pair(
+                campaign_id=campaign.id,
+                actor_id=seed_campaign_and_actor["actor_id"],
+                session_id=None,
+                action_text=f"filler {index}",
+                narration=f"filler narration {index}",
+            )
+
+        with session_factory() as session:
+            narrator_turns = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == campaign.id)
+                .filter(Turn.kind == "narrator")
+                .order_by(Turn.id.asc())
+                .all()
+            )
+        keep_turn_id = int(narrator_turns[0].id)
+        drop_turn_id = int(narrator_turns[1].id)
+
+        completion = MemoryRefineCompletionPort(keep_turn_id)
+        tool_llm = ToolAwareGameLLM(
+            session_factory=session_factory,
+            completion_port=completion,
+            temperature=0.8,
+            max_tokens=2048,
+        )
+        tool_llm.bind_emulator(compat)
+
+        payload = await tool_llm._resolve_payload(  # noqa: SLF001
+            campaign.id,
+            seed_campaign_and_actor["actor_id"],
+            "remember alpha",
+            "research system",
+            "PLAYER_ACTION: remember alpha\nmemory_lookup_enabled: true",
+            "final system",
+            "PLAYER_ACTION: remember alpha\nmemory_lookup_enabled: true",
+        )
+
+        assert payload is not None
+        assert payload.get("summary_update") == "done"
+        assert len(completion.calls) == 4
+
+        first_augmented_prompt = completion.calls[1]["prompt"]
+        assert f'"turn_id":{keep_turn_id}' in first_augmented_prompt
+        assert f'"turn_id":{drop_turn_id}' in first_augmented_prompt
+        assert '"full_text":"' not in first_augmented_prompt
+        assert keep_tail not in first_augmented_prompt
+        assert drop_tail not in first_augmented_prompt
+        assert outside_tail not in first_augmented_prompt
+
+        second_augmented_prompt = completion.calls[2]["prompt"]
+        assert f'"turn_id":{keep_turn_id}' in second_augmented_prompt
+        assert f'"turn_id":{drop_turn_id}' not in second_augmented_prompt
+        assert '"kind":"memory_context_retained"' in second_augmented_prompt
+        assert '"full_text":"' in second_augmented_prompt
+        assert keep_tail in second_augmented_prompt
+        assert drop_tail not in second_augmented_prompt
+        assert outside_tail not in second_augmented_prompt
+
+    asyncio.run(run_test())
+
+
+def test_memory_search_strips_ephemeral_inventory_from_legacy_turn_rows(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+    compat._record_simple_turn_pair(
+        campaign_id=campaign.id,
+        actor_id=seed_campaign_and_actor["actor_id"],
+        session_id=None,
+        action_text="remember alpha",
+        narration='Alpha clue remains."\n\nInventory: empty',
+    )
+    with session_factory() as session:
+        turn = (
+            session.query(Turn)
+            .filter(Turn.campaign_id == campaign.id)
+            .filter(Turn.kind == "narrator")
+            .order_by(Turn.id.desc())
+            .first()
+        )
+        assert turn is not None
+        turn_id = int(turn.id)
+
+    tool_llm = ToolAwareGameLLM(
+        session_factory=session_factory,
+        completion_port=StubCompletionPort(),
+        temperature=0.8,
+        max_tokens=2048,
+    )
+    tool_llm.bind_emulator(compat)
+
+    output = tool_llm._tool_memory_search(  # noqa: SLF001
+        campaign.id,
+        {"queries": ["alpha"], "full_text": True, "search_within_turn_ids": [turn_id]},
+        actor_id=seed_campaign_and_actor["actor_id"],
+    )
+    assert "Alpha clue remains" in output
+    assert "Inventory:" not in output
+
+    turn_output = tool_llm._tool_memory_turn(  # noqa: SLF001
+        campaign.id,
+        {"turn_id": turn_id},
+        actor_id=seed_campaign_and_actor["actor_id"],
+    )
+    assert "Alpha clue remains" in turn_output
+    assert "Inventory:" not in turn_output
+
+
+def test_memory_search_excludes_recent_turns_already_in_prompt_context(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+
+    older_turn_id = 0
+    newest_turn_id = 0
+    with session_factory() as session:
+        for index in range(30):
+            turn = Turn(
+                campaign_id=campaign.id,
+                session_id=None,
+                actor_id=seed_campaign_and_actor["actor_id"],
+                kind="narrator",
+                content=f"Shared secret marker turn {index}",
+                meta_json=json.dumps(
+                    {
+                        "visibility": {"scope": "public"},
+                        "game_time": {"day": 1, "hour": 9, "minute": index},
+                    }
+                ),
+            )
+            session.add(turn)
+            session.flush()
+            if index == 1:
+                older_turn_id = int(turn.id)
+            if index == 29:
+                newest_turn_id = int(turn.id)
+        session.commit()
+
+    tool_llm = ToolAwareGameLLM(
+        session_factory=session_factory,
+        completion_port=StubCompletionPort(),
+        temperature=0.8,
+        max_tokens=512,
+    )
+    tool_llm.bind_emulator(compat)
+
+    output = tool_llm._tool_memory_search(
+        campaign.id,
+        {"queries": ["shared secret marker"]},
+        actor_id=seed_campaign_and_actor["actor_id"],
+    )
+
+    assert f'"turn_id":{older_turn_id}' in output
+    assert f'"turn_id":{newest_turn_id}' not in output
+    assert '"excluded_recent_turn_count":24' in output
+    assert '"index":' not in output
+
+
+def test_memory_search_explicit_turn_scope_overrides_recent_context_exclusion(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+
+    target_turn_id = 0
+    with session_factory() as session:
+        for index in range(3):
+            turn = Turn(
+                campaign_id=campaign.id,
+                session_id=None,
+                actor_id=seed_campaign_and_actor["actor_id"],
