@@ -3837,3 +3837,232 @@ def test_sms_activity_nudge_skips_self_labeled_unread_thread(
     campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
     compat.get_or_create_player(campaign.id, "actor-2")
 
+    with session_factory() as session:
+        player_two = (
+            session.query(Player)
+            .filter(Player.campaign_id == campaign.id)
+            .filter(Player.actor_id == "actor-2")
+            .first()
+        )
+        assert player_two is not None
+        state_two = json.loads(player_two.state_json or "{}")
+        state_two["character_name"] = "Baghira"
+        player_two.state_json = compat._dump_json(state_two)
+
+        row = session.get(Campaign, campaign.id)
+        campaign_state = compat.get_campaign_state(row)
+        compat._sms_write(
+            campaign_state,
+            thread="baghira",
+            sender="Baghira",
+            recipient="Baghira",
+            message="test",
+            game_time={"day": 1, "hour": 9, "minute": 0},
+            turn_id=1,
+            owner_actor_id="actor-2",
+        )
+        row.state_json = compat._dump_json(campaign_state)
+        session.commit()
+
+    with session_factory() as session:
+        player_two = (
+            session.query(Player)
+            .filter(Player.campaign_id == campaign.id)
+            .filter(Player.actor_id == "actor-2")
+            .first()
+        )
+        assert player_two is not None
+        player_state = compat.get_player_state(player_two)
+        row = session.get(Campaign, campaign.id)
+        campaign_state = compat.get_campaign_state(row)
+
+    joined = "\n".join(
+        compat._passive_npc_sms_nudge_lines(
+            campaign,
+            campaign_state,
+            player_two,
+            player_state,
+        )
+    )
+    assert "SMS_ACTIVITY_NUDGE:" not in joined
+    assert "baghira" not in joined.lower()
+
+
+def test_sms_list_merges_alias_threads_to_canonical_contact(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+
+    with session_factory() as session:
+        player = (
+            session.query(Player)
+            .filter(Player.campaign_id == campaign.id)
+            .filter(Player.actor_id == seed_campaign_and_actor["actor_id"])
+            .first()
+        )
+        assert player is not None
+        player_state = json.loads(player.state_json or "{}")
+        player_state["character_name"] = "Chris"
+        player.state_json = compat._dump_json(player_state)
+
+        row = session.get(Campaign, campaign.id)
+        characters = json.loads(row.characters_json or "{}")
+        characters["penny-reynolds"] = {"name": "Penny Reynolds"}
+        row.characters_json = compat._dump_json(characters)
+        session.commit()
+
+    ok, status = compat.write_sms_thread(
+        campaign.id,
+        thread="penny",
+        sender="Penny",
+        recipient="Chris",
+        message="first alias thread",
+        owner_actor_id=seed_campaign_and_actor["actor_id"],
+    )
+    assert ok is True and status == "stored"
+
+    ok, status = compat.write_sms_thread(
+        campaign.id,
+        thread="penny-reynolds",
+        sender="Penny Reynolds",
+        recipient="Chris",
+        message="second canonical thread",
+        owner_actor_id=seed_campaign_and_actor["actor_id"],
+    )
+    assert ok is True and status == "stored"
+
+    listed = compat.list_sms_threads(
+        campaign.id,
+        wildcard="*",
+        limit=20,
+        viewer_actor_id=seed_campaign_and_actor["actor_id"],
+    )
+
+    penny_rows = [row for row in listed if row.get("thread") == "penny-reynolds"]
+    assert len(penny_rows) == 1
+    assert penny_rows[0]["label"] == "Penny Reynolds"
+    assert penny_rows[0]["count"] == 2
+    assert penny_rows[0]["last_preview"] == "second canonical thread"
+
+
+def test_sms_schedule_delivers_later(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+
+    async def run_case():
+        ok, reason, delay = compat.schedule_sms_thread_delivery(
+            campaign.id,
+            thread="elizabeth",
+            sender="Elizabeth",
+            recipient="Deshawn",
+            message="On my way.",
+            delay_seconds=0,
+        )
+        assert ok is True
+        assert reason == "scheduled"
+        assert delay == 0
+
+        _thread_key, _label, before = compat.read_sms_thread(campaign.id, "elizabeth", limit=20)
+        assert before == []
+
+        await asyncio.sleep(0.05)
+        _thread_key, _label, after = compat.read_sms_thread(campaign.id, "elizabeth", limit=20)
+        assert len(after) == 1
+        assert str(after[0].get("from")) == "Elizabeth"
+        assert str(after[0].get("to")) == "Deshawn"
+        assert str(after[0].get("message")) == "On my way."
+
+    asyncio.run(run_case())
+
+
+def test_sms_schedule_can_be_cancelled(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+
+    async def run_case():
+        ok, reason, _delay = compat.schedule_sms_thread_delivery(
+            campaign.id,
+            thread="saul",
+            sender="Saul",
+            recipient="Dale",
+            message="Hold tight.",
+            delay_seconds=1,
+        )
+        assert ok is True
+        assert reason == "scheduled"
+        cancelled = compat.cancel_pending_sms_deliveries(campaign.id)
+        assert cancelled >= 1
+        await asyncio.sleep(0.1)
+        _thread_key, _label, messages = compat.read_sms_thread(campaign.id, "saul", limit=20)
+        assert messages == []
+
+    asyncio.run(run_case())
+
+
+def test_memory_search_usage_hint_recommends_roster_key_after_repeats(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+
+    hints1 = compat.record_memory_search_usage(campaign.id, ["elizabeth"])
+    hints2 = compat.record_memory_search_usage(campaign.id, ["elizabeth"])
+    hints3 = compat.record_memory_search_usage(campaign.id, ["elizabeth"])
+
+    assert hints1 == []
+    assert hints2 == []
+    assert hints3
+    assert hints3[0]["slug"] == "elizabeth"
+    assert int(hints3[0]["count"]) >= 3
+
+
+def test_memory_search_usage_hint_skips_if_rostered(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+
+    with session_factory() as session:
+        row = session.get(Campaign, campaign.id)
+        row.characters_json = compat._dump_json({"elizabeth": {"name": "Elizabeth Chen"}})
+        session.commit()
+
+    hints = []
+    for _ in range(3):
+        hints = compat.record_memory_search_usage(campaign.id, ["elizabeth"])
+    assert hints == []
+
+
+def test_recent_turns_keep_full_content(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    long_narration = "BEGIN_MARKER " + ("alpha " * 260) + "END_MARKER"
+
+    with session_factory() as session:
+        session.add(
+            Turn(
+                campaign_id=campaign.id,
+                session_id=None,
+                actor_id=player.actor_id,
+                kind="narrator",
+                content=long_narration,
+            )
+        )
+        session.commit()
+
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+    _system_prompt, user_prompt = compat.build_prompt(campaign, player, "look", turns)
+    assert "BEGIN_MARKER" in user_prompt
+    assert "END_MARKER" in user_prompt
+    assert "...[truncated]" not in user_prompt
+
+
+def test_recent_turns_keeps_actor_local_history_after_location_change(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    other_player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], "actor-2")
+
