@@ -4295,3 +4295,231 @@ def test_recent_turns_still_hides_actor_turns_with_suppress_context(
 
 
 def test_recent_turns_focus_mode_filters_speaker_continuity_to_requested_npc(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+
+    with session_factory() as session:
+        player_row = session.get(Player, player.id)
+        assert player_row is not None
+        player_row.state_json = compat._dump_json(
+            {
+                "character_name": "Rigby",
+                "location": "kingsland-ave-dumpling-house",
+            }
+        )
+        session.add(
+            Turn(
+                campaign_id=campaign.id,
+                session_id=None,
+                actor_id=player.actor_id,
+                kind="player",
+                content="i get ready for my meeting with simone",
+                meta_json=json.dumps(
+                    {
+                        "game_time": {"day": 3656, "hour": 17, "minute": 10},
+                        "visibility": {
+                            "scope": "local",
+                            "actor_player_slug": "rigby-krinkle",
+                            "location_key": "in-transit-williamsburg",
+                        },
+                        "location_key": "in-transit-williamsburg",
+                    }
+                ),
+            )
+        )
+        session.add(
+            Turn(
+                campaign_id=campaign.id,
+                session_id=None,
+                actor_id=player.actor_id,
+                kind="narrator",
+                content="Simone waits by the entrance.",
+                meta_json=json.dumps(
+                    {
+                        "game_time": {"day": 3656, "hour": 18, "minute": 15},
+                        "visibility": {
+                            "scope": "local",
+                            "actor_player_slug": "rigby-krinkle",
+                            "location_key": "kingsland-ave-dumpling-house",
+                        },
+                        "location_key": "kingsland-ave-dumpling-house",
+                        "scene_output": {
+                            "location_key": "kingsland-ave-dumpling-house",
+                            "beats": [
+                                {
+                                    "reasoning": "Simone is already there.",
+                                    "type": "npc_dialogue",
+                                    "speaker": "simone-ashworth",
+                                    "actors": ["simone-ashworth"],
+                                    "listeners": ["rigby-krinkle"],
+                                    "visibility": "local",
+                                    "aware_npc_slugs": [],
+                                    "text": "She's already there waiting by the entrance.",
+                                }
+                            ],
+                        },
+                    }
+                ),
+            )
+        )
+        session.commit()
+
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+    recent = compat._recent_turns_text_for_viewer(
+        campaign,
+        turns,
+        viewer_actor_id=seed_campaign_and_actor["actor_id"],
+        viewer_slug="rigby-krinkle",
+        viewer_location_key="kingsland-ave-dumpling-house",
+        viewer_private_context_key="",
+        requested_player_slugs=set(),
+        requested_npc_slugs={"simone-ashworth"},
+        scene_npc_slugs=None,
+        focus_on_requested_receivers=True,
+    )
+
+    assert "She's already there waiting by the entrance." in recent
+    assert "i get ready for my meeting with simone" not in recent
+
+
+def test_recent_turns_lcd_treats_player_slug_and_character_name_as_same_participant(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+
+    with session_factory() as session:
+        player_row = session.get(Player, player.id)
+        assert player_row is not None
+        player_state = json.loads(player_row.state_json or "{}")
+        player_state["character_name"] = "Rowan"
+        player_state["location"] = "favela-apartment-rua-das-laranjeiras"
+        player_row.state_json = compat._dump_json(player_state)
+        row = session.get(Campaign, campaign.id)
+        assert row is not None
+        characters = json.loads(row.characters_json or "{}")
+        characters["sage"] = {"name": "Sage"}
+        row.characters_json = compat._dump_json(characters)
+        for turn_id, listener, text in (
+            (1, "rowan", "Sage answers Rowan by name."),
+            (2, "player-actor-1", "Sage answers the player slug."),
+        ):
+            session.add(
+                Turn(
+                    campaign_id=campaign.id,
+                    session_id=None,
+                    actor_id=player.actor_id,
+                    kind="narrator",
+                    content=text,
+                    meta_json=json.dumps(
+                        {
+                            "game_time": {"day": 5, "hour": 21, "minute": 30 + turn_id},
+                            "visibility": {
+                                "scope": "local",
+                                "actor_player_slug": "player-actor-1",
+                                "location_key": "favela-apartment-rua-das-laranjeiras",
+                            },
+                            "location_key": "favela-apartment-rua-das-laranjeiras",
+                            "scene_output": {
+                                "location_key": "favela-apartment-rua-das-laranjeiras",
+                                "beats": [
+                                    {
+                                        "reasoning": "Sage is talking to Rowan.",
+                                        "type": "npc_dialogue",
+                                        "speaker": "sage",
+                                        "actors": ["sage"],
+                                        "listeners": [listener],
+                                        "visibility": "local",
+                                        "aware_npc_slugs": ["sage"],
+                                        "text": text,
+                                    }
+                                ],
+                            },
+                        }
+                    ),
+                )
+            )
+        session.commit()
+
+    turns = compat.get_recent_turns(campaign.id)
+    recent = compat._recent_turns_text_for_viewer(
+        campaign,
+        turns,
+        viewer_actor_id=seed_campaign_and_actor["actor_id"],
+        viewer_slug="player-actor-1",
+        viewer_location_key="favela-apartment-rua-das-laranjeiras",
+        viewer_private_context_key="",
+        requested_player_slugs=set(),
+        requested_npc_slugs={"sage"},
+        scene_npc_slugs={"sage", "player-actor-1"},
+    )
+
+    assert "Sage answers Rowan by name." in recent
+    assert "Sage answers the player slug." in recent
+
+    with session_factory() as session:
+        player_row = session.get(Player, player.id)
+        assert player_row is not None
+        player_state = json.loads(player_row.state_json or "{}")
+        player_state["character_name"] = "Alex"
+        player_row.state_json = compat._dump_json(player_state)
+        session.commit()
+
+    recent_after_rename = compat._recent_turns_text_for_viewer(
+        campaign,
+        turns,
+        viewer_actor_id=seed_campaign_and_actor["actor_id"],
+        viewer_slug="player-actor-1",
+        viewer_location_key="favela-apartment-rua-das-laranjeiras",
+        viewer_private_context_key="",
+        requested_player_slugs=set(),
+        requested_npc_slugs={"sage"},
+        scene_npc_slugs={"sage", "alex"},
+    )
+
+    assert "Sage answers Rowan by name." not in recent_after_rename
+    assert "Sage answers the player slug." in recent_after_rename
+
+
+def test_ready_to_write_strips_reasoning_when_reasoning_history_disabled(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    class SpeakerContinuityCompletionPort:
+        def __init__(self):
+            self.calls = []
+
+        async def complete(self, system_prompt, prompt, *, temperature=0.8, max_tokens=2048):
+            self.calls.append({"system_prompt": system_prompt, "prompt": prompt})
+            if len(self.calls) == 1:
+                return '{"tool_call":"ready_to_write","speakers":["simone-ashworth"],"listeners":[]}'
+            return (
+                '{"reasoning":"finalized","narration":"Final scene.","state_update":{"game_time":{"day":1,"hour":9,"minute":0,"day_of_week":"monday","period":"morning","date_label":"Monday, Day 1, Morning"}},"summary_update":"done"}'
+            )
+
+    async def run_test():
+        completion = SpeakerContinuityCompletionPort()
+        engine = GameEngine(
+            uow_factory=lambda: SQLAlchemyUnitOfWork(session_factory),
+            llm=StubLLM(LLMTurnOutput(narration="unused")),
+        )
+        compat = GameEmulator(engine, session_factory, completion_port=completion)
+        tool_llm = ToolAwareGameLLM(
+            session_factory=session_factory,
+            completion_port=completion,
+            temperature=0.8,
+            max_tokens=2048,
+        )
+        tool_llm.bind_emulator(compat)
+
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        player = compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+
+        with session_factory() as session:
+            row = session.get(Campaign, campaign.id)
