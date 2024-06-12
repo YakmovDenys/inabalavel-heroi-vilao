@@ -4523,3 +4523,232 @@ def test_ready_to_write_strips_reasoning_when_reasoning_history_disabled(
 
         with session_factory() as session:
             row = session.get(Campaign, campaign.id)
+            assert row is not None
+            state = json.loads(row.state_json or "{}")
+            state[compat.REASONING_HISTORY_STATE_KEY] = False
+            row.state_json = compat._dump_json(state)
+            characters = json.loads(row.characters_json or "{}")
+            characters["simone-ashworth"] = {"name": "Simone Ashworth"}
+            row.characters_json = compat._dump_json(characters)
+            session.commit()
+
+        def fake_recent_turns_text_for_viewer(
+            self,
+            campaign,
+            turns,
+            *,
+            viewer_actor_id,
+            viewer_slug,
+            viewer_location_key,
+            viewer_private_context_key,
+            requested_player_slugs,
+            requested_npc_slugs,
+            scene_npc_slugs=None,
+            focus_on_requested_receivers=False,
+        ):
+            if focus_on_requested_receivers:
+                return (
+                    '{"kind":"beat","reasoning":"speaker-private context","type":"npc_dialogue",'
+                    '"speaker":"simone-ashworth","text":"Private Simone continuity."}'
+                )
+            return (
+                '{"kind":"beat","reasoning":"shared visible context","type":"npc_dialogue",'
+                '"speaker":"narrator","text":"Shared room beat."}'
+            )
+
+        compat._recent_turns_text_for_viewer = fake_recent_turns_text_for_viewer.__get__(compat, GameEmulator)
+
+        turns = compat.get_recent_turns(campaign.id)
+        research_system_prompt, research_user_prompt = compat.build_prompt(
+            campaign,
+            player,
+            "look",
+            turns,
+            prompt_stage=compat.PROMPT_STAGE_RESEARCH,
+        )
+        final_system_prompt, final_user_prompt = compat.build_prompt(
+            campaign,
+            player,
+            "look",
+            turns,
+            prompt_stage=compat.PROMPT_STAGE_FINAL,
+        )
+
+        payload = await tool_llm._resolve_payload(
+            campaign.id,
+            seed_campaign_and_actor["actor_id"],
+            "look",
+            research_system_prompt,
+            research_user_prompt,
+            final_system_prompt,
+            final_user_prompt,
+        )
+
+        assert payload is not None
+        final_prompt = completion.calls[1]["prompt"]
+        assert "RECENT_TURNS_LCD:" in final_prompt
+        assert "SPEAKER_CONTINUITY[simone-ashworth]:" in final_prompt
+        recent_final_block = final_prompt.split("RECENT_TURNS_LCD:\n", 1)[1].split("\n\n", 1)[0]
+        speaker_block = final_prompt.split("SPEAKER_CONTINUITY[simone-ashworth]:\n", 1)[1].split("\n\n", 1)[0]
+        assert '"reasoning":' not in recent_final_block
+        assert '"index":' not in recent_final_block
+        assert '"reasoning":' not in speaker_block
+        assert '"index":' not in speaker_block
+        assert "Shared room beat." in recent_final_block
+        assert "Private Simone continuity." in speaker_block
+
+    asyncio.run(run_test())
+
+
+def test_ready_to_write_speaker_continuity_does_not_split_lcd_turn_sequence(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    class SpeakerContinuityCompletionPort:
+        def __init__(self):
+            self.calls = []
+
+        async def complete(self, system_prompt, prompt, *, temperature=0.8, max_tokens=2048):
+            self.calls.append({"system_prompt": system_prompt, "prompt": prompt})
+            if len(self.calls) == 1:
+                return '{"tool_call":"ready_to_write","speakers":["simone-ashworth"],"listeners":[]}'
+            return (
+                '{"reasoning":"finalized","narration":"Final scene.","state_update":{"game_time":{"day":1,"hour":9,"minute":0,"day_of_week":"monday","period":"morning","date_label":"Monday, Day 1, Morning"}},"summary_update":"done"}'
+            )
+
+    async def run_test():
+        completion = SpeakerContinuityCompletionPort()
+        engine = GameEngine(
+            uow_factory=lambda: SQLAlchemyUnitOfWork(session_factory),
+            llm=StubLLM(LLMTurnOutput(narration="unused")),
+        )
+        compat = GameEmulator(engine, session_factory, completion_port=completion)
+        tool_llm = ToolAwareGameLLM(
+            session_factory=session_factory,
+            completion_port=completion,
+            temperature=0.8,
+            max_tokens=2048,
+        )
+        tool_llm.bind_emulator(compat)
+
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        player = compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+        compat.MAX_LCD_RECENT_TURNS = 2
+        raw_turn_ids = []
+
+        with session_factory() as session:
+            row = session.get(Campaign, campaign.id)
+            assert row is not None
+            characters = json.loads(row.characters_json or "{}")
+            characters["simone-ashworth"] = {"name": "Simone Ashworth"}
+            row.characters_json = compat._dump_json(characters)
+            for label in (
+                "before-window raw turn",
+                "window boundary raw turn",
+                "window middle raw turn",
+                "window later raw turn",
+                "latest raw turn",
+            ):
+                turn = Turn(
+                    campaign_id=campaign.id,
+                    session_id=None,
+                    actor_id=seed_campaign_and_actor["actor_id"],
+                    kind="narrator",
+                    content=label,
+                    meta_json=json.dumps({"visibility": {"scope": "public"}}),
+                )
+                session.add(turn)
+                session.flush()
+                raw_turn_ids.append(int(turn.id))
+            session.commit()
+        before_window_id = raw_turn_ids[0]
+        window_start_id = raw_turn_ids[1]
+        latest_id = raw_turn_ids[-1]
+
+        def fake_recent_turns_text_for_viewer(
+            self,
+            campaign,
+            turns,
+            *,
+            viewer_actor_id,
+            viewer_slug,
+            viewer_location_key,
+            viewer_private_context_key,
+            requested_player_slugs,
+            requested_npc_slugs,
+            scene_npc_slugs=None,
+            focus_on_requested_receivers=False,
+        ):
+            turn_ids = [int(getattr(turn, "id", 0) or 0) for turn in turns]
+            if not turn_ids:
+                return "None"
+            if focus_on_requested_receivers:
+                return "\n".join(
+                    [
+                        f'{{"kind":"beat","turn_id":{window_start_id},"type":"npc_dialogue","speaker":"simone-ashworth","text":"Boundary-turn private Simone detail."}}',
+                        f'{{"kind":"beat","turn_id":{latest_id},"type":"npc_dialogue","speaker":"simone-ashworth","text":"Latest-turn private Simone detail."}}',
+                        f'{{"kind":"beat","turn_id":{before_window_id},"type":"npc_dialogue","speaker":"simone-ashworth","text":"Before-window Simone detail."}}',
+                    ]
+                )
+            return "\n".join(
+                [
+                    f'{{"kind":"beat","turn_id":{turn_id},"type":"narration","speaker":"narrator","text":"Shared LCD turn {turn_id}."}}'
+                    for turn_id in turn_ids
+                ]
+            )
+
+        compat._recent_turns_text_for_viewer = fake_recent_turns_text_for_viewer.__get__(compat, GameEmulator)
+
+        turns = compat.get_recent_turns(campaign.id)
+        research_system_prompt, research_user_prompt = compat.build_prompt(
+            campaign,
+            player,
+            "look",
+            turns,
+            prompt_stage=compat.PROMPT_STAGE_RESEARCH,
+        )
+        final_system_prompt, final_user_prompt = compat.build_prompt(
+            campaign,
+            player,
+            "look",
+            turns,
+            prompt_stage=compat.PROMPT_STAGE_FINAL,
+        )
+
+        payload = await tool_llm._resolve_payload(
+            campaign.id,
+            seed_campaign_and_actor["actor_id"],
+            "look",
+            research_system_prompt,
+            research_user_prompt,
+            final_system_prompt,
+            final_user_prompt,
+        )
+
+        assert payload is not None
+        final_prompt = completion.calls[1]["prompt"]
+        assert "RECENT_TURNS_LCD:" in final_prompt
+        assert "SPEAKER_CONTINUITY[simone-ashworth]:" in final_prompt
+        recent_final_block = final_prompt.split("RECENT_TURNS_LCD:\n", 1)[1].split("\n\n", 1)[0]
+        speaker_block = final_prompt.split("SPEAKER_CONTINUITY[simone-ashworth]:\n", 1)[1].split("\n\n", 1)[0]
+        recent_turn_ids = [int(match) for match in re.findall(r'"turn_id":(\d+)', recent_final_block)]
+        assert len(recent_turn_ids) == 4
+        assert recent_turn_ids == sorted(recent_turn_ids)
+        assert before_window_id not in recent_turn_ids
+        assert recent_turn_ids[0] == window_start_id
+        assert recent_turn_ids[-1] == latest_id
+        assert "Shared LCD turn" in recent_final_block
+        assert "Boundary-turn private Simone detail." not in speaker_block
+        assert "Latest-turn private Simone detail." not in speaker_block
+        assert "Before-window Simone detail." in speaker_block
+        assert "before the first turn in the raw recent-turn window" in final_prompt
+
+    asyncio.run(run_test())
+
+
+def test_recent_turns_tool_emits_beats_without_turn_wrapper_rows(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
