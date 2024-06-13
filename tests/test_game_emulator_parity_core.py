@@ -4981,3 +4981,232 @@ def test_build_prompt_individual_clocks_uses_player_time_and_exposes_global_time
             }
         )
         player_row = (
+            session.query(Player)
+            .filter(Player.campaign_id == campaign.id)
+            .filter(Player.actor_id == seed_campaign_and_actor["actor_id"])
+            .one()
+        )
+        player_state = json.loads(player_row.state_json or "{}")
+        player_state["game_time"] = {"day": 3, "hour": 8, "minute": 30}
+        player_state["location"] = "queens-apartment"
+        player_state["room_title"] = "Queens Apartment"
+        player_row.state_json = compat._dump_json(player_state)
+        session.add(Actor(id="actor-2", display_name="Penny Player", kind="human", metadata_json="{}"))
+        other = Player(
+            campaign_id=campaign.id,
+            actor_id="actor-2",
+            state_json=compat._dump_json(
+                {
+                    "character_name": "Penny Reynolds",
+                    "location": "queens-apartment",
+                    "room_title": "Queens Apartment",
+                    "game_time": {"day": 11, "hour": 20, "minute": 15},
+                }
+            ),
+            attributes_json="{}",
+        )
+        session.add(other)
+        session.commit()
+
+    _, user_prompt = compat.build_prompt(campaign, player, "look", turns)
+
+    assert 'TIME_MODEL: individual_clocks' in user_prompt
+    assert 'CALENDAR_POLICY: consequential' in user_prompt
+    assert 'CURRENT_GAME_TIME: {"day": 3, "hour": 8, "minute": 30' in user_prompt
+    assert 'GLOBAL_GAME_TIME: {"day": 9, "hour": 14, "minute": 0' in user_prompt
+    assert '"game_time": {"day": 11, "hour": 20, "minute": 15}' in user_prompt
+
+
+def test_build_prompt_loose_calendar_uses_player_time_as_current_game_time(
+    session_factory, seed_campaign_and_actor
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+
+    with session_factory() as session:
+        campaign_row = session.get(Campaign, campaign.id)
+        campaign_row.state_json = compat._dump_json(
+            {
+                "clock_start_day_of_week": "monday",
+                "time_model": "shared_clock",
+                "calendar_policy": "loose",
+                "game_time": {"day": 70, "hour": 0, "minute": 0},
+                "calendar": [
+                    {
+                        "name": "Sixteen-week ultrasound follow-up",
+                        "fire_day": 97,
+                        "fire_hour": 18,
+                        "target_players": [seed_campaign_and_actor["actor_id"]],
+                    }
+                ],
+            }
+        )
+        player_row = (
+            session.query(Player)
+            .filter(Player.campaign_id == campaign.id)
+            .filter(Player.actor_id == seed_campaign_and_actor["actor_id"])
+            .one()
+        )
+        player_state = json.loads(player_row.state_json or "{}")
+        player_state["game_time"] = {"day": 97, "hour": 18, "minute": 0}
+        player_row.state_json = compat._dump_json(player_state)
+        session.commit()
+
+    _, user_prompt = compat.build_prompt(campaign, player, "check calendar", turns)
+
+    assert 'TIME_MODEL: shared_clock' in user_prompt
+    assert 'CALENDAR_POLICY: loose' in user_prompt
+    assert 'CURRENT_GAME_TIME: {"day": 97, "hour": 18, "minute": 0' in user_prompt
+    assert "fires in 666 hour(s)" not in user_prompt
+
+
+def test_story_context_includes_next_three_and_coerces_progress_indices(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+
+    campaign_state = {
+        "on_rails": True,
+        "current_chapter": "1",
+        "current_scene": "2",
+        "story_outline": {
+            "chapters": [
+                {"title": "Ch1", "summary": "one", "scenes": [{"title": "A1"}]},
+                {"title": "Ch2", "summary": "two", "scenes": [{"title": "B1"}, {"title": "B2"}, {"title": "B3"}]},
+                {"title": "Ch3", "summary": "three", "scenes": [{"title": "C1"}]},
+                {"title": "Ch4", "summary": "four", "scenes": [{"title": "D1"}]},
+                {"title": "Ch5", "summary": "five", "scenes": [{"title": "E1"}]},
+            ]
+        },
+    }
+
+    story_context = compat._build_story_context(campaign_state)
+    assert story_context is not None
+    assert "CURRENT CHAPTER: Ch2" in story_context
+    assert "Scene 3: B3 >>> CURRENT SCENE <<<" in story_context
+    assert "NEXT CHAPTER: Ch3" in story_context
+    assert "UPCOMING CHAPTER 2: Ch4" in story_context
+    assert "UPCOMING CHAPTER 3: Ch5" in story_context
+
+
+def test_story_context_uses_offrails_active_chapters(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+
+    campaign_state = {
+        "on_rails": False,
+        "_plot_threads": {
+            "friday-night-after": {
+                "thread": "friday-night-after",
+                "setup": "Everything is different and nothing shows.",
+                "intended_payoff": "The cat forces the boundary into the open.",
+                "hint": "The cat knows before the people do.",
+                "status": "active",
+                "updated_turn": 12,
+            },
+            "health-tax": {
+                "thread": "health-tax",
+                "setup": "Monet cuts him off because she noticed.",
+                "intended_payoff": "The cutoff becomes impossible to dodge.",
+                "hint": "The cutoff keeps following him room to room.",
+                "status": "active",
+                "updated_turn": 10,
+            },
+        },
+    }
+
+    story_context = compat._build_story_context(campaign_state)
+    assert story_context is not None
+    assert "ACTIVE SUBPLOTS:" in story_context
+    assert "- friday-night-after" in story_context
+    assert "Setup: Everything is different and nothing shows." in story_context
+    assert "- health-tax" in story_context
+
+
+def test_build_prompt_offrails_filters_private_plot_threads_by_viewer(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    with session_factory() as session:
+        row = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+        row.state_json = json.dumps(
+            {
+                "on_rails": False,
+                "_plot_threads": {
+                    "public-thread": {
+                        "thread": "public-thread",
+                        "setup": "Everyone can feel the weather changing.",
+                        "hint": "Rain is coming.",
+                        "status": "active",
+                        "updated_turn": 12,
+                        "visibility": "public",
+                    },
+                    "private-thread": {
+                        "thread": "private-thread",
+                        "setup": "Only the second player should know this.",
+                        "hint": "Keep it close.",
+                        "status": "active",
+                        "updated_turn": 11,
+                        "visibility": "private",
+                        "visible_actor_ids": ["actor-2"],
+                    },
+                },
+            }
+        )
+        session.commit()
+
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+    system_prompt, user_prompt = compat.build_prompt(
+        campaign,
+        player,
+        "look",
+        turns,
+        prompt_stage=compat.PROMPT_STAGE_RESEARCH,
+    )
+
+    assert "public-thread" in user_prompt
+    assert "private-thread" not in user_prompt
+    assert "Only the second player should know this." not in user_prompt
+    assert "OFF-RAILS CHAPTER MANAGEMENT TOOL" in system_prompt
+    assert '"tool_call": "chapter_plan"' in system_prompt
+    assert "story_outline" not in system_prompt.lower()
+
+
+@pytest.mark.xfail(reason='parity spec drift: prompt wording frozen later than runtime', strict=False)
+def test_build_prompt_places_story_context_above_world_summary_and_composes_summary(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+
+    with session_factory() as session:
+        campaign_row = session.get(Campaign, campaign.id)
+        campaign_row.summary = "lel without elaboration.\nInventory: stale pretzel\nKevin accepted the drink."
+        campaign_row.state_json = compat._dump_json(
+            {
+                "game_time": {"day": 1, "hour": 8, "minute": 0, "day_of_week": "monday", "period": "morning", "date_label": "Monday, Day 1, Morning"},
+                "story_outline": {
+                    "chapters": [
+                        {
+                            "title": "Chapter One",
+                            "summary": "A real chapter summary.",
+                            "scenes": [{"title": "Opening"}],
+                        }
+                    ]
+                },
+                "current_chapter": 0,
+                "current_scene": 0,
+            }
+        )
+        session.commit()
+
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    _system_prompt, user_prompt = compat.build_prompt(campaign, player, "look", turns)
+    assert "WORLD_SUMMARY: Kevin accepted the drink." in user_prompt
+    assert "lel without elaboration." not in user_prompt
+    assert "Inventory: stale pretzel" not in user_prompt
+    assert user_prompt.index("STORY_CONTEXT:") < user_prompt.index("WORLD_SUMMARY:")
+
+
