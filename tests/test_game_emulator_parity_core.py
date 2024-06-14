@@ -5439,3 +5439,231 @@ def test_setup_variant_rendering_formats_structured_people_and_chapters(
     session_factory, seed_campaign_and_actor
 ):
     async def run_test():
+        compat = _build_compat(
+            session_factory,
+            completion_port=StructuredVariantCompletionPort(),
+            imdb_port=StubIMDB(),
+        )
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+
+        msg = await compat.start_campaign_setup(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            raw_name="Coastal Warning",
+            on_rails=True,
+        )
+        assert "I recognize" in msg
+
+        structure_msg = await compat.handle_setup_message(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            message_text="yes",
+        )
+        assert "campaign structure" in structure_msg.lower()
+
+        calendar_msg = await compat.handle_setup_message(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            message_text="character-centric",
+        )
+        assert "time and personal calendar events" in calendar_msg.lower()
+
+        genre_msg = await compat.handle_setup_message(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            message_text="consequential-calendar",
+        )
+        assert "genre direction" in genre_msg.lower()
+
+        variants_msg = await compat.handle_setup_message(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            message_text="gothic mystery",
+        )
+        assert "Main character: Lison Farrand (Rare Book Dealer)" in variants_msg
+        assert "Key NPCs: Agapito Reyes (Lighthouse Keeper), Balbino Serra (The Money)" in variants_msg
+        assert "Chapters: The Funeral → The Box → The Watchers" in variants_msg
+        assert "{'name': 'Lison Farrand'" not in variants_msg
+
+        with session_factory() as session:
+            row = session.get(Campaign, campaign.id)
+            state = json.loads(row.state_json or "{}")
+            setup_variants = state.get("setup_data", {}).get("storyline_variants", [])
+            assert isinstance(setup_variants, list) and setup_variants
+            main_character = setup_variants[0].get("main_character")
+            assert isinstance(main_character, dict)
+            assert main_character.get("name") == "Lison Farrand"
+
+    asyncio.run(run_test())
+
+
+def test_setup_shared_world_does_not_auto_assign_player_identity(
+    session_factory, seed_campaign_and_actor
+):
+    async def run_test():
+        compat = _build_compat(
+            session_factory,
+            completion_port=StubCompletionPort(),
+            imdb_port=StubIMDB(),
+        )
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+
+        msg = await compat.start_campaign_setup(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            raw_name="Matrix",
+            on_rails=True,
+        )
+        assert "I recognize" in msg
+
+        structure_msg = await compat.handle_setup_message(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            message_text="yes",
+        )
+        assert "shared-world" in structure_msg.lower()
+
+        calendar_msg = await compat.handle_setup_message(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            message_text="shared-world",
+        )
+        assert "time and personal calendar events" in calendar_msg.lower()
+
+        genre_msg = await compat.handle_setup_message(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            message_text="individual-calendars",
+        )
+        assert "genre direction" in genre_msg.lower()
+
+        variants_msg = await compat.handle_setup_message(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            message_text="noir",
+        )
+        assert "Choose a storyline variant" in variants_msg
+
+        done_msg = await compat.handle_setup_message(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            message_text="1",
+        )
+        assert "is ready" in done_msg
+
+        with session_factory() as session:
+            row = session.get(Campaign, campaign.id)
+            state = json.loads(row.state_json or "{}")
+            assert state.get("world_structure") == "shared-world"
+            assert state.get("time_model") == "individual_clocks"
+            assert state.get("calendar_policy") == "consequential"
+            player = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign.id)
+                .filter(Player.actor_id == seed_campaign_and_actor["actor_id"])
+                .first()
+            )
+            assert player is not None
+            player_state = json.loads(player.state_json or "{}")
+            assert not player_state.get("character_name")
+
+    asyncio.run(run_test())
+
+
+def test_timer_runtime_emits_effect(session_factory, seed_campaign_and_actor):
+    async def run_test():
+        timer_effects = StubTimerEffects()
+        compat = _build_compat(
+            session_factory,
+            timer_effects=timer_effects,
+        )
+        compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+
+        compat._schedule_timer(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            channel_id="chan-1",
+            delay_seconds=0,
+            event_description="The floor collapses.",
+            interruptible=True,
+        )
+        for _ in range(20):
+            if timer_effects.emits:
+                break
+            await asyncio.sleep(0.05)
+        assert timer_effects.emits
+        campaign_id, channel_id, actor_id, narration = timer_effects.emits[-1]
+        assert campaign_id == seed_campaign_and_actor["campaign_id"]
+        assert channel_id == "chan-1"
+        assert actor_id == seed_campaign_and_actor["actor_id"]
+        assert narration is not None
+
+        with session_factory() as session:
+            turns = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == seed_campaign_and_actor["campaign_id"])
+                .order_by(Turn.id.asc())
+                .all()
+            )
+            assert turns
+            assert all(t.kind == "narrator" for t in turns)
+
+    asyncio.run(run_test())
+
+
+def test_timer_runtime_marks_persisted_timer_consumed(session_factory, seed_campaign_and_actor):
+    async def run_test():
+        timer_effects = StubTimerEffects()
+        compat = _build_compat(
+            session_factory,
+            timer_effects=timer_effects,
+        )
+        campaign_id = seed_campaign_and_actor["campaign_id"]
+        actor_id = seed_campaign_and_actor["actor_id"]
+        compat.get_or_create_player(campaign_id, actor_id)
+
+        with session_factory() as session:
+            row = Timer(
+                campaign_id=campaign_id,
+                session_id=None,
+                status="scheduled_bound",
+                event_text="The floor collapses.",
+                interruptible=True,
+                due_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            )
+            session.add(row)
+            session.commit()
+            timer_id = row.id
+
+        compat._schedule_timer(
+            campaign_id=campaign_id,
+            channel_id="chan-1",
+            delay_seconds=0,
+            event_description="The floor collapses.",
+            interruptible=True,
+        )
+        for _ in range(20):
+            if timer_effects.emits:
+                break
+            await asyncio.sleep(0.05)
+        assert timer_effects.emits
+
+        with session_factory() as session:
+            timer = session.get(Timer, timer_id)
+            assert timer is not None
+            assert timer.status == "consumed"
+            assert timer.fired_at is not None
+
+    asyncio.run(run_test())
+
+
+def test_room_scene_image_store_get_clear(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+
+    assert compat.record_room_scene_image_url_for_channel(
+        guild_id="default",
+        channel_id="main",
+        room_key="dock-9",
+        image_url="https://example.com/scene.png",
+        campaign_id=campaign.id,
+        scene_prompt="wet steel pier",
