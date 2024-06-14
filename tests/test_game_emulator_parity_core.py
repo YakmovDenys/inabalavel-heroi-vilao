@@ -5667,3 +5667,232 @@ def test_room_scene_image_store_get_clear(session_factory, seed_campaign_and_act
         image_url="https://example.com/scene.png",
         campaign_id=campaign.id,
         scene_prompt="wet steel pier",
+    )
+    assert compat.get_room_scene_image_url(campaign, "dock-9") == "https://example.com/scene.png"
+    assert compat.clear_room_scene_image_url(campaign, "dock-9") is True
+    assert compat.get_room_scene_image_url(campaign, "dock-9") is None
+
+
+def test_avatar_pending_accept_decline(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+
+    assert compat.record_pending_avatar_image_for_campaign(
+        campaign_id=seed_campaign_and_actor["campaign_id"],
+        user_id=seed_campaign_and_actor["actor_id"],
+        image_url="https://example.com/avatar.png",
+        avatar_prompt="mysterious detective",
+    )
+    ok, msg = compat.accept_pending_avatar(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    assert ok is True
+    assert "Avatar accepted" in msg
+
+    ok2, msg2 = compat.decline_pending_avatar(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+    assert ok2 is False
+    assert "No pending avatar" in msg2
+
+
+def test_inventory_delta_sanitization(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    previous = {
+        "location": "dock",
+        "inventory": [{"name": "Rusty Key", "origin": "Found in locker"}],
+        "game_time": {"day": 3, "hour": 9, "minute": 5},
+        "room_title": "Dock 9",
+        "room_description": "Rain hisses on steel.",
+    }
+    update = {
+        "inventory_add": ["Lantern"],
+        "inventory_remove": ["Rusty Key"],
+        "location": "warehouse",
+    }
+    cleaned = compat._sanitize_player_state_update(previous, update, action_text="enter warehouse")
+    items = {item["name"]: item for item in cleaned["inventory"]}
+    names = list(items)
+    assert "Lantern" in names
+    assert "Rusty Key" not in names
+    assert items["Lantern"]["origin"] == "Received Day 3, 09:05"
+    assert cleaned["room_description"] is None
+    assert cleaned["room_title"] is None
+    assert cleaned["room_summary"] is None
+
+
+def test_inventory_add_object_preserves_explicit_origin(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    previous = {
+        "location": "dock",
+        "inventory": [{"name": "Rusty Key", "origin": "Found in locker"}],
+        "game_time": {"day": 3, "hour": 9, "minute": 5},
+    }
+    update = {
+        "inventory_add": [
+            {
+                "name": "projection booth key",
+                "origin": "Taken from the booth drawer",
+            }
+        ],
+    }
+    cleaned = compat._sanitize_player_state_update(
+        previous,
+        update,
+        action_text="check the booth",
+        narration_text="You pull a key from the booth drawer.",
+    )
+    items = {row["name"]: row for row in cleaned["inventory"]}
+    assert items["projection booth key"]["origin"] == "Taken from the booth drawer (received Day 3, 09:05)"
+    assert items["Rusty Key"]["origin"] == "Found in locker"
+
+
+def test_media_enqueue_hooks(session_factory, seed_campaign_and_actor):
+    async def run_test():
+        media = StubMediaPort()
+        compat = _build_compat(session_factory, media_port=media)
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+
+        ok, message = await compat.enqueue_avatar_generation(
+            StubCtx(),
+            campaign=campaign,
+            player=player,
+            requested_prompt="long coat, noir hero",
+        )
+        assert ok is True
+        assert "queued" in message.lower()
+        assert media.avatar_calls
+
+        ok2 = await compat.enqueue_scene_composite_from_seed(
+            channel=StubCtx().channel,
+            campaign_id=campaign.id,
+            room_key="dock-9",
+            user_id=seed_campaign_and_actor["actor_id"],
+            scene_prompt="Neo meets Mira under sodium lights.",
+            base_image_url="https://example.com/base-scene.png",
+        )
+        assert ok2 is True
+        assert media.scene_calls
+
+    asyncio.run(run_test())
+
+
+def test_character_portrait_helpers(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    with session_factory() as session:
+        row = session.get(Campaign, campaign.id)
+        row.characters_json = compat._dump_json({"mira-guide": {"name": "Mira"}})
+        session.commit()
+
+    assert compat.record_character_portrait_url(
+        campaign_id=campaign.id,
+        character_slug="mira-guide",
+        image_url="https://example.com/mira.png",
+    )
+    refreshed = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    characters = compat.get_campaign_characters(refreshed)
+    assert characters["mira-guide"]["image_url"] == "https://example.com/mira.png"
+    prompt = compat._compose_character_portrait_prompt("Mira", "scar across one cheek")
+    assert "Character portrait of Mira." in prompt
+
+
+def test_apply_character_updates_remove_slug_on_null(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    existing = {
+        "mira-guide": {"name": "Mira", "location": "Dock 9"},
+        "jet-smuggler": {"name": "Jet", "location": "Market"},
+    }
+    updated = compat._apply_character_updates(
+        existing,
+        {"mira-guide": None, "jet-smuggler": {"current_status": "watchful"}},
+    )
+    assert "mira-guide" not in updated
+    assert updated["jet-smuggler"]["current_status"] == "watchful"
+    updated2 = compat._apply_character_updates(
+        {"mira-guide": {"name": "Mira", "location": "Dock 9"}},
+        {"Mira Guide": {"remove": True}},
+    )
+    assert "mira-guide" not in updated2
+    derived = compat._character_updates_from_state_nulls(
+        {"Mira": None, "irrelevant_state_key": None},
+        {"mira-guide": {"name": "Mira", "location": "Dock 9"}},
+    )
+    assert derived == {"mira-guide": None}
+
+
+def test_new_character_auto_enqueues_portrait(
+    uow_factory,
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        media = StubMediaPort()
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="A wary scout steps out of the fog.",
+                character_updates={
+                    "mira-guide": {
+                        "name": "Mira",
+                        "appearance": "Lean build, stormcloak, and a scar over one brow.",
+                        "location": "dock-9",
+                    }
+                },
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(game_engine=engine, session_factory=session_factory, media_port=media)
+        compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+
+        out = await compat.play_action(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            actor_id=seed_campaign_and_actor["actor_id"],
+            action="look",
+        )
+        assert out is not None
+        assert media.avatar_calls
+        call = media.avatar_calls[-1]
+        assert call["metadata"].get("game_store_character_portrait") is True
+        assert call["metadata"].get("game_character_slug") == "mira-guide"
+        assert "Character portrait of Mira." in call["prompt"]
+
+    asyncio.run(run_test())
+
+
+def test_attachment_helpers_summarise_chunk_guard_retry(session_factory, seed_campaign_and_actor):
+    async def run_test():
+        compat = _build_compat(session_factory, completion_port=GuardRetryCompletionPort())
+        out = await compat._summarise_chunk(
+            "chunk payload",
+            summarise_system="Summarise the following text passage for a text-adventure campaign.",
+            summary_max_tokens=900,
+            guard="--COMPLETED SUMMARY--",
+        )
+        assert out == "second attempt with guard"
+        assert isinstance(compat._completion_port, GuardRetryCompletionPort)
+        assert compat._completion_port.calls == 2
+
+    asyncio.run(run_test())
+
+
+def test_attachment_helpers_condense_fallback_on_error(session_factory, seed_campaign_and_actor):
+    async def run_test():
+        compat = _build_compat(session_factory, completion_port=FailingCondenseCompletionPort())
+        idx, condensed = await compat._condense(
+            4,
+            "summary text",
+            target_tokens_per=500,
+            target_chars_per=1500,
+            guard="--COMPLETED SUMMARY--",
+        )
+        assert idx == 4
+        assert condensed == "summary text"
+
+    asyncio.run(run_test())
+
+
+def test_legacy_begin_turn_and_play_action_signatures(session_factory, seed_campaign_and_actor):
+    async def run_test():
+        compat = _build_compat(session_factory)
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        player = compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+        compat.enable_channel("default", "main", seed_campaign_and_actor["actor_id"])
+        with session_factory() as session:
+            row = session.get(Player, player.id)
