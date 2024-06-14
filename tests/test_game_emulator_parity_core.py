@@ -5210,3 +5210,232 @@ def test_build_prompt_places_story_context_above_world_summary_and_composes_summ
     assert user_prompt.index("STORY_CONTEXT:") < user_prompt.index("WORLD_SUMMARY:")
 
 
+def test_build_rails_context_normalizes_inventory_origin_fragments(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+
+    rails_context = compat._build_rails_context(
+        {
+            "room_title": "Alien Craft Interior",
+            "room_summary": "Walls pulse with nameless luminescence.",
+            "location": "alien-craft-interior",
+            "exits": ["Christmas Town Center"],
+            "inventory": [
+                {"name": "projection booth key", "origin": "Found in locker"},
+                {
+                    "name": "sticky notes",
+                    "origin": "The sticky notes come off in one pass. (received Day 10, 15:28)",
+                },
+                {
+                    "name": "navy blazer (brass buttons)",
+                    "origin": "The men's section surrenders a navy blazer with brass buttons, two white dress shirts still stiff with starch from some (received Day 10, 15:28)",
+                },
+            ],
+        },
+        [],
+    )
+
+    inventory = rails_context.get("inventory") or []
+    key_row = next(row for row in inventory if row.get("name") == "projection booth key")
+    sticky_row = next(row for row in inventory if row.get("name") == "sticky notes")
+    blazer_row = next(row for row in inventory if row.get("name") == "navy blazer (brass buttons)")
+
+    assert key_row.get("origin") == "Found in locker"
+    assert sticky_row.get("origin") == "Acquired earlier in-scene. (received Day 10, 15:28)"
+    assert blazer_row.get("origin") == "Acquired earlier in-scene. (received Day 10, 15:28)"
+
+
+def test_inventory_origin_for_prompt_preserves_receipt_suffix_when_truncating(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    raw_origin = (
+        "Received from <@1> after the impossible communion at the edge of the desert, "
+        "with too many details to fit cleanly into a short prompt field "
+        "(received Day 10, 15:28)"
+    )
+    normalized = compat._inventory_origin_for_prompt(raw_origin)
+    assert "(received Day 10, 15:28)" in normalized
+    assert normalized.startswith("Received from <@1>")
+
+
+def test_generate_map_renders_deterministic_ascii(session_factory, seed_campaign_and_actor):
+    """Deterministic map renderer produces ASCII output without LLM calls."""
+    async def run_test():
+        map_port = CaptureMapCompletionPort()
+        compat = _build_compat(session_factory, completion_port=map_port)
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        primary = compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+        other = compat.get_or_create_player(campaign.id, "actor-2")
+        with session_factory() as session:
+            primary_row = session.get(Player, primary.id)
+            primary_row.state_json = compat._dump_json(
+                {
+                    "character_name": "Dale",
+                    "location": "chp-cruiser",
+                    "room_title": "CHP Cruiser - En Route",
+                    "room_summary": "Back seat of a patrol cruiser heading toward LA.",
+                }
+            )
+            other_row = session.get(Player, other.id)
+            other_row.state_json = compat._dump_json(
+                {
+                    "character_name": "Arsipea",
+                    "location": "victorville-facility",
+                    "room_title": "Victorville Federal Facility - Visitor B",
+                    "room_summary": "Institutional visitor room under fluorescent lights.",
+                }
+            )
+            campaign_row = session.get(Campaign, campaign.id)
+            campaign_row.characters_json = compat._dump_json(
+                {
+                    "warden-rollins": {"name": "Rollins", "location": "victorville-facility"},
+                    "driver-hobbs": {"name": "Hobbs", "location": "chp-cruiser"},
+                }
+            )
+            session.commit()
+
+        map_text = await compat.generate_map(campaign.id, actor_id=seed_campaign_and_actor["actor_id"])
+        assert map_text
+        # Deterministic renderer produces ASCII with @ marker and legend
+        assert "@" in map_text
+        assert "Legend:" in map_text
+        # No LLM calls should have been made for the map
+        assert not map_port.calls
+
+    asyncio.run(run_test())
+
+
+def test_prompt_budget_constants_match_upstream_latest():
+    assert GameEmulator.MAX_SUMMARY_CHARS == 10000
+    assert GameEmulator.MAX_STATE_CHARS == 10000
+    assert GameEmulator.MAX_NARRATION_CHARS == 23500
+    assert GameEmulator.MAX_CHARACTERS_CHARS == 8000
+
+
+def test_setup_flow_with_attachment_and_confirm(session_factory, seed_campaign_and_actor):
+    async def run_test():
+        compat = _build_compat(
+            session_factory,
+            completion_port=StubCompletionPort(),
+            imdb_port=StubIMDB(),
+        )
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+
+        msg = await compat.start_campaign_setup(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            raw_name="Matrix",
+            on_rails=True,
+        )
+        assert "I recognize" in msg
+
+        structure_msg = await compat.handle_setup_message(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            message_text="yes",
+            attachments=[StubAttachment("lore.txt", b"Neo wakes up in a false city.\n\nAgents hunt him.")],
+        )
+        assert "campaign structure" in structure_msg.lower()
+
+        calendar_msg = await compat.handle_setup_message(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            message_text="character-centric",
+        )
+        assert "time and personal calendar events" in calendar_msg.lower()
+
+        genre_msg = await compat.handle_setup_message(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            message_text="consequential-calendar",
+        )
+        assert "genre direction" in genre_msg.lower()
+
+        variants_msg = await compat.handle_setup_message(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            message_text="noir",
+        )
+        assert "Choose a storyline variant" in variants_msg
+        assert "retry: <guidance>" in variants_msg
+        assert "retry: make it darker" in variants_msg
+
+        done_msg = await compat.handle_setup_message(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            message_text="1",
+        )
+        assert "is ready" in done_msg
+
+        campaign2 = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        assert compat.is_in_setup_mode(campaign2) is False
+        state = compat.get_campaign_state(campaign2)
+        assert state.get("setting") == "Neo-noir Seattle"
+
+    asyncio.run(run_test())
+
+
+def test_classify_confirm_negative_with_novel_guidance_skips_reclassify(
+    session_factory, seed_campaign_and_actor
+):
+    async def run_test():
+        probe = NovelIntentProbeCompletionPort()
+        compat = _build_compat(
+            session_factory,
+            completion_port=probe,
+            imdb_port=StubIMDB(),
+        )
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+
+        msg = await compat.start_campaign_setup(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            raw_name="Matrix",
+            on_rails=True,
+        )
+        assert "Is this correct?" in msg
+        assert probe.initial_classify_calls == 1
+
+        structure_msg = await compat.handle_setup_message(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            message_text="no, i'd rather do a novel thing where the moon is a prison colony",
+        )
+        assert "campaign structure" in structure_msg.lower()
+        assert probe.reclassify_calls == 0
+
+        calendar_msg = await compat.handle_setup_message(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            message_text="character-centric",
+        )
+        assert "time and personal calendar events" in calendar_msg.lower()
+
+        genre_msg = await compat.handle_setup_message(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            message_text="consequential-calendar",
+        )
+        assert "genre direction" in genre_msg.lower()
+
+        variants_msg = await compat.handle_setup_message(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            message_text="noir",
+        )
+        assert "Choose a storyline variant" in variants_msg
+        assert probe.variant_prompts
+        assert "moon is a prison colony" in probe.variant_prompts[-1].lower()
+
+        with session_factory() as session:
+            row = session.get(Campaign, campaign.id)
+            state = json.loads(row.state_json or "{}")
+            setup = state.get("setup_data", {})
+            assert setup.get("is_known_work") is False
+            assert setup.get("imdb_results") == []
+
+    asyncio.run(run_test())
+
+
+def test_setup_variant_rendering_formats_structured_people_and_chapters(
+    session_factory, seed_campaign_and_actor
+):
+    async def run_test():
