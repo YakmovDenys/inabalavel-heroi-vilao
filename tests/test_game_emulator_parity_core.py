@@ -5896,3 +5896,232 @@ def test_legacy_begin_turn_and_play_action_signatures(session_factory, seed_camp
         compat.enable_channel("default", "main", seed_campaign_and_actor["actor_id"])
         with session_factory() as session:
             row = session.get(Player, player.id)
+            state = compat.get_player_state(player)
+            state["party_status"] = "main_party"
+            row.state_json = compat._dump_json(state)
+            session.commit()
+        ctx = LegacyCtx(seed_campaign_and_actor["actor_id"], guild_id="default", channel_id="main")
+
+        campaign_id, error = await compat.begin_turn(ctx, command_prefix="!")
+        assert error is None
+        assert campaign_id == campaign.id
+        compat.end_turn(campaign.id, seed_campaign_and_actor["actor_id"])
+
+        narration = await compat.play_action(
+            ctx,
+            "look around",
+            command_prefix="!",
+            campaign_id=campaign.id,
+        )
+        assert narration is not None
+        assert narration.startswith("Compat narration")
+        assert "\n\nInventory: empty" in narration
+
+    asyncio.run(run_test())
+
+
+def test_begin_turn_honors_channel_campaign_binding_when_active_metadata_missing(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        compat = _build_compat(session_factory)
+        actor_id = seed_campaign_and_actor["actor_id"]
+        fallback_campaign = compat.get_or_create_campaign("default", "fallback", actor_id)
+        channel = compat.get_or_create_channel("default", "main")
+        with session_factory() as session:
+            channel_row = session.get(GameSession, channel.id)
+            assert channel_row is not None
+            channel_row.enabled = True
+            channel_row.campaign_id = fallback_campaign.id
+            channel_row.metadata_json = compat._dump_json({"active_campaign_id": None})
+            session.commit()
+
+        ctx = LegacyCtx(actor_id, guild_id="default", channel_id="main")
+        campaign_id, error = await compat.begin_turn(ctx, command_prefix="!")
+
+        assert error is None
+        assert campaign_id == fallback_campaign.id
+        compat.end_turn(fallback_campaign.id, actor_id)
+
+    asyncio.run(run_test())
+
+
+def test_begin_turn_honors_channel_campaign_binding_over_stale_active_metadata(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        compat = _build_compat(session_factory)
+        actor_id = seed_campaign_and_actor["actor_id"]
+        stale_campaign = compat.get_or_create_campaign("default", "stale", actor_id)
+        bound_campaign = compat.get_or_create_campaign("default", "bound", actor_id)
+        channel = compat.get_or_create_channel("default", "main")
+        with session_factory() as session:
+            channel_row = session.get(GameSession, channel.id)
+            assert channel_row is not None
+            channel_row.enabled = True
+            channel_row.campaign_id = bound_campaign.id
+            channel_row.metadata_json = compat._dump_json({"active_campaign_id": stale_campaign.id})
+            session.commit()
+
+        ctx = LegacyCtx(actor_id, guild_id="default", channel_id="main")
+        campaign_id, error = await compat.begin_turn(ctx, command_prefix="!")
+
+        assert error is None
+        assert campaign_id == bound_campaign.id
+        compat.end_turn(bound_campaign.id, actor_id)
+
+        with session_factory() as session:
+            channel_row = session.get(GameSession, channel.id)
+            assert channel_row is not None
+            meta = compat._load_json(channel_row.metadata_json, {})
+            assert meta.get("active_campaign_id") == bound_campaign.id
+
+    asyncio.run(run_test())
+
+
+def test_context_onboarding_requires_party_choice(session_factory, seed_campaign_and_actor):
+    async def run_test():
+        compat = _build_compat(session_factory)
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+        compat.enable_channel("default", "main", seed_campaign_and_actor["actor_id"])
+        ctx = LegacyCtx(seed_campaign_and_actor["actor_id"], guild_id="default", channel_id="main")
+
+        response = await compat.play_action(
+            ctx,
+            "look around",
+            command_prefix="!",
+            campaign_id=campaign.id,
+        )
+        assert response is not None
+        assert "Mission rejected until path is selected." in response
+
+        player = compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+        state = compat.get_player_state(player)
+        assert state.get("onboarding_state") == "await_party_choice"
+
+    asyncio.run(run_test())
+
+
+def test_context_shortcuts_look_and_inventory(session_factory, seed_campaign_and_actor):
+    async def run_test():
+        compat = _build_compat(session_factory)
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        player = compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+        compat.enable_channel("default", "main", seed_campaign_and_actor["actor_id"])
+        with session_factory() as session:
+            row = session.get(Player, player.id)
+            row.state_json = compat._dump_json(
+                {
+                    "party_status": "main_party",
+                    "room_title": "Dock 9",
+                    "room_description": "Rain hisses on steel.",
+                    "exits": ["warehouse", "alley"],
+                    "inventory": [{"name": "Lantern", "origin": "locker"}],
+                }
+            )
+            session.commit()
+
+        ctx = LegacyCtx(seed_campaign_and_actor["actor_id"], guild_id="default", channel_id="main")
+        look_resp = await compat.play_action(
+            ctx,
+            "look",
+            command_prefix="!",
+            campaign_id=campaign.id,
+        )
+        assert "Dock 9" in (look_resp or "")
+        assert "Rain hisses on steel." in (look_resp or "")
+        assert "Exits: warehouse, alley" in (look_resp or "")
+        assert "Inventory: Lantern" in (look_resp or "")
+
+        inv_resp = await compat.play_action(
+            ctx,
+            "inventory",
+            command_prefix="!",
+            campaign_id=campaign.id,
+        )
+        assert inv_resp == "Inventory: Lantern"
+
+    asyncio.run(run_test())
+
+
+def test_context_shortcuts_calendar_and_roster(session_factory, seed_campaign_and_actor):
+    async def run_test():
+        compat = _build_compat(session_factory)
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        player = compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+        compat.enable_channel("default", "main", seed_campaign_and_actor["actor_id"])
+        with session_factory() as session:
+            player_row = session.get(Player, player.id)
+            player_row.state_json = compat._dump_json(
+                {
+                    "party_status": "main_party",
+                    "calendar_events": [
+                        {
+                            "title": "Dinner with Yeseniya",
+                            "time": "8:00 PM",
+                            "location": "Sacha's Noodles, Kabuki",
+                        }
+                    ],
+                }
+            )
+            campaign_row = session.get(Campaign, campaign.id)
+            campaign_state = compat.get_campaign_state(campaign)
+            campaign_state["game_time"] = {"day": 3, "hour": 19, "period": "evening"}
+            campaign_state["calendar"] = [
+                {
+                    "name": "Moonrise Ceremony",
+                    "fire_day": 3,
+                    "fire_hour": 22,
+                    "description": "Lanterns gather at the old plaza",
+                }
+            ]
+            campaign_row.state_json = compat._dump_json(campaign_state)
+            campaign_row.characters_json = compat._dump_json(
+                {
+                    "mira-guide": {
+                        "name": "Mira",
+                        "location": "Dock 9",
+                        "current_status": "watchful",
+                        "background": "A veteran smuggler. Knows every back alley.",
+                        "image_url": "https://example.com/mira.png",
+                    }
+                }
+            )
+            session.commit()
+
+        ctx = LegacyCtx(seed_campaign_and_actor["actor_id"], guild_id="default", channel_id="main")
+
+        calendar_resp = await compat.play_action(
+            ctx,
+            "calendar",
+            command_prefix="!",
+            campaign_id=campaign.id,
+        )
+        assert calendar_resp is not None
+        assert "**Game Time:** Wednesday, Day 3, Evening" in calendar_resp
+        assert "Moonrise Ceremony" in calendar_resp
+        assert "fires in 3 hour(s)" in calendar_resp
+        assert "**Personal Events:**" in calendar_resp
+        assert "Dinner with Yeseniya" in calendar_resp
+        assert "Sacha's Noodles, Kabuki" in calendar_resp
+
+        roster_resp = await compat.play_action(
+            ctx,
+            "roster",
+            command_prefix="!",
+            campaign_id=campaign.id,
+        )
+        assert roster_resp is not None
+        assert "**Character Roster:**" in roster_resp
+        assert "Mira" in roster_resp
+        assert "Dock 9" in roster_resp
+        assert "Portrait:" not in roster_resp
+        assert "https://example.com/mira.png" not in roster_resp
+
+    asyncio.run(run_test())
+
+
+def test_calendar_reminders_suppress_non_milestone_hours(session_factory, seed_campaign_and_actor):
