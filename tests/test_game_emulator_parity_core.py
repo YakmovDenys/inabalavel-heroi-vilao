@@ -6125,3 +6125,232 @@ def test_context_shortcuts_calendar_and_roster(session_factory, seed_campaign_an
 
 
 def test_calendar_reminders_suppress_non_milestone_hours(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    text = compat._calendar_reminder_text(
+        [
+            {
+                "name": "Media Exposure Fallout",
+                "hours_remaining": 30,
+                "fire_day": 5,
+                "fire_hour": 14,
+            }
+        ]
+    )
+    # Non-milestone hours are no longer suppressed — all reminders get bucketed.
+    assert text != "None"
+    assert "Media Exposure Fallout" in text
+
+
+def test_calendar_reminders_include_milestone_hours(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    text = compat._calendar_reminder_text(
+        [
+            {
+                "name": "Media Exposure Fallout",
+                "hours_remaining": 24,
+                "fire_day": 5,
+                "fire_hour": 14,
+            }
+        ]
+    )
+    assert "SOON: Media Exposure Fallout" in text
+    assert "fires in 24 hour(s)" in text
+
+
+def test_calendar_reminders_respect_known_by_filter(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    text = compat._calendar_reminder_text(
+        [
+            {
+                "name": "Blood Test",
+                "hours_remaining": 24,
+                "fire_day": 5,
+                "fire_hour": 11,
+                "known_by": ["Elizabeth", "Sasha"],
+            }
+        ],
+        active_scene_names=["Deshawn"],
+    )
+    assert text == "None"
+
+
+def test_calendar_reminders_surface_when_known_character_present(session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    text = compat._calendar_reminder_text(
+        [
+            {
+                "name": "Blood Test",
+                "hours_remaining": 24,
+                "fire_day": 5,
+                "fire_hour": 11,
+                "known_by": ["Elizabeth", "Sasha"],
+            }
+        ],
+        active_scene_names=["Elizabeth"],
+    )
+    assert "SOON: Blood Test" in text
+    assert "fires in 24 hour(s)" in text
+
+
+def test_calendar_for_prompt_hides_events_unknown_to_viewer(session_factory):
+    events = GameEmulator._calendar_for_prompt(
+        {
+            "game_time": {"day": 5, "hour": 10, "minute": 0},
+            "calendar": [
+                {
+                    "name": "Blood Test",
+                    "fire_day": 5,
+                    "fire_hour": 11,
+                    "known_by": ["Elizabeth"],
+                },
+                {
+                    "name": "Open Hearing",
+                    "fire_day": 5,
+                    "fire_hour": 12,
+                },
+            ],
+        },
+        player_state={"character_name": "Rigby"},
+        viewer_actor_id="123",
+    )
+    names = [str(row.get("name") or "") for row in events if isinstance(row, dict)]
+    assert "Blood Test" not in names
+    assert "Open Hearing" in names
+
+
+def test_calendar_for_prompt_keeps_events_known_to_viewer(session_factory):
+    events = GameEmulator._calendar_for_prompt(
+        {
+            "game_time": {"day": 5, "hour": 10, "minute": 0},
+            "calendar": [
+                {
+                    "name": "Blood Test",
+                    "fire_day": 5,
+                    "fire_hour": 11,
+                    "known_by": ["Rigby"],
+                }
+            ],
+        },
+        player_state={"character_name": "Rigby"},
+        viewer_actor_id="123",
+    )
+    names = [str(row.get("name") or "") for row in events if isinstance(row, dict)]
+    assert names == ["Blood Test"]
+
+
+def test_main_party_location_sync_updates_other_players(
+    uow_factory,
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="You enter Visitor Room B.",
+                player_state_update={
+                    "location": "visitor-room-b",
+                    "room_title": "Visitor Room B",
+                    "room_summary": "Inside Visitor Room B with Arsipea.",
+                    "room_description": "A bolted table under fluorescent lights.",
+                    "exits": ["hallway"],
+                },
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        _p1 = compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+        p2 = compat.get_or_create_player(campaign.id, "actor-2")
+        with session_factory() as session:
+            p1_row = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign.id)
+                .filter(Player.actor_id == seed_campaign_and_actor["actor_id"])
+                .first()
+            )
+            p1_row.state_json = compat._dump_json({"party_status": "main_party"})
+            p2_row = session.get(Player, p2.id)
+            p2_row.state_json = compat._dump_json(
+                {
+                    "party_status": "main_party",
+                    "location": "chp-cruiser",
+                    "room_title": "CHP Cruiser",
+                    "room_summary": "Back seat of a patrol cruiser.",
+                }
+            )
+            session.commit()
+
+        out = await compat.play_action(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            action="look",
+        )
+        assert out is not None
+
+        with session_factory() as session:
+            p2_row = session.get(Player, p2.id)
+            p2_state = json.loads(p2_row.state_json or "{}")
+            assert p2_state.get("location") == "visitor-room-b"
+            assert p2_state.get("room_title") == "Visitor Room B"
+            assert "Visitor Room B" in str(p2_state.get("room_summary") or "")
+
+    asyncio.run(run_test())
+
+
+def test_individual_clocks_keep_campaign_clock_global_and_player_time_personal(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="You let the evening inch forward.",
+                state_update={"game_time": {"day": 3, "hour": 9, "minute": 30}},
+                player_state_update={"room_summary": "Still in the apartment."},
+            )
+        )
+        engine = GameEngine(
+            uow_factory=lambda: SQLAlchemyUnitOfWork(session_factory),
+            llm=llm,
+        )
+        compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+
+        with session_factory() as session:
+            session.add(Actor(id="actor-2", display_name="Second Player", kind="human", metadata_json="{}"))
+            session.commit()
+            player_two = compat.get_or_create_player(campaign.id, "actor-2")
+            campaign_row = session.get(Campaign, campaign.id)
+            campaign_row.state_json = compat._dump_json(
+                {
+                    "time_model": "individual_clocks",
+                    "calendar_policy": "consequential",
+                    "clock_start_day_of_week": "wednesday",
+                    "speed_multiplier": 0.1,
+                    "game_time": {"day": 100, "hour": 12, "minute": 0},
+                }
+            )
+            player_one_row = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign.id)
+                .filter(Player.actor_id == seed_campaign_and_actor["actor_id"])
+                .one()
+            )
+            player_one_row.state_json = compat._dump_json(
+                {
+                    "character_name": "Rigby Krinkle",
+                    "location": "queens-apartment",
+                    "room_title": "Queens Apartment",
+                    "game_time": {"day": 3, "hour": 9, "minute": 0},
+                }
+            )
+            player_two_row = session.get(Player, player_two.id)
+            player_two_row.state_json = compat._dump_json(
+                {
+                    "character_name": "Penny Reynolds",
+                    "location": "queens-apartment",
+                    "room_title": "Queens Apartment",
+                    "game_time": {"day": 7, "hour": 14, "minute": 0},
+                }
+            )
