@@ -6354,3 +6354,232 @@ def test_individual_clocks_keep_campaign_clock_global_and_player_time_personal(
                     "game_time": {"day": 7, "hour": 14, "minute": 0},
                 }
             )
+            session.commit()
+
+        out = await compat.play_action(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            action="wait",
+        )
+        assert out is not None
+
+        with session_factory() as session:
+            campaign_row = session.get(Campaign, campaign.id)
+            campaign_state = json.loads(campaign_row.state_json or "{}")
+            assert campaign_state.get("game_time") == {"day": 100, "hour": 12, "minute": 0}
+
+            player_one_row = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign.id)
+                .filter(Player.actor_id == seed_campaign_and_actor["actor_id"])
+                .one()
+            )
+            player_one_state = json.loads(player_one_row.state_json or "{}")
+            assert player_one_state.get("game_time", {}).get("day") == 3
+            assert player_one_state.get("game_time", {}).get("hour") == 9
+            assert player_one_state.get("game_time", {}).get("minute") == 30
+            assert player_one_state.get("game_time", {}).get("day_of_week") == "friday"
+            assert "Friday, Day 3" in str(player_one_state.get("game_time", {}).get("date_label") or "")
+
+            player_two_row = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign.id)
+                .filter(Player.actor_id == "actor-2")
+                .one()
+            )
+            player_two_state = json.loads(player_two_row.state_json or "{}")
+            assert player_two_state.get("game_time") == {"day": 7, "hour": 14, "minute": 0}
+
+    asyncio.run(run_test())
+
+
+def test_individual_clocks_personal_progress_inherits_campaign_speed_and_weekday(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="You pause and take stock.",
+                state_update={},
+                player_state_update={"room_summary": "Still in the apartment."},
+            )
+        )
+        engine = GameEngine(
+            uow_factory=lambda: SQLAlchemyUnitOfWork(session_factory),
+            llm=llm,
+        )
+        compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+
+        with session_factory() as session:
+            campaign_row = session.get(Campaign, campaign.id)
+            campaign_row.state_json = compat._dump_json(
+                {
+                    "time_model": "individual_clocks",
+                    "calendar_policy": "consequential",
+                    "clock_start_day_of_week": "wednesday",
+                    "speed_multiplier": 0.1,
+                    "game_time": {"day": 100, "hour": 12, "minute": 0},
+                }
+            )
+            player_one_row = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign.id)
+                .filter(Player.actor_id == seed_campaign_and_actor["actor_id"])
+                .one()
+            )
+            player_one_row.state_json = compat._dump_json(
+                {
+                    "character_name": "Rigby Krinkle",
+                    "location": "queens-apartment",
+                    "room_title": "Queens Apartment",
+                    "game_time": {"day": 3, "hour": 9, "minute": 0},
+                }
+            )
+            session.commit()
+
+        out = await compat.play_action(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            action="look",
+        )
+        assert out is not None
+
+        with session_factory() as session:
+            player_one_row = (
+                session.query(Player)
+                .filter(Player.campaign_id == campaign.id)
+                .filter(Player.actor_id == seed_campaign_and_actor["actor_id"])
+                .one()
+            )
+            player_one_state = json.loads(player_one_row.state_json or "{}")
+            assert player_one_state.get("game_time", {}).get("day") == 3
+            assert player_one_state.get("game_time", {}).get("hour") == 9
+            assert player_one_state.get("game_time", {}).get("minute") == 2
+            assert player_one_state.get("game_time", {}).get("day_of_week") == "friday"
+            assert "Friday, Day 3" in str(player_one_state.get("game_time", {}).get("date_label") or "")
+
+    asyncio.run(run_test())
+
+
+def test_calendar_update_keeps_overdue_and_requires_explicit_remove(
+    session_factory, seed_campaign_and_actor
+):
+    compat = _build_compat(session_factory)
+    campaign_state = {
+        "game_time": {"day": 2, "hour": 9},
+        "calendar": [
+            {
+                "name": "Moonrise Ceremony",
+                "fire_day": 2,
+                "description": "Late but still relevant",
+            }
+        ],
+    }
+
+    updated = compat._apply_calendar_update(
+        campaign_state,
+        {
+            "add": [
+                {
+                    "name": "Moonrise Ceremony",
+                    "time_remaining": -1,
+                    "time_unit": "days",
+                    "description": "Consequences escalating",
+                }
+            ]
+        },
+    )
+    calendar = updated.get("calendar", [])
+    assert isinstance(calendar, list)
+    assert len([e for e in calendar if e.get("name") == "Moonrise Ceremony"]) == 1
+    assert any(
+        e.get("name") == "Moonrise Ceremony" and e.get("fire_day") == 1
+        for e in calendar
+    )
+
+    removed = compat._apply_calendar_update(updated, {"remove": ["Moonrise Ceremony"]})
+    assert all(e.get("name") != "Moonrise Ceremony" for e in removed.get("calendar", []))
+
+
+def test_game_engine_calendar_update_accepts_title_day_hour_shape(session_factory):
+    engine = GameEngine(
+        uow_factory=lambda: SQLAlchemyUnitOfWork(session_factory),
+        llm=StubLLM(LLMTurnOutput(narration="unused")),
+    )
+    updated = engine._apply_calendar_update(
+        {"game_time": {"day": 3656, "hour": 14}},
+        {
+            "add": [
+                {
+                    "title": "Simone - Kingsland Ave Dumpling House",
+                    "day": 3656,
+                    "hour": 18,
+                    "context": "Dinner with Simone Ashworth, tonight",
+                    "location": "Kingsland Ave Dumpling House, Williamsburg",
+                    "participants": ["player-1440788829291417771", "simone-ashworth"],
+                }
+            ]
+        },
+    )
+    calendar = updated.get("calendar", [])
+    assert len(calendar) == 1
+    assert calendar[0]["name"] == "Simone - Kingsland Ave Dumpling House"
+    assert calendar[0]["fire_day"] == 3656
+    assert calendar[0]["fire_hour"] == 18
+    assert "Kingsland Ave Dumpling House" in str(calendar[0].get("description") or "")
+    assert "player-1440788829291417771" in list(calendar[0].get("target_players") or [])
+
+
+def test_calendar_update_participants_auto_target_acting_player(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    tool_llm = ToolAwareGameLLM(
+        session_factory=session_factory,
+        completion_port=StubCompletionPort(),
+        temperature=0.8,
+        max_tokens=2048,
+    )
+    tool_llm.bind_emulator(compat)
+
+    output = tool_llm._payload_to_output(
+        {
+            "narration": "Rigby sets the plan.",
+            "state_update": {},
+            "calendar_update": {
+                "add": [
+                    {
+                        "title": "Study session with Penny - Library",
+                        "day": 3658,
+                        "hour": 19,
+                        "participants": ["penny-reynolds"],
+                    }
+                ]
+            },
+        },
+        actor_id=seed_campaign_and_actor["actor_id"],
+        character_name="Rigby",
+    )
+
+    add_rows = output.state_update.get("calendar_update", {}).get("add", [])
+    assert len(add_rows) == 1
+    assert add_rows[0]["target_players"] == [seed_campaign_and_actor["actor_id"]]
+
+
+def test_calendar_for_prompt_loose_policy_rolls_personal_event_forward(session_factory):
+    compat = _build_compat(session_factory)
+    campaign_state = {
+        "time_model": "shared_clock",
+        "calendar_policy": "loose",
+        "game_time": {"day": 10, "hour": 12},
+        "calendar": [
+            {
+                "name": "Dinner with Simone",
+                "fire_day": 9,
+                "fire_hour": 18,
+                "target_players": ["actor-1"],
+            }
