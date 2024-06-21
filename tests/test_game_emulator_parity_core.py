@@ -6583,3 +6583,231 @@ def test_calendar_for_prompt_loose_policy_rolls_personal_event_forward(session_f
                 "fire_hour": 18,
                 "target_players": ["actor-1"],
             }
+        ],
+    }
+    player_state = {"character_name": "Rigby Krinkle"}
+
+    entries = compat._calendar_for_prompt(
+        campaign_state,
+        player_state=player_state,
+        viewer_actor_id="actor-1",
+    )
+
+    assert len(entries) == 1
+    assert entries[0]["fire_day"] == 10
+    assert entries[0]["hours_remaining"] >= 0
+    assert entries[0]["status"] in {"today", "imminent", "upcoming"}
+    assert campaign_state["calendar"][0]["fire_day"] == 10
+
+    stale_state = {
+        "time_model": "shared_clock",
+        "calendar_policy": "loose",
+        "game_time": {"day": 400, "hour": 12},
+        "calendar": [
+            {
+                "name": "Very Old Appointment",
+                "fire_day": 10,
+                "fire_hour": 18,
+                "target_players": ["actor-1"],
+            }
+        ],
+    }
+    stale_entries = compat._calendar_for_prompt(
+        stale_state,
+        player_state=player_state,
+        viewer_actor_id="actor-1",
+    )
+    assert len(stale_entries) == 1
+    assert stale_entries[0]["fire_day"] == 400
+    assert stale_entries[0]["hours_remaining"] >= 0
+    assert stale_state["calendar"][0]["fire_day"] == 400
+
+
+def test_calendar_for_prompt_loose_policy_uses_player_time_for_targeted_event(session_factory):
+    compat = _build_compat(session_factory)
+    campaign_state = {
+        "time_model": "shared_clock",
+        "calendar_policy": "loose",
+        "game_time": {"day": 70, "hour": 0},
+        "calendar": [
+            {
+                "name": "Sixteen-week ultrasound follow-up",
+                "fire_day": 97,
+                "fire_hour": 18,
+                "target_players": ["actor-1"],
+            }
+        ],
+    }
+    player_state = {
+        "character_name": "Rigby Krinkle",
+        "game_time": {"day": 97, "hour": 18},
+    }
+
+    entries = compat._calendar_for_prompt(
+        campaign_state,
+        player_state=player_state,
+        viewer_actor_id="actor-1",
+    )
+
+    assert len(entries) == 1
+    assert entries[0]["fire_day"] == 97
+    assert entries[0]["hours_remaining"] == 0
+    assert entries[0]["status"] == "today"
+
+
+def test_calendar_for_prompt_individual_clocks_uses_personal_time_for_targeted_event(session_factory):
+    compat = _build_compat(session_factory)
+    campaign_state = {
+        "time_model": "individual_clocks",
+        "calendar_policy": "consequential",
+        "game_time": {"day": 30, "hour": 12},
+        "calendar": [
+            {
+                "name": "Study session with Penny",
+                "fire_day": 5,
+                "fire_hour": 19,
+                "target_players": ["actor-1"],
+            }
+        ],
+    }
+    player_state = {
+        "character_name": "Rigby Krinkle",
+        "game_time": {"day": 4, "hour": 18},
+    }
+
+    entries = compat._calendar_for_prompt(
+        campaign_state,
+        player_state=player_state,
+        viewer_actor_id="actor-1",
+    )
+
+    assert len(entries) == 1
+    assert entries[0]["status"] in {"today", "imminent", "upcoming"}
+    assert entries[0]["hours_remaining"] > 0
+
+
+def test_calendar_for_prompt_recurring_event_rolls_to_current_day_without_overdue(session_factory):
+    compat = _build_compat(session_factory)
+    campaign_state = {
+        "time_model": "shared_clock",
+        "calendar_policy": "consequential",
+        "game_time": {"day": 20, "hour": 18},
+        "calendar": [
+            {
+                "name": "Take prenatal vitamins",
+                "fire_day": 4,
+                "fire_hour": 9,
+                "recurring": True,
+                "target_players": ["actor-1"],
+            }
+        ],
+    }
+
+    entries = compat._calendar_for_prompt(
+        campaign_state,
+        player_state={"character_name": "Rigby Krinkle"},
+        viewer_actor_id="actor-1",
+    )
+
+    assert len(entries) == 1
+    assert entries[0]["fire_day"] == 20
+    assert entries[0]["status"] == "recurring"
+    assert entries[0]["recurring"] is True
+    assert entries[0]["hours_remaining"] == -9
+    assert campaign_state["calendar"][0]["fire_day"] == 4
+
+
+def test_calendar_reminders_treat_recurring_event_as_non_overdue(session_factory):
+    compat = _build_compat(session_factory)
+    text = compat._calendar_reminder_text(
+        [
+            {
+                "name": "Take prenatal vitamins",
+                "hours_remaining": -9,
+                "fire_day": 20,
+                "fire_hour": 9,
+                "status": "recurring",
+                "recurring": True,
+            }
+        ]
+    )
+    assert text == "None"
+
+
+def test_game_engine_calendar_update_accepts_recurring_entry_flag(session_factory):
+    engine = GameEngine(
+        uow_factory=lambda: SQLAlchemyUnitOfWork(session_factory),
+        llm=StubLLM(LLMTurnOutput(narration="unused")),
+    )
+    updated = engine._apply_calendar_update(
+        {"game_time": {"day": 3656, "hour": 14}},
+        {
+            "add": [
+                {
+                    "title": "Take prenatal vitamins",
+                    "day": 3656,
+                    "hour": 9,
+                    "recurring": True,
+                    "context": "Daily recurring reminder.",
+                }
+            ]
+        },
+    )
+    calendar = updated.get("calendar", [])
+    assert len(calendar) == 1
+    assert calendar[0]["name"] == "Take prenatal vitamins"
+    assert calendar[0]["recurring"] is True
+
+
+def test_legacy_setup_signatures(session_factory, seed_campaign_and_actor):
+    async def run_test():
+        compat = _build_compat(
+            session_factory,
+            completion_port=StubCompletionPort(),
+            imdb_port=StubIMDB(),
+        )
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        ctx = LegacyCtx(
+            seed_campaign_and_actor["actor_id"],
+            guild_id="default",
+            channel_id="main",
+            attachments=[StubAttachment("lore.txt", b"Neo wakes up in a false city.\n\nAgents hunt him.")],
+        )
+
+        msg = await compat.start_campaign_setup(
+            campaign,
+            "Matrix",
+            attachment_summary="short source summary",
+        )
+        assert "I recognize" in msg
+
+        structure_msg = await compat.handle_setup_message(
+            ctx,
+            "yes",
+            campaign,
+            command_prefix="!",
+        )
+        assert "campaign structure" in structure_msg.lower()
+
+        calendar_msg = await compat.handle_setup_message(
+            ctx,
+            "character-centric",
+            campaign,
+            command_prefix="!",
+        )
+        assert "time and personal calendar events" in calendar_msg.lower()
+
+        genre_msg = await compat.handle_setup_message(
+            ctx,
+            "consequential-calendar",
+            campaign,
+            command_prefix="!",
+        )
+        assert "genre direction" in genre_msg.lower()
+
+        variants = await compat.handle_setup_message(
+            ctx,
+            "noir",
+            campaign,
+            command_prefix="!",
+        )
