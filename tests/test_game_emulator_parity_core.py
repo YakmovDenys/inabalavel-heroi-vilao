@@ -6811,3 +6811,232 @@ def test_legacy_setup_signatures(session_factory, seed_campaign_and_actor):
             campaign,
             command_prefix="!",
         )
+        assert "Choose a storyline variant" in variants
+
+        done = await compat.handle_setup_message(
+            ctx,
+            "1",
+            campaign,
+            command_prefix="!",
+        )
+        assert "is ready" in done
+
+    asyncio.run(run_test())
+
+
+def test_imdb_progressive_fallback_and_formatting(monkeypatch, session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    calls: list[str] = []
+    responses = [
+        {"d": []},
+        {
+            "d": [
+                {
+                    "id": "tt0133093",
+                    "l": "The Matrix",
+                    "y": 1999,
+                    "q": "feature",
+                    "s": "Keanu Reeves",
+                }
+            ]
+        },
+    ]
+
+    def fake_urlopen(request, timeout=0):
+        calls.append(request.full_url)
+        payload = responses.pop(0)
+        return FakeHTTPResponse(json.dumps(payload).encode("utf-8"), status=200)
+
+    monkeypatch.setattr("text_game_engine.game_emulator.urllib_request.urlopen", fake_urlopen)
+    results = compat._imdb_search("The Matrix S01E01", max_results=3)
+    assert len(calls) >= 2
+    assert results
+    assert results[0]["title"] == "The Matrix"
+    assert results[0]["imdb_id"] == "tt0133093"
+
+    formatted = compat._format_imdb_results(results)
+    assert "- The Matrix (1999) [feature] — Keanu Reeves" in formatted
+
+
+def test_imdb_detail_jsonld_parsing(monkeypatch, session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    html = """
+    <html><head></head><body>
+    <script type="application/ld+json">
+    {"description":"A hacker learns reality is simulated.","genre":["Action","Sci-Fi"],"actor":[{"name":"Keanu Reeves"},{"name":"Carrie-Anne Moss"}]}
+    </script>
+    </body></html>
+    """.strip()
+
+    def fake_urlopen(request, timeout=0):
+        return FakeHTTPResponse(html.encode("utf-8"), status=200)
+
+    monkeypatch.setattr("text_game_engine.game_emulator.urllib_request.urlopen", fake_urlopen)
+    details = compat._imdb_fetch_details("tt0133093")
+    assert details["description"] == "A hacker learns reality is simulated."
+    assert details["genre"] == ["Action", "Sci-Fi"]
+    assert "Keanu Reeves" in details["actors"]
+
+
+def test_inflight_turn_claim_lifecycle(session_factory, seed_campaign_and_actor):
+    async def run_test():
+        compat = _build_compat(session_factory)
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+
+        compat._clear_inflight_turn(campaign.id, seed_campaign_and_actor["actor_id"])
+        cid, err = await compat.begin_turn(campaign.id, seed_campaign_and_actor["actor_id"])
+        assert err is None
+        assert cid == campaign.id
+
+        cid2, err2 = await compat.begin_turn(campaign.id, seed_campaign_and_actor["actor_id"])
+        assert err2 is None
+        assert cid2 is None
+
+        compat.end_turn(campaign.id, seed_campaign_and_actor["actor_id"])
+        cid3, err3 = await compat.begin_turn(campaign.id, seed_campaign_and_actor["actor_id"])
+        assert err3 is None
+        assert cid3 == campaign.id
+        compat.end_turn(campaign.id, seed_campaign_and_actor["actor_id"])
+
+    asyncio.run(run_test())
+
+
+def test_timed_event_race_guard_skips_when_recent_player_turn(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        timer_effects = StubTimerEffects()
+        compat = _build_compat(session_factory, timer_effects=timer_effects)
+        player = compat.get_or_create_player(
+            seed_campaign_and_actor["campaign_id"],
+            seed_campaign_and_actor["actor_id"],
+        )
+        assert player is not None
+
+        with session_factory() as session:
+            session.add(
+                Turn(
+                    campaign_id=seed_campaign_and_actor["campaign_id"],
+                    actor_id=seed_campaign_and_actor["actor_id"],
+                    kind="player",
+                    content="look",
+                    created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                )
+            )
+            session.commit()
+
+        await compat._execute_timed_event(
+            seed_campaign_and_actor["campaign_id"],
+            "chan-1",
+            "The floor collapses.",
+        )
+
+        assert timer_effects.emits == []
+
+        with session_factory() as session:
+            turns = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == seed_campaign_and_actor["campaign_id"])
+                .all()
+            )
+            assert len(turns) == 1
+
+    asyncio.run(run_test())
+
+
+def test_game_log_writes_file(monkeypatch, tmp_path, session_factory, seed_campaign_and_actor):
+    compat = _build_compat(session_factory)
+    log_path = tmp_path / "game.log"
+    monkeypatch.setattr("text_game_engine.game_emulator._ZORK_LOG_PATH", str(log_path))
+
+    compat._game_log("TEST SECTION", "hello world")
+
+    text = log_path.read_text(encoding="utf-8")
+    assert "TEST SECTION" in text
+    assert "hello world" in text
+
+
+def test_play_action_appends_inventory_and_timer_and_persists(
+    uow_factory,
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="Storm gathers over the pier.",
+                player_state_update={"inventory": [{"name": "Lantern", "origin": "Found in locker"}]},
+                timer_instruction=TimerInstruction(
+                    delay_seconds=60,
+                    event_text="A rain wall slams across Dock 9.",
+                    interruptible=True,
+                ),
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+        compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+        session_row = compat.get_or_create_session(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            surface="discord",
+            surface_key="discord:test:main",
+            surface_channel_id="main",
+        )
+
+        narration = await compat.play_action(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            actor_id=seed_campaign_and_actor["actor_id"],
+            action="wait",
+            session_id=session_row.id,
+        )
+        assert narration is not None
+        assert "Inventory: Lantern" in narration
+        assert "⏰ *Timed event:* <t:" in narration
+        assert ":R> - A rain wall slams across Dock 9." in narration
+        assert "(act to prevent!)" in narration
+
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            assert campaign is not None
+            assert campaign.last_narration == "Storm gathers over the pier."
+            narrator_turn = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == seed_campaign_and_actor["campaign_id"])
+                .filter(Turn.kind == "narrator")
+                .order_by(Turn.id.desc())
+                .first()
+            )
+            assert narrator_turn is not None
+            assert narrator_turn.content == "Storm gathers over the pier."
+            assert "Inventory:" not in narrator_turn.content
+            assert "⏰" not in narrator_turn.content
+            snapshot = session.query(Snapshot).filter(Snapshot.turn_id == narrator_turn.id).first()
+            assert snapshot is not None
+            assert snapshot.campaign_last_narration == "Storm gathers over the pier."
+
+    asyncio.run(run_test())
+
+
+def test_play_action_does_not_persist_inventory_footer_from_model_output(
+    uow_factory,
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration='The latch clicks open."\n\nInventory: empty',
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+        compat.get_or_create_player(
+            seed_campaign_and_actor["campaign_id"],
+            seed_campaign_and_actor["actor_id"],
+        )
+
+        narration = await compat.play_action(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            actor_id=seed_campaign_and_actor["actor_id"],
+            action="open latch",
