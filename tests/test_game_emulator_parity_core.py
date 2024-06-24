@@ -7040,3 +7040,232 @@ def test_play_action_does_not_persist_inventory_footer_from_model_output(
             campaign_id=seed_campaign_and_actor["campaign_id"],
             actor_id=seed_campaign_and_actor["actor_id"],
             action="open latch",
+        )
+        assert narration is not None
+        assert narration == 'The latch clicks open."\n\nInventory: empty'
+
+        with session_factory() as session:
+            campaign = session.get(Campaign, seed_campaign_and_actor["campaign_id"])
+            assert campaign is not None
+            assert campaign.last_narration == 'The latch clicks open."'
+            narrator_turn = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == seed_campaign_and_actor["campaign_id"])
+                .filter(Turn.kind == "narrator")
+                .order_by(Turn.id.desc())
+                .first()
+            )
+            assert narrator_turn is not None
+            assert narrator_turn.content == 'The latch clicks open."'
+            snapshot = session.query(Snapshot).filter(Snapshot.turn_id == narrator_turn.id).first()
+            assert snapshot is not None
+            assert snapshot.campaign_last_narration == 'The latch clicks open."'
+
+    asyncio.run(run_test())
+
+
+def test_local_timer_only_owner_can_interrupt(session_factory, seed_campaign_and_actor):
+    async def run_test():
+        compat = _build_compat(session_factory)
+        campaign_id = seed_campaign_and_actor["campaign_id"]
+        owner_actor_id = seed_campaign_and_actor["actor_id"]
+        other_actor_id = "actor-2"
+        compat.get_or_create_player(campaign_id, owner_actor_id)
+        compat.get_or_create_player(campaign_id, other_actor_id)
+
+        compat._schedule_timer(
+            campaign_id=campaign_id,
+            channel_id="chan-1",
+            delay_seconds=300,
+            event_description="Guards close in on the alley.",
+            interruptible=True,
+            interrupt_scope="local",
+            interrupt_actor_id=owner_actor_id,
+        )
+
+        narration_other = await compat.play_action(
+            campaign_id=campaign_id,
+            actor_id=other_actor_id,
+            action="wait",
+        )
+        assert narration_other is not None
+        pending_after_other = compat._pending_timers.get(campaign_id)
+        assert pending_after_other is not None
+        assert pending_after_other.get("interrupt_scope") == "local"
+
+        narration_owner = await compat.play_action(
+            campaign_id=campaign_id,
+            actor_id=owner_actor_id,
+            action="duck behind crates",
+        )
+        assert narration_owner is not None
+        assert compat._pending_timers.get(campaign_id) is None
+
+    asyncio.run(run_test())
+
+
+def test_global_timer_can_be_interrupted_by_any_player(session_factory, seed_campaign_and_actor):
+    async def run_test():
+        compat = _build_compat(session_factory)
+        campaign_id = seed_campaign_and_actor["campaign_id"]
+        owner_actor_id = seed_campaign_and_actor["actor_id"]
+        other_actor_id = "actor-2"
+        compat.get_or_create_player(campaign_id, owner_actor_id)
+        compat.get_or_create_player(campaign_id, other_actor_id)
+
+        compat._schedule_timer(
+            campaign_id=campaign_id,
+            channel_id="chan-1",
+            delay_seconds=300,
+            event_description="The alarm countdown begins.",
+            interruptible=True,
+            interrupt_scope="global",
+            interrupt_actor_id=owner_actor_id,
+        )
+
+        narration_other = await compat.play_action(
+            campaign_id=campaign_id,
+            actor_id=other_actor_id,
+            action="slam the console switch",
+        )
+        assert narration_other is not None
+        assert compat._pending_timers.get(campaign_id) is None
+
+    asyncio.run(run_test())
+
+
+def test_timer_interrupted_turn_is_not_persisted_as_public_visibility(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        compat = _build_compat(session_factory)
+        campaign_id = seed_campaign_and_actor["campaign_id"]
+        owner_actor_id = seed_campaign_and_actor["actor_id"]
+        other_actor_id = "actor-2"
+        compat.get_or_create_player(campaign_id, owner_actor_id)
+        compat.get_or_create_player(campaign_id, other_actor_id)
+
+        compat._schedule_timer(
+            campaign_id=campaign_id,
+            channel_id="chan-1",
+            delay_seconds=300,
+            event_description="The alarm countdown begins.",
+            interruptible=True,
+            interrupt_scope="global",
+            interrupt_actor_id=owner_actor_id,
+        )
+
+        narration = await compat.play_action(
+            campaign_id=campaign_id,
+            actor_id=other_actor_id,
+            action="slam the console switch",
+        )
+        assert narration is not None
+
+        with session_factory() as session:
+            interrupted_turn = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == campaign_id)
+                .filter(Turn.kind == "narrator")
+                .filter(Turn.content.contains("[TIMER INTERRUPTED]"))
+                .order_by(Turn.id.desc())
+                .first()
+            )
+            assert interrupted_turn is not None
+            meta = json.loads(interrupted_turn.meta_json or "{}")
+            visibility = meta.get("visibility") or {}
+            assert visibility.get("scope") != "public"
+            assert str(other_actor_id) in [str(item) for item in list(visibility.get("visible_actor_ids") or [])]
+
+    asyncio.run(run_test())
+
+
+def test_ooc_action_does_not_record_player_turn(
+    uow_factory,
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        llm = StubLLM(LLMTurnOutput(narration="Meta acknowledged."))
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+        compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+
+        narration = await compat.play_action(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            actor_id=seed_campaign_and_actor["actor_id"],
+            action="[OOC] calibrate tone",
+        )
+        assert narration is not None
+
+        with session_factory() as session:
+            player_turns = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == seed_campaign_and_actor["campaign_id"])
+                .filter(Turn.kind == "player")
+                .all()
+            )
+            narrator_turns = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == seed_campaign_and_actor["campaign_id"])
+                .filter(Turn.kind == "narrator")
+                .all()
+            )
+            assert player_turns == []
+            assert len(narrator_turns) == 1
+
+    asyncio.run(run_test())
+
+
+def test_give_item_fallback_infers_transfer_from_narration(
+    uow_factory,
+    session_factory,
+):
+    async def run_test():
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="<@2> catches the Rusty Key you toss across the room.",
+                player_state_update={"inventory": []},
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+
+        compat.get_or_create_actor("1")
+        compat.get_or_create_actor("2")
+        campaign = compat.get_or_create_campaign("default", "main", "1")
+        source = compat.get_or_create_player(campaign.id, "1")
+        compat.get_or_create_player(campaign.id, "2")
+        with session_factory() as session:
+            campaign_row = session.get(Campaign, campaign.id)
+            campaign_state = json.loads(campaign_row.state_json or "{}")
+            campaign_state["game_time"] = {
+                "day": 7,
+                "hour": 14,
+                "minute": 42,
+                "day_of_week": "sunday",
+                "period": "afternoon",
+                "date_label": "Sunday, Day 7, Afternoon",
+            }
+            campaign_row.state_json = json.dumps(campaign_state)
+            source_row = session.get(Player, source.id)
+            source_row.state_json = compat._dump_json(
+                {"inventory": [{"name": "Rusty Key", "origin": "Found in locker"}]}
+            )
+            session.commit()
+
+        narration = await compat.play_action(
+            campaign_id=campaign.id,
+            actor_id="1",
+            action="I toss the Rusty Key to <@2>",
+        )
+        assert narration is not None
+
+        src_player = compat.get_or_create_player(campaign.id, "1")
+        dst_player = compat.get_or_create_player(campaign.id, "2")
+        src_names = [entry["name"] for entry in compat._get_inventory_rich(compat.get_player_state(src_player))]
+        dst_items = compat._get_inventory_rich(compat.get_player_state(dst_player))
+        dst_names = [entry["name"] for entry in dst_items]
+        assert "Rusty Key" not in src_names
+        assert "Rusty Key" in dst_names
