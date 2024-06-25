@@ -7269,3 +7269,232 @@ def test_give_item_fallback_infers_transfer_from_narration(
         dst_names = [entry["name"] for entry in dst_items]
         assert "Rusty Key" not in src_names
         assert "Rusty Key" in dst_names
+        key_row = next(entry for entry in dst_items if entry["name"] == "Rusty Key")
+        assert "Received from <@1>" in key_row.get("origin", "")
+        assert re.search(r"received Day 7, \d{2}:\d{2}", key_row.get("origin", ""))
+
+    asyncio.run(run_test())
+
+
+def test_give_item_explicit_transfers_without_inventory_remove(
+    uow_factory,
+    session_factory,
+):
+    async def run_test():
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="<@2> nods and pockets the Rusty Key.",
+                give_item=GiveItemInstruction(item="Rusty Key", to_discord_mention="<@2>"),
+                player_state_update={},
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+
+        compat.get_or_create_actor("1")
+        compat.get_or_create_actor("2")
+        campaign = compat.get_or_create_campaign("default", "main", "1")
+        source = compat.get_or_create_player(campaign.id, "1")
+        compat.get_or_create_player(campaign.id, "2")
+        with session_factory() as session:
+            source_row = session.get(Player, source.id)
+            source_row.state_json = compat._dump_json(
+                {"inventory": [{"name": "Rusty Key", "origin": "Found in locker"}]}
+            )
+            session.commit()
+
+        narration = await compat.play_action(
+            campaign_id=campaign.id,
+            actor_id="1",
+            action="I give the Rusty Key to <@2>",
+        )
+        assert narration is not None
+
+        src_player = compat.get_or_create_player(campaign.id, "1")
+        dst_player = compat.get_or_create_player(campaign.id, "2")
+        src_names = [entry["name"] for entry in compat._get_inventory_rich(compat.get_player_state(src_player))]
+        dst_items = compat._get_inventory_rich(compat.get_player_state(dst_player))
+        dst_names = [entry["name"] for entry in dst_items]
+        assert "Rusty Key" not in src_names
+        assert "Rusty Key" in dst_names
+        key_row = next(entry for entry in dst_items if entry["name"] == "Rusty Key")
+        assert "Received from <@1>" in key_row.get("origin", "")
+
+    asyncio.run(run_test())
+
+
+def test_give_item_fallback_respects_pushes_back_refusal(
+    uow_factory,
+    session_factory,
+):
+    async def run_test():
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="<@2> pushes it back and refuses to take the Rusty Key.",
+                player_state_update={"inventory": []},
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+
+        compat.get_or_create_actor("1")
+        compat.get_or_create_actor("2")
+        campaign = compat.get_or_create_campaign("default", "main", "1")
+        source = compat.get_or_create_player(campaign.id, "1")
+        compat.get_or_create_player(campaign.id, "2")
+        with session_factory() as session:
+            source_row = session.get(Player, source.id)
+            source_row.state_json = compat._dump_json(
+                {"inventory": [{"name": "Rusty Key", "origin": "Found in locker"}]}
+            )
+            session.commit()
+
+        narration = await compat.play_action(
+            campaign_id=campaign.id,
+            actor_id="1",
+            action="I hand the Rusty Key to <@2>",
+        )
+        assert narration is not None
+
+        dst_player = compat.get_or_create_player(campaign.id, "2")
+        dst_names = [
+            entry["name"]
+            for entry in compat._get_inventory_rich(compat.get_player_state(dst_player))
+        ]
+        assert "Rusty Key" not in dst_names
+
+    asyncio.run(run_test())
+
+
+def test_narration_footer_is_stripped_before_persist(
+    uow_factory,
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="A hidden panel slides open.\n---\nXP Awarded: 3\nState Update: {}",
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+        compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+
+        narration = await compat.play_action(
+            campaign_id=seed_campaign_and_actor["campaign_id"],
+            actor_id=seed_campaign_and_actor["actor_id"],
+            action="search wall",
+        )
+        assert narration is not None
+        assert "XP Awarded" not in narration
+        assert narration.startswith("A hidden panel slides open.")
+
+    asyncio.run(run_test())
+
+
+def test_cancel_pending_timer_edits_line_to_interrupted_averted(
+    uow_factory,
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        timer_effects = StubTimerEffects()
+        llm = StubLLM(LLMTurnOutput(narration="ok"))
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(
+            game_engine=engine,
+            session_factory=session_factory,
+            timer_effects_port=timer_effects,
+        )
+
+        sleeper = asyncio.create_task(asyncio.sleep(60))
+        compat._pending_timers[seed_campaign_and_actor["campaign_id"]] = {
+            "task": sleeper,
+            "channel_id": "chan-1",
+            "message_id": "msg-1",
+            "event": "The vault seals",
+            "delay": 60,
+            "interruptible": True,
+        }
+        compat.cancel_pending_timer(seed_campaign_and_actor["campaign_id"])
+        await asyncio.sleep(0)
+        assert timer_effects.edits
+        _channel_id, _message_id, replacement = timer_effects.edits[-1]
+        assert _channel_id == "chan-1"
+        assert _message_id == "msg-1"
+        assert "Timer interrupted/averted" in replacement
+        assert "Averted: The vault seals" in replacement
+
+    asyncio.run(run_test())
+
+
+def test_timer_task_edits_line_to_expired_warning(
+    uow_factory,
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        timer_effects = StubTimerEffects()
+        llm = StubLLM(LLMTurnOutput(narration="ok"))
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(
+            game_engine=engine,
+            session_factory=session_factory,
+            timer_effects_port=timer_effects,
+        )
+
+        async def _noop_execute(*args, **kwargs):
+            return None
+
+        compat._execute_timed_event = _noop_execute  # type: ignore[attr-defined]
+        compat._pending_timers[seed_campaign_and_actor["campaign_id"]] = {
+            "task": None,
+            "channel_id": "chan-1",
+            "message_id": "msg-1",
+            "event": "The vault seals",
+            "delay": 0,
+            "interruptible": True,
+        }
+        await compat._timer_task(
+            seed_campaign_and_actor["campaign_id"],
+            "chan-1",
+            0,
+            "The vault seals",
+        )
+        await asyncio.sleep(0)
+        assert timer_effects.edits
+        _channel_id, _message_id, replacement = timer_effects.edits[-1]
+        assert _channel_id == "chan-1"
+        assert _message_id == "msg-1"
+        assert replacement == "⚠️ *Timer expired - The vault seals*"
+
+    asyncio.run(run_test())
+
+
+def test_channel_scoped_rewind_removes_timed_event_turns(
+    uow_factory,
+    session_factory,
+    seed_campaign_and_actor,
+):
+    class SequenceStubLLM:
+        def __init__(self, outputs):
+            self.outputs = list(outputs)
+
+        async def complete_turn(self, context, **kwargs):
+            if self.outputs:
+                return self.outputs.pop(0)
+            return LLMTurnOutput(narration="fallback")
+
+    async def run_test():
+        llm = SequenceStubLLM(
+            [
+                LLMTurnOutput(
+                    narration="You wait by the sealed vault door.",
+                    timer_instruction=TimerInstruction(
+                        delay_seconds=60,
+                        event_text="The vault seals shut.",
+                        interruptible=True,
+                    ),
+                ),
+                LLMTurnOutput(narration="The vault slams fully shut."),
