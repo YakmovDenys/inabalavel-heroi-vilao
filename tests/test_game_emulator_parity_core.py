@@ -7498,3 +7498,232 @@ def test_channel_scoped_rewind_removes_timed_event_turns(
                     ),
                 ),
                 LLMTurnOutput(narration="The vault slams fully shut."),
+            ]
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+        campaign_id = seed_campaign_and_actor["campaign_id"]
+        actor_id = seed_campaign_and_actor["actor_id"]
+        compat.get_or_create_player(campaign_id, actor_id)
+        session_row = compat.get_or_create_session(
+            campaign_id=campaign_id,
+            surface="discord",
+            surface_key="discord:test:main",
+            surface_channel_id="chan-1",
+        )
+
+        narration = await compat.play_action(
+            campaign_id=campaign_id,
+            actor_id=actor_id,
+            action="wait",
+            session_id=session_row.id,
+        )
+        assert narration is not None
+
+        with session_factory() as session:
+            target_turn = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == campaign_id)
+                .filter(Turn.kind == "narrator")
+                .order_by(Turn.id.asc())
+                .first()
+            )
+            assert target_turn is not None
+            target_turn.external_message_id = "msg-1"
+            session.commit()
+
+        compat._schedule_timer(
+            campaign_id=campaign_id,
+            channel_id="chan-1",
+            delay_seconds=0,
+            event_description="The vault seals shut.",
+            interruptible=True,
+            interrupt_actor_id=actor_id,
+        )
+        pending = compat._pending_timers.get(campaign_id)
+        assert pending is not None
+        assert pending.get("session_id") == session_row.id
+
+        await compat._execute_timed_event(
+            campaign_id,
+            "chan-1",
+            "The vault seals shut.",
+            preferred_actor_id=actor_id,
+            session_id=session_row.id,
+        )
+
+        with session_factory() as session:
+            timed_turn = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == campaign_id)
+                .filter(Turn.kind == "narrator")
+                .order_by(Turn.id.desc())
+                .first()
+            )
+            assert timed_turn is not None
+            assert timed_turn.id != target_turn.id
+            assert timed_turn.session_id == session_row.id
+            timed_meta = json.loads(timed_turn.meta_json or "{}")
+            assert timed_meta.get("system_event") == "timed"
+
+        result = compat.execute_rewind(
+            campaign_id,
+            "msg-1",
+            channel_id="chan-1",
+        )
+        assert result is not None
+        rewind_turn_id, deleted_count = result
+        assert rewind_turn_id == target_turn.id
+        assert deleted_count >= 1
+
+        with session_factory() as session:
+            remaining_turns = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == campaign_id)
+                .order_by(Turn.id.asc())
+                .all()
+            )
+            assert all(row.id <= target_turn.id for row in remaining_turns)
+
+    asyncio.run(run_test())
+
+
+def test_interruptible_timer_can_still_be_averted_during_fire_grace_window(
+    uow_factory,
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        timer_effects = StubTimerEffects()
+        llm = StubLLM(LLMTurnOutput(narration="ok"))
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(
+            game_engine=engine,
+            session_factory=session_factory,
+            timer_effects_port=timer_effects,
+        )
+        compat.TIMER_INTERRUPT_GRACE_SECONDS = 0.05
+
+        executed = False
+
+        async def _should_not_execute(*args, **kwargs):
+            nonlocal executed
+            executed = True
+            return None
+
+        compat._execute_timed_event = _should_not_execute  # type: ignore[attr-defined]
+        sleeper = asyncio.create_task(
+            compat._timer_task(
+                seed_campaign_and_actor["campaign_id"],
+                "chan-1",
+                0,
+                "The vault seals",
+            )
+        )
+        compat._pending_timers[seed_campaign_and_actor["campaign_id"]] = {
+            "task": sleeper,
+            "channel_id": "chan-1",
+            "message_id": "msg-1",
+            "event": "The vault seals",
+            "delay": 0,
+            "interruptible": True,
+            "interrupt_action": "You dive through before it closes.",
+        }
+
+        await asyncio.sleep(0.01)
+        cancelled = compat.cancel_pending_timer(seed_campaign_and_actor["campaign_id"])
+        await asyncio.sleep(0.08)
+
+        assert cancelled is not None
+        assert executed is False
+        assert seed_campaign_and_actor["campaign_id"] not in compat._pending_timers
+        assert timer_effects.edits
+        _channel_id, _message_id, replacement = timer_effects.edits[-1]
+        assert _channel_id == "chan-1"
+        assert _message_id == "msg-1"
+        assert "Timer interrupted/averted" in replacement
+
+    asyncio.run(run_test())
+
+
+def test_play_action_busy_returns_timed_event_notice_instead_of_none(
+    uow_factory,
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        llm = StubLLM(LLMTurnOutput(narration="unused"))
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(
+            game_engine=engine,
+            session_factory=session_factory,
+        )
+
+        async def _busy_resolve_turn(*args, **kwargs):
+            return ResolveTurnResult(status="busy", conflict_reason="turn_inflight")
+
+        engine.resolve_turn = _busy_resolve_turn  # type: ignore[method-assign]
+        compat._set_timed_event_inflight(
+            seed_campaign_and_actor["campaign_id"],
+            seed_campaign_and_actor["actor_id"],
+            "The vault seals",
+        )
+        try:
+            narration = await compat.play_action(
+                campaign_id=seed_campaign_and_actor["campaign_id"],
+                actor_id=seed_campaign_and_actor["actor_id"],
+                action="run for the door",
+            )
+        finally:
+            compat._clear_timed_event_inflight(
+                seed_campaign_and_actor["campaign_id"],
+                seed_campaign_and_actor["actor_id"],
+            )
+
+        assert narration is not None
+        assert "Timed event in progress" in narration
+        assert "The vault seals" in narration
+
+    asyncio.run(run_test())
+
+
+def test_timed_events_speed_multiplier_scales_timer_delay_and_rendered_line(
+    uow_factory,
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="The lights dim ominously.",
+                timer_instruction=TimerInstruction(delay_seconds=120, event_text="The vault seals"),
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+        session_row = compat.get_or_create_session(
+            campaign_id=campaign.id,
+            surface="discord_channel",
+            surface_key="discord:default:chan-speed",
+            surface_channel_id="chan-speed",
+        )
+        assert compat.set_timed_events_speed_multiplier(campaign, 2.0) is True
+        assert compat.get_timed_events_speed_multiplier(campaign) == 2.0
+
+        narration = await compat.play_action(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            action="wait",
+            session_id=session_row.id,
+        )
+        assert narration is not None
+        pending = compat._pending_timers.get(campaign.id)
+        assert pending is not None
+        # 120s / 2.0 speed = 60s, then realtime compression would be 12s,
+        # but the runtime floor keeps it readable.
+        assert int(pending.get("delay", 0)) == 90
+
+        with session_factory() as session:
