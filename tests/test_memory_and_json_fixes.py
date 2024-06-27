@@ -1,0 +1,75 @@
+"""Tests for fixes applied during the DTM→TGE migration.
+
+Covers:
+- JSON repair pipeline in _parse_json_lenient
+- Memory search result deduplication across queries
+- Source material campaign_id translation
+- Embedding/keyword pool separation in memory search
+- Memory tool text truncation limits
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import tempfile
+import threading
+from typing import Any, Dict, List, Optional, Tuple
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+
+class TestTtsEmotiveMarkers:
+    def test_prompt_uses_bracket_emotive_contract(self):
+        from text_game_engine.game_emulator import GameEmulator
+
+        prompt = GameEmulator.WRITING_CRAFT_PROMPT
+
+        assert "[emotive:text]" in prompt
+        assert "[emotive:quiet]You don't leave." in prompt
+        assert "Available tags: <giggle>" not in prompt
+
+    def test_prompt_tells_npcs_to_soften_with_familiarity(self):
+        from text_game_engine.game_emulator import GameEmulator
+
+        prompt = GameEmulator.WRITING_CRAFT_PROMPT
+
+        assert "Familiarity modulates warmth" in prompt
+        assert "softer knee-jerk defenses" in prompt
+        assert "Do not reset them to first-meeting guardedness" in prompt
+
+    def test_recent_turn_context_strips_legacy_and_bracket_emotives(self):
+        from text_game_engine.game_emulator import GameEmulator
+
+        raw = "\n".join(
+            [
+                json.dumps(
+                    {
+                        "kind": "beat",
+                        "text": '"[emotive:quiet giggle]fine," she says. </quiet>',
+                    }
+                ),
+                'plain <sigh>fallback line</sigh> and "[emotive:whisper]still here."',
+            ]
+        )
+
+        cleaned = GameEmulator._strip_emotives_from_recent_turn_jsonl(raw)
+
+        assert "[emotive:" not in cleaned
+        assert "<sigh>" not in cleaned
+        assert "</quiet>" not in cleaned
+        assert "</sigh>" not in cleaned
+        first_line, second_line = cleaned.splitlines()
+        assert json.loads(first_line)["text"] == '"fine," she says.'
+        assert second_line == 'plain fallback line and "still here."'
+
+    def test_prose_sanitizer_strips_invalid_tts_closing_tags_inside_dialogue(self):
+        from text_game_engine.core.prose_sanitizer import sanitize_prose
+
+        cleaned = sanitize_prose('"[emotive:quiet]Stay here.</quiet>" She waits.</sigh>')
+
+        assert cleaned == '"[emotive:quiet]Stay here." She waits.'
+
+    def test_prose_sanitizer_quotes_leading_standalone_emotive_dialogue(self):
+        from text_game_engine.core.prose_sanitizer import sanitize_prose
