@@ -73,3 +73,26 @@ class TestTtsEmotiveMarkers:
 
     def test_prose_sanitizer_quotes_leading_standalone_emotive_dialogue(self):
         from text_game_engine.core.prose_sanitizer import sanitize_prose
+
+        cleaned = sanitize_prose('[emotive:quiet]Yeah. Right there."')
+
+        assert cleaned == '"[emotive:quiet]Yeah. Right there."'
+
+    def test_prose_sanitizer_quotes_inline_standalone_emotive_dialogue(self):
+        from text_game_engine.core.prose_sanitizer import sanitize_prose
+
+        cleaned = sanitize_prose(
+            "Sarah's hand finds his jaw. [emotive:rough murmur]You're going to be the death of me.\" "
+            "Her head tips back."
+        )
+
+        assert (
+            cleaned
+            == "Sarah's hand finds his jaw. \"[emotive:rough murmur]You're going to be the death of me.\" "
+            "Her head tips back."
+        )
+
+    def test_prose_sanitizer_quotes_multiple_inline_emotive_dialogue_markers(self):
+        from text_game_engine.core.prose_sanitizer import sanitize_prose
+
+        cleaned = sanitize_prose(
