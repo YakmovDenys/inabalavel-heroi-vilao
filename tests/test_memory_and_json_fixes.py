@@ -118,3 +118,26 @@ class TestTtsEmotiveMarkers:
             "She says it the way she'd read a label."
         )
 
+    def test_prose_sanitizer_moves_spaced_emotive_before_opening_quote_inside_dialogue(self):
+        from text_game_engine.core.prose_sanitizer import sanitize_prose
+
+        cleaned = sanitize_prose(
+            "She folds the towel. [emotive:steadier] \"Twenty-two minutes.\""
+        )
+
+        assert cleaned == 'She folds the towel. "[emotive:steadier]Twenty-two minutes."'
+
+    def test_prose_sanitizer_keeps_already_quoted_emotive_dialogue(self):
+        from text_game_engine.core.prose_sanitizer import sanitize_prose
+
+        cleaned = sanitize_prose('She says "[emotive:quiet]Stay here." Then waits.')
+
+        assert cleaned == 'She says "[emotive:quiet]Stay here." Then waits.'
+
+
+# ---------------------------------------------------------------------------
+# JSON repair pipeline
+# ---------------------------------------------------------------------------
+
+class TestParseJsonLenient:
+    """_parse_json_lenient should apply _repair_json_lenient_text before giving up."""
