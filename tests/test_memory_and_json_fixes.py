@@ -164,3 +164,26 @@ class TestParseJsonLenient:
         # Repair may double-quote the string value; key point is it parses.
         assert isinstance(result, dict)
         assert "narration" in result
+        assert result.get("xp") == 1
+
+    def test_unquoted_string_value_repaired(self, emulator):
+        text = '{"narration": The world is quiet here.}'
+        result = emulator._parse_json_lenient(text)
+        assert isinstance(result, dict)
+        assert "narration" in result
+
+    def test_unquoted_string_value_at_eof_repaired(self, emulator):
+        text = '{"scene_output":{"beats":[{"text":His'
+        result = emulator._parse_json_lenient(text)
+        assert result["scene_output"]["beats"][0]["text"] == "His"
+
+    def test_python_dict_coercion(self, emulator):
+        result = emulator._parse_json_lenient("{'narration': 'hello', 'xp': 5}")
+        assert result == {"narration": "hello", "xp": 5}
+
+    def test_jsonl_merge(self, emulator):
+        text = '{"narration": "a"}\n{"xp": 5}'
+        result = emulator._parse_json_lenient(text)
+        assert result.get("narration") == "a"
+        assert result.get("xp") == 5
+
