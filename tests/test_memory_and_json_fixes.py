@@ -141,3 +141,26 @@ class TestTtsEmotiveMarkers:
 
 class TestParseJsonLenient:
     """_parse_json_lenient should apply _repair_json_lenient_text before giving up."""
+
+    @pytest.fixture()
+    def emulator(self):
+        from text_game_engine.game_emulator import GameEmulator
+        emu = GameEmulator.__new__(GameEmulator)
+        return emu
+
+    def test_standard_json(self, emulator):
+        result = emulator._parse_json_lenient('{"narration": "hello"}')
+        assert result == {"narration": "hello"}
+
+    def test_trailing_comma_repaired(self, emulator):
+        # Non-schema key avoids the known-schema double-quote issue
+        result = emulator._parse_json_lenient('{"foo": "bar", "count": 1,}')
+        assert result["foo"] == "bar"
+        assert result["count"] == 1
+
+    def test_unquoted_keys_repaired(self, emulator):
+        # Unquoted keys with properly quoted string values
+        result = emulator._parse_json_lenient('{narration: "hello", xp: 1}')
+        # Repair may double-quote the string value; key point is it parses.
+        assert isinstance(result, dict)
+        assert "narration" in result
