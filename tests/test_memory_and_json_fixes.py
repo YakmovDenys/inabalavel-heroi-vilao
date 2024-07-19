@@ -187,3 +187,26 @@ class TestParseJsonLenient:
         assert result.get("narration") == "a"
         assert result.get("xp") == 5
 
+    def test_non_json_raises(self, emulator):
+        with pytest.raises(json.JSONDecodeError):
+            emulator._parse_json_lenient("This is just prose with no JSON at all.")
+
+    def test_repair_applied_before_coercion(self, emulator):
+        """Trailing comma + numeric value should be repaired."""
+        text = '{"foo": "bar", "count": 5,}'
+        result = emulator._parse_json_lenient(text)
+        assert result.get("foo") == "bar"
+        assert result.get("count") == 5
+
+
+class TestExtractJson:
+    @pytest.fixture()
+    def emulator(self):
+        from text_game_engine.game_emulator import GameEmulator
+        emu = GameEmulator.__new__(GameEmulator)
+        return emu
+
+    def test_strips_code_fences(self, emulator):
+        text = '```json\n{"narration": "hello"}\n```'
+        result = emulator._extract_json(text)
+        assert result is not None
