@@ -210,3 +210,26 @@ class TestExtractJson:
         text = '```json\n{"narration": "hello"}\n```'
         result = emulator._extract_json(text)
         assert result is not None
+        parsed = json.loads(result)
+        assert parsed["narration"] == "hello"
+
+    def test_finds_json_in_prose(self, emulator):
+        text = 'Here is the response:\n{"narration": "hello"}\nDone.'
+        result = emulator._extract_json(text)
+        assert result is not None
+        parsed = json.loads(result)
+        assert parsed["narration"] == "hello"
+
+    def test_returns_none_for_no_json(self, emulator):
+        assert emulator._extract_json("No JSON here") is None
+
+
+class TestCleanResponse:
+    @pytest.fixture()
+    def emulator(self):
+        from text_game_engine.game_emulator import GameEmulator
+        emu = GameEmulator.__new__(GameEmulator)
+        return emu
+
+    def test_truncated_object_repaired(self, emulator):
+        text = '{"narration": "hello", "xp_awarded": 1'
