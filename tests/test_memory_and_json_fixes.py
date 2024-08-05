@@ -255,3 +255,26 @@ class TestCleanResponse:
 
 # ---------------------------------------------------------------------------
 # Source material campaign_id translation
+# ---------------------------------------------------------------------------
+
+class TestSourceMaterialConfigure:
+    """SourceMaterialMemory.configure() should redirect DB path and translate IDs."""
+
+    def test_resolve_campaign_id_no_translator(self):
+        from text_game_engine.core.source_material_memory import SourceMaterialMemory
+        # Without translator, returns str as-is
+        result = SourceMaterialMemory._resolve_campaign_id("some-uuid-string")
+        assert result == "some-uuid-string"
+
+    def test_resolve_campaign_id_with_translator(self):
+        from text_game_engine.core import source_material_memory as sm_mod
+        from text_game_engine.core.source_material_memory import SourceMaterialMemory
+
+        old_translator = sm_mod._CAMPAIGN_ID_TRANSLATOR
+        try:
+            sm_mod._CAMPAIGN_ID_TRANSLATOR = lambda cid: 42 if cid == "my-uuid" else cid
+            result = SourceMaterialMemory._resolve_campaign_id("my-uuid")
+            assert result == "42"  # str() wraps the integer
+        finally:
+            sm_mod._CAMPAIGN_ID_TRANSLATOR = old_translator
+
