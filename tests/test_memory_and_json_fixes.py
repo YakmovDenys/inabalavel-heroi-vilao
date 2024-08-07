@@ -278,3 +278,26 @@ class TestSourceMaterialConfigure:
         finally:
             sm_mod._CAMPAIGN_ID_TRANSLATOR = old_translator
 
+    def test_resolve_campaign_id_translator_exception_falls_back(self):
+        from text_game_engine.core import source_material_memory as sm_mod
+        from text_game_engine.core.source_material_memory import SourceMaterialMemory
+
+        old_translator = sm_mod._CAMPAIGN_ID_TRANSLATOR
+        try:
+            sm_mod._CAMPAIGN_ID_TRANSLATOR = lambda cid: 1 / 0  # always raises
+            result = SourceMaterialMemory._resolve_campaign_id("fallback-id")
+            assert result == "fallback-id"  # falls back to raw string
+        finally:
+            sm_mod._CAMPAIGN_ID_TRANSLATOR = old_translator
+
+    def test_configure_sets_db_path_override(self):
+        from text_game_engine.core import source_material_memory as sm_mod
+        from text_game_engine.core.source_material_memory import SourceMaterialMemory
+
+        old_override = sm_mod._DB_PATH_OVERRIDE
+        try:
+            SourceMaterialMemory.configure(db_path="/tmp/test_embeddings.db")
+            assert sm_mod._DB_PATH_OVERRIDE == "/tmp/test_embeddings.db"
+        finally:
+            sm_mod._DB_PATH_OVERRIDE = old_override
+            # Reset thread-local connections
