@@ -347,3 +347,26 @@ class TestSourceMaterialConfigure:
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (80, "lore-book", "Lore Book", 1, "Tommy runs the booth.", fake_embed, "snowflake"),
             )
+            conn.commit()
+            conn.close()
+
+            # Configure with translator that maps UUID → integer
+            SourceMaterialMemory.configure(
+                db_path=db_path,
+                campaign_id_translator=lambda cid: 80 if cid == "my-campaign-uuid" else cid,
+            )
+            # Reset connection cache so it picks up new DB
+            SourceMaterialMemory._conn_local = threading.local()
+
+            docs = SourceMaterialMemory.list_source_material_documents("my-campaign-uuid")
+            assert len(docs) == 1
+            assert docs[0]["document_key"] == "lore-book"
+            assert docs[0]["chunk_count"] == 1
+        finally:
+            sm_mod._DB_PATH_OVERRIDE = old_override
+            sm_mod._CAMPAIGN_ID_TRANSLATOR = old_translator
+            SourceMaterialMemory._conn_local = threading.local()
+
+
+# ---------------------------------------------------------------------------
+# Memory search deduplication
