@@ -324,3 +324,26 @@ class TestSourceMaterialConfigure:
                     document_key TEXT NOT NULL,
                     document_label TEXT NOT NULL,
                     chunk_index INTEGER NOT NULL,
+                    chunk_text TEXT NOT NULL,
+                    embedding BLOB NOT NULL,
+                    embed_source TEXT NOT NULL DEFAULT 'minilm',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS source_material_digests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    campaign_id TEXT NOT NULL,
+                    document_key TEXT NOT NULL,
+                    digest_text TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            # Insert with integer campaign_id (as GameMemory does)
+            fake_embed = b"\x00" * (384 * 4)
+            conn.execute(
+                "INSERT INTO source_material_chunks "
+                "(campaign_id, document_key, document_label, chunk_index, chunk_text, embedding, embed_source) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (80, "lore-book", "Lore Book", 1, "Tommy runs the booth.", fake_embed, "snowflake"),
+            )
