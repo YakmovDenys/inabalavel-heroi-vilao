@@ -301,3 +301,26 @@ class TestSourceMaterialConfigure:
         finally:
             sm_mod._DB_PATH_OVERRIDE = old_override
             # Reset thread-local connections
+            SourceMaterialMemory._conn_local = threading.local()
+
+    def test_list_documents_uses_translated_campaign_id(self):
+        """Integration test: list_source_material_documents passes translated ID to SQL."""
+        from text_game_engine.core import source_material_memory as sm_mod
+        from text_game_engine.core.source_material_memory import SourceMaterialMemory
+
+        old_override = sm_mod._DB_PATH_OVERRIDE
+        old_translator = sm_mod._CAMPAIGN_ID_TRANSLATOR
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
+                db_path = f.name
+
+            # Set up a fresh DB with integer campaign_id
+            conn = sqlite3.connect(db_path)
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS source_material_chunks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    campaign_id TEXT NOT NULL,
+                    document_key TEXT NOT NULL,
+                    document_label TEXT NOT NULL,
+                    chunk_index INTEGER NOT NULL,
