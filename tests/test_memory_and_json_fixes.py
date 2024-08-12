@@ -370,3 +370,25 @@ class TestSourceMaterialConfigure:
 
 # ---------------------------------------------------------------------------
 # Memory search deduplication
+# ---------------------------------------------------------------------------
+
+class TestMemorySearchDedup:
+    """Curated memory hits should be deduplicated across queries."""
+
+    def test_curated_dedup_by_term_and_text(self):
+        """Same (term, text) from different queries should appear only once."""
+        seen: set[tuple[str, str]] = set()
+        curated_hits: list[tuple[str, str, float]] = []
+
+        # Simulate 3 queries returning the same curated memory
+        raw_results = [
+            ("char:alice", "Alice is a spy.", 0.9),
+            ("char:alice", "Alice is a spy.", 0.7),
+            ("char:alice", "Alice is a spy.", 0.5),
+            ("char:bob", "Bob is a baker.", 0.8),
+        ]
+        for hit in raw_results:
+            dedup_key = (str(hit[0] or "").strip(), str(hit[1] or "").strip())
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
