@@ -415,3 +415,26 @@ class TestMemorySearchDedup:
             curated_hits.append(hit)
 
         assert len(curated_hits) == 1
+        assert curated_hits[0][2] == 0.95
+
+
+# ---------------------------------------------------------------------------
+# Embedding vs keyword pool separation
+# ---------------------------------------------------------------------------
+
+class TestEmbeddingKeywordPools:
+    """Embedding-only hits should surface even when keyword hits fill the top-5."""
+
+    def test_keyword_and_embedding_pools_both_represented(self):
+        """Simulates the pool-separation logic from _tool_memory_search."""
+        # 6 keyword hits with score 1.0
+        narrator_hits: dict[int, dict[str, Any]] = {}
+        for tid in range(100, 106):
+            narrator_hits[tid] = {
+                "turn_id": tid,
+                "score": 1.0,
+                "content": f"keyword hit {tid}",
+                "visibility_scope": "public",
+                "actor_player_slug": "",
+                "location_key": "",
+            }
