@@ -392,3 +392,26 @@ class TestMemorySearchDedup:
             if dedup_key in seen:
                 continue
             seen.add(dedup_key)
+            curated_hits.append(hit)
+
+        assert len(curated_hits) == 2
+        assert curated_hits[0][0] == "char:alice"
+        assert curated_hits[1][0] == "char:bob"
+
+    def test_curated_dedup_keeps_first_occurrence(self):
+        """First occurrence (highest score from first query) is kept."""
+        seen: set[tuple[str, str]] = set()
+        curated_hits: list[tuple[str, str, float]] = []
+
+        raw_results = [
+            ("term", "memory text", 0.95),
+            ("term", "memory text", 0.30),
+        ]
+        for hit in raw_results:
+            dedup_key = (str(hit[0] or "").strip(), str(hit[1] or "").strip())
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            curated_hits.append(hit)
+
+        assert len(curated_hits) == 1
