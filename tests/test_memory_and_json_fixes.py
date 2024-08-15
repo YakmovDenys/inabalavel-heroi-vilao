@@ -438,3 +438,26 @@ class TestEmbeddingKeywordPools:
                 "actor_player_slug": "",
                 "location_key": "",
             }
+
+        # 4 embedding-only hits with lower scores
+        embed_only_hits: dict[int, dict[str, Any]] = {}
+        for i, tid in enumerate([200, 201, 202, 203]):
+            embed_only_hits[tid] = {
+                "turn_id": tid,
+                "score": 0.8 - i * 0.1,
+                "content": f"embedding hit {tid}",
+                "visibility_scope": "public",
+                "actor_player_slug": "",
+                "location_key": "",
+            }
+
+        # Apply the pool logic
+        ordered_keyword = sorted(
+            narrator_hits.values(),
+            key=lambda row: (float(row.get("score", 0.0)), int(row.get("turn_id", 0))),
+            reverse=True,
+        )[:5]
+        keyword_ids = {int(r.get("turn_id", 0)) for r in ordered_keyword}
+        ordered_embed_only = sorted(
+            (v for v in embed_only_hits.values() if int(v.get("turn_id", 0)) not in keyword_ids),
+            key=lambda row: (float(row.get("score", 0.0)), int(row.get("turn_id", 0))),
