@@ -484,3 +484,26 @@ class TestEmbeddingKeywordPools:
         }
         embed_only_hits: dict[int, dict[str, Any]] = {}
 
+        # Simulate: embedding search also finds turn 100
+        tid = 100
+        if tid in narrator_hits:
+            # Boost score if embedding is higher (it isn't here)
+            pass
+        else:
+            embed_only_hits[tid] = {"turn_id": tid, "score": 0.7, "content": "shared hit"}
+
+        ordered_keyword = sorted(
+            narrator_hits.values(),
+            key=lambda row: (float(row.get("score", 0.0)), int(row.get("turn_id", 0))),
+            reverse=True,
+        )[:5]
+        keyword_ids = {int(r.get("turn_id", 0)) for r in ordered_keyword}
+        ordered_embed_only = sorted(
+            (v for v in embed_only_hits.values() if int(v.get("turn_id", 0)) not in keyword_ids),
+            key=lambda row: (float(row.get("score", 0.0)), int(row.get("turn_id", 0))),
+            reverse=True,
+        )[:3]
+        ordered_narrator = ordered_keyword + ordered_embed_only
+
+        assert len(ordered_narrator) == 1
+        assert ordered_narrator[0]["turn_id"] == 100
