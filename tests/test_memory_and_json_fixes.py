@@ -552,3 +552,26 @@ class TestMemoryToolHistoryPruning:
 
         pruned = ToolAwareGameLLM._pruned_memory_tool_text(
             "memory_search",
+            raw,
+            {12},
+        )
+
+        assert '"kind":"memory_context_retained"' in pruned
+        assert '"turn_id":12' in pruned
+        assert '"turn_id":13' not in pruned
+        assert "manual memory" not in pruned
+
+
+class TestPlainTextSearchIntentRecovery:
+    def test_plaintext_search_intent_infers_memory_search_payload(self):
+        from text_game_engine.tool_aware_llm import ToolAwareGameLLM
+
+        payload = ToolAwareGameLLM._plaintext_search_intent_to_payload(
+            "I need to find more context about Tits McGee - her actual appearance, "
+            "behavior, and where she is in the bar right now. Let me search for that."
+        )
+
+        assert payload == {
+            "tool_call": "memory_search",
+            "queries": [
+                "Tits McGee - her actual appearance, behavior, and where she is in the bar right now"
