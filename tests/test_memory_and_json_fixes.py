@@ -461,3 +461,26 @@ class TestEmbeddingKeywordPools:
         ordered_embed_only = sorted(
             (v for v in embed_only_hits.values() if int(v.get("turn_id", 0)) not in keyword_ids),
             key=lambda row: (float(row.get("score", 0.0)), int(row.get("turn_id", 0))),
+            reverse=True,
+        )[:3]
+        ordered_narrator = ordered_keyword + ordered_embed_only
+
+        assert len(ordered_keyword) == 5
+        assert len(ordered_embed_only) == 3
+        assert len(ordered_narrator) == 8
+
+        # All keyword hits are from narrator_hits
+        for r in ordered_keyword:
+            assert r["turn_id"] in narrator_hits
+
+        # All embed-only hits are from embed_only_hits
+        for r in ordered_embed_only:
+            assert r["turn_id"] in embed_only_hits
+
+    def test_embedding_hit_already_in_keyword_not_duplicated(self):
+        """If a turn is found by both keyword and embedding, it shouldn't appear twice."""
+        narrator_hits = {
+            100: {"turn_id": 100, "score": 1.0, "content": "shared hit"},
+        }
+        embed_only_hits: dict[int, dict[str, Any]] = {}
+
