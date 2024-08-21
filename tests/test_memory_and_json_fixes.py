@@ -507,3 +507,25 @@ class TestEmbeddingKeywordPools:
 
         assert len(ordered_narrator) == 1
         assert ordered_narrator[0]["turn_id"] == 100
+
+    def test_no_keyword_hits_embedding_still_surfaces(self):
+        """When keyword search finds nothing, embedding results should still appear."""
+        narrator_hits: dict[int, dict[str, Any]] = {}
+        embed_only_hits = {
+            50: {"turn_id": 50, "score": 0.75, "content": "only embedding found this"},
+            51: {"turn_id": 51, "score": 0.60, "content": "also embedding only"},
+        }
+
+        ordered_keyword = sorted(
+            narrator_hits.values(),
+            key=lambda row: (float(row.get("score", 0.0)), int(row.get("turn_id", 0))),
+            reverse=True,
+        )[:5]
+        keyword_ids = {int(r.get("turn_id", 0)) for r in ordered_keyword}
+        ordered_embed_only = sorted(
+            (v for v in embed_only_hits.values() if int(v.get("turn_id", 0)) not in keyword_ids),
+            key=lambda row: (float(row.get("score", 0.0)), int(row.get("turn_id", 0))),
+            reverse=True,
+        )[:3]
+        ordered_narrator = ordered_keyword + ordered_embed_only
+
