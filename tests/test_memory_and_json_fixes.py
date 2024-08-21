@@ -529,3 +529,26 @@ class TestEmbeddingKeywordPools:
         )[:3]
         ordered_narrator = ordered_keyword + ordered_embed_only
 
+        assert len(ordered_narrator) == 2
+        assert ordered_narrator[0]["turn_id"] == 50  # score 0.75 > 0.60
+
+
+# ---------------------------------------------------------------------------
+# Memory tool history pruning
+# ---------------------------------------------------------------------------
+
+
+class TestMemoryToolHistoryPruning:
+    def test_pruned_memory_tool_text_keeps_only_requested_turns(self):
+        from text_game_engine.tool_aware_llm import ToolAwareGameLLM
+
+        raw = (
+            "MEMORY_RECALL:\n"
+            '{"kind":"memory_query_result","queries":["alpha"],"category":"","hit_count":2}\n'
+            '{"kind":"memory_hit","memory_type":"turn","turn_id":12,"text":"keep me"}\n'
+            '{"kind":"memory_hit","memory_type":"turn","turn_id":13,"text":"drop me"}\n'
+            '{"kind":"memory_hit","memory_type":"manual","term":"alpha","text":"manual memory"}'
+        )
+
+        pruned = ToolAwareGameLLM._pruned_memory_tool_text(
+            "memory_search",
