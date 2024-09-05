@@ -575,3 +575,26 @@ class TestPlainTextSearchIntentRecovery:
             "tool_call": "memory_search",
             "queries": [
                 "Tits McGee - her actual appearance, behavior, and where she is in the bar right now"
+            ],
+        }
+
+    def test_parse_model_payload_recovers_plaintext_search_intent(self):
+        from text_game_engine.tool_aware_llm import ToolAwareGameLLM
+        from text_game_engine.game_emulator import GameEmulator
+
+        emulator = GameEmulator.__new__(GameEmulator)
+        llm = ToolAwareGameLLM.__new__(ToolAwareGameLLM)
+        llm._emulator = emulator
+        llm._game_log = lambda *args, **kwargs: None
+
+        payload = llm._parse_model_payload(
+            "I need to find more context about Tits McGee - her actual appearance, "
+            "behavior, and where she is in the bar right now. Let me search for that."
+        )
+
+        assert payload == {
+            "tool_call": "memory_search",
+            "queries": [
+                "Tits McGee - her actual appearance, behavior, and where she is in the bar right now"
+            ],
+        }
