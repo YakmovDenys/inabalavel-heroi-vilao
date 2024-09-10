@@ -644,3 +644,26 @@ class TestPlainTextSearchIntentRecovery:
         llm._emulator = emulator
         llm._game_log = lambda *args, **kwargs: None
 
+        payload = llm._parse_model_payload(
+            '{"reasoning":"brief","state_update":{},"scene_output":{"beats":[{"text":His'
+        )
+
+        assert payload is not None
+        assert payload["scene_output"]["beats"][0]["text"] == "His"
+
+
+class TestMemorySearchCategoryFiltering:
+    def test_source_category_returns_only_source_hits(self):
+        from text_game_engine.tool_aware_llm import ToolAwareGameLLM
+
+        class _FakeSession:
+            def query(self, *args, **kwargs):
+                raise AssertionError("source-only memory search should not query turn/player tables")
+
+        class _FakeSessionFactory:
+            def __call__(self):
+                return self
+
+            def __enter__(self):
+                return _FakeSession()
+
