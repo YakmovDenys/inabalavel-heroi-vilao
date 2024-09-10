@@ -621,3 +621,26 @@ class TestPlainTextSearchIntentRecovery:
         from text_game_engine.tool_aware_llm import ToolAwareGameLLM
         from text_game_engine.game_emulator import GameEmulator
 
+        emulator = GameEmulator.__new__(GameEmulator)
+        llm = ToolAwareGameLLM.__new__(ToolAwareGameLLM)
+        llm._emulator = emulator
+        llm._game_log = lambda *args, **kwargs: None
+
+        payload = llm._parse_model_payload(
+            '{"tool_call": "memory_search", "queries": ["query one", "query two", "query three"]}}'
+        )
+
+        assert payload == {
+            "tool_call": "memory_search",
+            "queries": ["query one", "query two", "query three"],
+        }
+
+    def test_parse_model_payload_recovers_truncated_unquoted_text_value(self):
+        from text_game_engine.tool_aware_llm import ToolAwareGameLLM
+        from text_game_engine.game_emulator import GameEmulator
+
+        emulator = GameEmulator.__new__(GameEmulator)
+        llm = ToolAwareGameLLM.__new__(ToolAwareGameLLM)
+        llm._emulator = emulator
+        llm._game_log = lambda *args, **kwargs: None
+
