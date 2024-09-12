@@ -27,3 +27,23 @@ class TestTicTacToe:
     def test_valid_move(self):
         state = self._new_game()
         valid, msg = MinigameEngine.player_move(state, "A1")
+        assert valid
+        assert state.board[0][0] == "X"
+
+    def test_invalid_position(self):
+        state = self._new_game()
+        valid, msg = MinigameEngine.player_move(state, "Z9")
+        assert not valid
+        assert "Invalid" in msg
+
+    def test_position_taken(self):
+        state = self._new_game()
+        MinigameEngine.player_move(state, "center")
+        # NPC will have moved somewhere too; try the same spot
+        valid, msg = MinigameEngine.player_move(state, "center")
+        assert not valid
+        assert "taken" in msg.lower()
+
+    def test_npc_auto_plays(self):
+        state = self._new_game()
+        MinigameEngine.player_move(state, "A1")
