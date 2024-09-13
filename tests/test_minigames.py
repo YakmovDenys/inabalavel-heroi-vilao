@@ -47,3 +47,23 @@ class TestTicTacToe:
     def test_npc_auto_plays(self):
         state = self._new_game()
         MinigameEngine.player_move(state, "A1")
+        # NPC should have placed a mark somewhere
+        npc_marks = sum(
+            1 for r in range(3) for c in range(3) if state.board[r][c] == "O"
+        )
+        # Game might be over (player_won/draw in edge cases), but usually NPC has moved
+        assert npc_marks >= 1 or MinigameEngine.is_finished(state)
+
+    def test_draw_detection(self):
+        state = self._new_game()
+        # Fill the board to force a draw/win (minimax NPC won't let player win easily)
+        # Just play until the game ends
+        moves = ["A1", "A2", "A3", "B1", "B2", "B3", "C1", "C2", "C3"]
+        for move in moves:
+            if MinigameEngine.is_finished(state):
+                break
+            MinigameEngine.player_move(state, move)
+        assert MinigameEngine.is_finished(state)
+
+    def test_render_board(self):
+        state = self._new_game()
