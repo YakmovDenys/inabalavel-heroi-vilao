@@ -67,3 +67,23 @@ class TestTicTacToe:
 
     def test_render_board(self):
         state = self._new_game()
+        rendered = MinigameEngine.render_board(state)
+        assert "A" in rendered
+        assert "B" in rendered
+        assert "C" in rendered
+
+    def test_is_game_move(self):
+        state = self._new_game()
+        assert MinigameEngine.is_game_move(state, "A1")
+        assert MinigameEngine.is_game_move(state, "center")
+        assert MinigameEngine.is_game_move(state, "5")
+        assert MinigameEngine.is_game_move(state, "top left")
+        assert not MinigameEngine.is_game_move(state, "look around")
+
+    def test_number_positions(self):
+        state = self._new_game()
+        valid, msg = MinigameEngine.player_move(state, "5")
+        assert valid
+        assert state.board[1][1] == "X"  # center
+
+
