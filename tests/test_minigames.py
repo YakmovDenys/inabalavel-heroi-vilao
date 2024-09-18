@@ -87,3 +87,23 @@ class TestTicTacToe:
         assert state.board[1][1] == "X"  # center
 
 
+class TestNim:
+    def _new_game(self) -> MinigameState:
+        challenge = MinigameChallenge(
+            game_type="nim",
+            opponent_slug="old-hermit",
+            stakes="passage through the cave",
+        )
+        return MinigameEngine.new_game(challenge)
+
+    def test_new_game_state(self):
+        state = self._new_game()
+        assert state.game_type == "nim"
+        assert state.board == [3, 5, 7]
+        assert state.status == "player_turn"
+
+    def test_valid_move(self):
+        state = self._new_game()
+        valid, msg = MinigameEngine.player_move(state, "take 2 from pile 1")
+        assert valid
+        assert state.board[0] == 1
