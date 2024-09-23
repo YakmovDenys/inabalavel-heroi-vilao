@@ -127,3 +127,23 @@ class TestNim:
     def test_play_to_completion(self):
         state = self._new_game()
         for _ in range(50):
+            if MinigameEngine.is_finished(state):
+                break
+            # Take 1 from first non-empty pile
+            for i, p in enumerate(state.board):
+                if p > 0:
+                    MinigameEngine.player_move(state, f"take 1 from pile {i+1}")
+                    break
+        assert MinigameEngine.is_finished(state)
+
+    def test_is_game_move(self):
+        state = self._new_game()
+        assert MinigameEngine.is_game_move(state, "take 2 from pile 1")
+        assert not MinigameEngine.is_game_move(state, "look around")
+
+    def test_render(self):
+        state = self._new_game()
+        rendered = MinigameEngine.render_board(state)
+        assert "Pile 1" in rendered
+        assert "Pile 2" in rendered
+        assert "Pile 3" in rendered
