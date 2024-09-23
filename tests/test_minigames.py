@@ -107,3 +107,23 @@ class TestNim:
         valid, msg = MinigameEngine.player_move(state, "take 2 from pile 1")
         assert valid
         assert state.board[0] == 1
+
+    def test_invalid_move_format(self):
+        state = self._new_game()
+        valid, msg = MinigameEngine.player_move(state, "remove three stones")
+        assert not valid
+
+    def test_take_too_many(self):
+        state = self._new_game()
+        valid, msg = MinigameEngine.player_move(state, "take 10 from pile 1")
+        assert not valid
+        assert "only has" in msg.lower()
+
+    def test_invalid_pile(self):
+        state = self._new_game()
+        valid, msg = MinigameEngine.player_move(state, "take 1 from pile 5")
+        assert not valid
+
+    def test_play_to_completion(self):
+        state = self._new_game()
+        for _ in range(50):
