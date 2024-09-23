@@ -147,3 +147,24 @@ class TestNim:
         assert "Pile 1" in rendered
         assert "Pile 2" in rendered
         assert "Pile 3" in rendered
+
+
+class TestDiceDuel:
+    def _new_game(self) -> MinigameState:
+        challenge = MinigameChallenge(
+            game_type="dice_duel",
+            opponent_slug="gambler",
+            stakes="10 gold",
+        )
+        return MinigameEngine.new_game(challenge)
+
+    def test_new_game_state(self):
+        state = self._new_game()
+        assert state.game_type == "dice_duel"
+        assert state.extra.get("best_of") == 3
+
+    def test_roll(self):
+        state = self._new_game()
+        valid, msg = MinigameEngine.player_move(state, "roll")
+        assert valid
+        assert "rolled" in msg.lower()
