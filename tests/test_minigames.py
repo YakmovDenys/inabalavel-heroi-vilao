@@ -188,3 +188,23 @@ class TestDiceDuel:
         assert MinigameEngine.is_game_move(state, "roll dice")
         assert not MinigameEngine.is_game_move(state, "fight")
 
+    def test_render(self):
+        state = self._new_game()
+        rendered = MinigameEngine.render_board(state)
+        assert "Dice Duel" in rendered
+
+
+class TestCoinFlip:
+    def _new_game(self) -> MinigameState:
+        challenge = MinigameChallenge(
+            game_type="coin_flip",
+            opponent_slug="fortune-teller",
+            stakes="a reading",
+        )
+        return MinigameEngine.new_game(challenge)
+
+    def test_new_game_state(self):
+        state = self._new_game()
+        assert state.game_type == "coin_flip"
+
+    def test_heads(self):
