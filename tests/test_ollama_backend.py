@@ -25,3 +25,23 @@ class RecordingOllamaBackend(OllamaBackend):
 
 class FakeStreamingResponse:
     def __init__(self, lines: list[bytes]):
+        self._lines = lines
+        self.closed = False
+
+    def __iter__(self):
+        return iter(self._lines)
+
+    def close(self):
+        self.closed = True
+
+
+def test_ollama_backend_builds_native_chat_payload_and_parses_response():
+    async def run_test():
+        backend = RecordingOllamaBackend(
+            {
+                "message": {"role": "assistant", "content": "Hello from Ollama"},
+                "done_reason": "stop",
+                "prompt_eval_count": 12,
+                "eval_count": 34,
+            },
+            model="llama3.1",
