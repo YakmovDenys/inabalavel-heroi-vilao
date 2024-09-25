@@ -208,3 +208,23 @@ class TestCoinFlip:
         assert state.game_type == "coin_flip"
 
     def test_heads(self):
+        state = self._new_game()
+        valid, msg = MinigameEngine.player_move(state, "heads")
+        assert valid
+        assert "coin" in msg.lower()
+
+    def test_tails(self):
+        state = self._new_game()
+        valid, msg = MinigameEngine.player_move(state, "tails")
+        assert valid
+
+    def test_invalid(self):
+        state = self._new_game()
+        valid, msg = MinigameEngine.player_move(state, "edge")
+        assert not valid
+
+    def test_is_game_move(self):
+        state = self._new_game()
+        assert MinigameEngine.is_game_move(state, "heads")
+        assert MinigameEngine.is_game_move(state, "tails")
+        assert not MinigameEngine.is_game_move(state, "run away")
