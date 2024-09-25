@@ -168,3 +168,23 @@ class TestDiceDuel:
         valid, msg = MinigameEngine.player_move(state, "roll")
         assert valid
         assert "rolled" in msg.lower()
+
+    def test_invalid_move(self):
+        state = self._new_game()
+        valid, msg = MinigameEngine.player_move(state, "attack")
+        assert not valid
+
+    def test_play_to_completion(self):
+        state = self._new_game()
+        for _ in range(20):
+            if MinigameEngine.is_finished(state):
+                break
+            MinigameEngine.player_move(state, "roll")
+        assert MinigameEngine.is_finished(state)
+
+    def test_is_game_move(self):
+        state = self._new_game()
+        assert MinigameEngine.is_game_move(state, "roll")
+        assert MinigameEngine.is_game_move(state, "roll dice")
+        assert not MinigameEngine.is_game_move(state, "fight")
+
