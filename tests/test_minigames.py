@@ -228,3 +228,23 @@ class TestCoinFlip:
         assert MinigameEngine.is_game_move(state, "heads")
         assert MinigameEngine.is_game_move(state, "tails")
         assert not MinigameEngine.is_game_move(state, "run away")
+
+    def test_completes(self):
+        state = self._new_game()
+        # Best of 1, so one call should finish
+        MinigameEngine.player_move(state, "heads")
+        assert MinigameEngine.is_finished(state)
+
+
+class TestMinigameQuit:
+    def test_forfeit(self):
+        challenge = MinigameChallenge(
+            game_type="tic_tac_toe",
+            opponent_slug="npc",
+            stakes="pride",
+        )
+        state = MinigameEngine.new_game(challenge)
+        assert MinigameEngine.is_game_move(state, "forfeit")
+        assert MinigameEngine.is_game_move(state, "quit game")
+        assert MinigameEngine.is_game_move(state, "resign")
+
