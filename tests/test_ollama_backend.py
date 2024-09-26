@@ -45,3 +45,23 @@ def test_ollama_backend_builds_native_chat_payload_and_parses_response():
                 "eval_count": 34,
             },
             model="llama3.1",
+            keep_alive="15m",
+            options={"top_k": 20},
+        )
+        result = await backend.complete(
+            CompletionRequest(
+                messages=[
+                    ChatMessage(role="system", content="You are concise."),
+                    ChatMessage(role="user", content="Say hello."),
+                ],
+                temperature=0.25,
+                max_tokens=256,
+                stop=["STOP"],
+            )
+        )
+        assert result.text == "Hello from Ollama"
+        assert result.finish_reason == "stop"
+        assert result.usage == {
+            "prompt_tokens": 12,
+            "completion_tokens": 34,
+            "total_tokens": 46,
