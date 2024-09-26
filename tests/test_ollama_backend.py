@@ -106,3 +106,23 @@ def test_ollama_backend_json_mode_and_provider_options_override_defaults():
         )
         assert result.text == "{\"ok\":true}"
         _, payload = backend.calls[0]
+        assert payload["format"] == "json"
+        assert payload["think"] is False
+        assert payload["keep_alive"] == "1h"
+        assert payload["options"]["seed"] == 7
+        assert payload["options"]["temperature"] == 0.1
+        assert payload["options"]["num_ctx"] == 32768
+        assert payload["options"]["num_predict"] == 128
+
+    asyncio.run(run_test())
+
+
+def test_ollama_backend_sends_think_true_and_expands_token_budget():
+    async def run_test():
+        backend = RecordingOllamaBackend(
+            {"message": {"role": "assistant", "content": "with thinking"}},
+            model="qwen3",
+            think=True,
+        )
+        result = await backend.complete(
+            CompletionRequest(
