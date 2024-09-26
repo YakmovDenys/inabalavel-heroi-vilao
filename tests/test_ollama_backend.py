@@ -65,3 +65,24 @@ def test_ollama_backend_builds_native_chat_payload_and_parses_response():
             "prompt_tokens": 12,
             "completion_tokens": 34,
             "total_tokens": 46,
+        }
+        assert backend.calls
+        path, payload = backend.calls[0]
+        assert path == "/api/chat"
+        assert payload["model"] == "llama3.1"
+        assert payload["stream"] is True
+        assert payload["think"] is False
+        assert payload["keep_alive"] == "15m"
+        assert payload["messages"] == [
+            {"role": "system", "content": "You are concise."},
+            {"role": "user", "content": "Say hello."},
+        ]
+        assert payload["options"]["temperature"] == 0.25
+        assert payload["options"]["num_predict"] == 256
+        assert payload["options"]["stop"] == ["STOP"]
+        assert payload["options"]["top_k"] == 20
+
+    asyncio.run(run_test())
+
+
+def test_ollama_backend_json_mode_and_provider_options_override_defaults():
