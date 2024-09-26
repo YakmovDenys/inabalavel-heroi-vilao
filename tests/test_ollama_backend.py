@@ -126,3 +126,23 @@ def test_ollama_backend_sends_think_true_and_expands_token_budget():
         )
         result = await backend.complete(
             CompletionRequest(
+                messages=[ChatMessage(role="user", content="Think this through.")],
+                max_tokens=128,
+            )
+        )
+        assert result.text == "with thinking"
+        _, payload = backend.calls[0]
+        assert payload["think"] is True
+        assert payload["options"]["num_predict"] == backend._THINKING_NUM_PREDICT_FLOOR
+
+    asyncio.run(run_test())
+
+
+def test_ollama_backend_allows_provider_options_think_override():
+    async def run_test():
+        backend = RecordingOllamaBackend(
+            {"message": {"role": "assistant", "content": "low effort"}},
+            model="gpt-oss",
+        )
+        await backend.complete(
+            CompletionRequest(
