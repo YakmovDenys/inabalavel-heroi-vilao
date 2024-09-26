@@ -86,3 +86,23 @@ def test_ollama_backend_builds_native_chat_payload_and_parses_response():
 
 
 def test_ollama_backend_json_mode_and_provider_options_override_defaults():
+    async def run_test():
+        backend = RecordingOllamaBackend(
+            {"response": "{\"ok\":true}"},
+            model="qwen2.5",
+            keep_alive="10m",
+            options={"seed": 7},
+        )
+        result = await backend.complete(
+            CompletionRequest(
+                messages=[ChatMessage(role="user", content="Return JSON.")],
+                max_tokens=128,
+                json_mode=True,
+                provider_options={
+                    "keep_alive": "1h",
+                    "options": {"temperature": 0.1, "num_ctx": 32768},
+                },
+            )
+        )
+        assert result.text == "{\"ok\":true}"
+        _, payload = backend.calls[0]
