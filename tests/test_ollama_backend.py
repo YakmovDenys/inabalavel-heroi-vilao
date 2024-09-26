@@ -146,3 +146,24 @@ def test_ollama_backend_allows_provider_options_think_override():
         )
         await backend.complete(
             CompletionRequest(
+                messages=[ChatMessage(role="user", content="Use low reasoning.")],
+                max_tokens=128,
+                provider_options={"think": "low"},
+            )
+        )
+        _, payload = backend.calls[0]
+        assert payload["think"] == "low"
+        assert payload["options"]["num_predict"] == backend._THINKING_NUM_PREDICT_FLOOR
+
+    asyncio.run(run_test())
+
+
+def test_ollama_backend_normalizes_string_false_think_values():
+    async def run_test():
+        backend = RecordingOllamaBackend(
+            {"message": {"role": "assistant", "content": "without thinking"}},
+            model="qwen3",
+            think="false",
+        )
+        await backend.complete(
+            CompletionRequest(
