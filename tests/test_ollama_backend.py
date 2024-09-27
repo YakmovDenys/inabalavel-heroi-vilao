@@ -167,3 +167,23 @@ def test_ollama_backend_normalizes_string_false_think_values():
         )
         await backend.complete(
             CompletionRequest(
+                messages=[ChatMessage(role="user", content="No reasoning trace.")],
+                max_tokens=128,
+            )
+        )
+        _, payload = backend.calls[0]
+        assert payload["think"] is False
+        assert payload["options"]["num_predict"] == 128
+
+    asyncio.run(run_test())
+
+
+def test_ollama_streaming_ignores_thinking_chunks_when_think_is_false(monkeypatch):
+    response = FakeStreamingResponse(
+        [
+            b'{"message":{"thinking":"hidden reasoning"},"done":false}\n',
+            b'{"message":{"content":"visible answer"},"done":false}\n',
+            b'{"done":true,"done_reason":"stop","eval_count":2}\n',
+        ]
+    )
+
