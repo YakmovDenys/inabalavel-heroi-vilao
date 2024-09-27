@@ -187,3 +187,23 @@ def test_ollama_streaming_ignores_thinking_chunks_when_think_is_false(monkeypatc
         ]
     )
 
+    def fake_urlopen(req, timeout):
+        return response
+
+    monkeypatch.setattr(
+        "text_game_engine.backends.ollama.urllib_request.urlopen",
+        fake_urlopen,
+    )
+
+    backend = OllamaBackend(model="qwen3")
+    result = backend._post_streaming(
+        "/api/chat",
+        {"model": "qwen3", "messages": [], "stream": True, "think": False},
+    )
+
+    assert result["message"] == {"role": "assistant", "content": "visible answer"}
+    assert result["response"] == "visible answer"
+    assert response.closed is True
+
+
+def test_ollama_streaming_keeps_thinking_chunks_when_requested(monkeypatch):
