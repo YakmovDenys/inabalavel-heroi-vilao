@@ -207,3 +207,23 @@ def test_ollama_streaming_ignores_thinking_chunks_when_think_is_false(monkeypatc
 
 
 def test_ollama_streaming_keeps_thinking_chunks_when_requested(monkeypatch):
+    response = FakeStreamingResponse(
+        [
+            b'{"message":{"thinking":"reasoning "},"done":false}\n',
+            b'{"message":{"thinking":"trace"},"done":false}\n',
+            b'{"message":{"content":"visible answer"},"done":false}\n',
+            b'{"done":true,"done_reason":"stop","eval_count":3}\n',
+        ]
+    )
+
+    def fake_urlopen(req, timeout):
+        return response
+
+    monkeypatch.setattr(
+        "text_game_engine.backends.ollama.urllib_request.urlopen",
+        fake_urlopen,
+    )
+
+    backend = OllamaBackend(model="qwen3")
+    result = backend._post_streaming(
+        "/api/chat",
