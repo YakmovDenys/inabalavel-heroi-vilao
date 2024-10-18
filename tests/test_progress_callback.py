@@ -15,3 +15,12 @@ class TestNotifyProgress:
         async def run():
             cb = AsyncMock()
             await _notify_progress(cb, "thinking", {"key": "val"})
+            cb.assert_awaited_once_with("thinking", {"key": "val"})
+
+        asyncio.run(run())
+
+    def test_sync_callback_accepted(self):
+        async def run():
+            cb = MagicMock(return_value=None)
+            await _notify_progress(cb, "tool_call", {"tool": "memory_search"})
+            cb.assert_called_once_with("tool_call", {"tool": "memory_search"})
