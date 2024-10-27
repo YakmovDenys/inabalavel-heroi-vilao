@@ -24,3 +24,13 @@ class TestNotifyProgress:
             cb = MagicMock(return_value=None)
             await _notify_progress(cb, "tool_call", {"tool": "memory_search"})
             cb.assert_called_once_with("tool_call", {"tool": "memory_search"})
+
+        asyncio.run(run())
+
+    def test_none_callback_is_noop(self):
+        async def run():
+            await _notify_progress(None, "thinking")
+
+        asyncio.run(run())
+
+    def test_metadata_defaults_to_none(self):
