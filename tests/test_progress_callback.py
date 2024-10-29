@@ -34,3 +34,13 @@ class TestNotifyProgress:
         asyncio.run(run())
 
     def test_metadata_defaults_to_none(self):
+        async def run():
+            cb = AsyncMock()
+            await _notify_progress(cb, "writing")
+            cb.assert_awaited_once_with("writing", None)
+
+        asyncio.run(run())
+
+    def test_sync_callback_exception_swallowed(self):
+        async def run():
+            cb = MagicMock(side_effect=RuntimeError("boom"))
