@@ -44,3 +44,13 @@ class TestNotifyProgress:
     def test_sync_callback_exception_swallowed(self):
         async def run():
             cb = MagicMock(side_effect=RuntimeError("boom"))
+            await _notify_progress(cb, "thinking")
+
+        asyncio.run(run())
+
+    def test_async_callback_exception_swallowed(self):
+        async def run():
+            cb = AsyncMock(side_effect=RuntimeError("boom"))
+            await _notify_progress(cb, "refining")
+
+        asyncio.run(run())
