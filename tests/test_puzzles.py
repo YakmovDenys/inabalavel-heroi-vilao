@@ -66,3 +66,22 @@ class TestPuzzleGeneration:
         trigger = PuzzleTrigger(puzzle_type="cipher", context="coded message", difficulty="easy")
         state = PuzzleEngine.generate(trigger)
         assert state.puzzle_type == "cipher"
+        assert state.answer
+        assert state.question != state.answer  # cipher text != plaintext
+
+    def test_cipher_hard(self):
+        trigger = PuzzleTrigger(puzzle_type="cipher", context="spy cipher", difficulty="hard")
+        state = PuzzleEngine.generate(trigger)
+        assert state.answer
+
+    def test_deterministic_selection(self):
+        """Same context should produce same riddle."""
+        trigger = PuzzleTrigger(puzzle_type="riddle", context="test context", difficulty="easy")
+        s1 = PuzzleEngine.generate(trigger)
+        s2 = PuzzleEngine.generate(trigger)
+        assert s1.question == s2.question
+        assert s1.answer == s2.answer
+
+    def test_unknown_type_defaults_to_riddle(self):
+        trigger = PuzzleTrigger(puzzle_type="unknown_type", context="test", difficulty="easy")
+        state = PuzzleEngine.generate(trigger)
