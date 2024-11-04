@@ -46,3 +46,23 @@ class TestPuzzleGeneration:
         state = PuzzleEngine.generate(trigger)
         assert "crate" in state.question.lower() or state.answer.lstrip("-").isdigit()
 
+    def test_sequence_easy(self):
+        trigger = PuzzleTrigger(puzzle_type="sequence", context="number lock", difficulty="easy")
+        state = PuzzleEngine.generate(trigger)
+        assert state.puzzle_type == "sequence"
+        assert state.answer
+
+    def test_sequence_medium(self):
+        trigger = PuzzleTrigger(puzzle_type="sequence", context="geometric puzzle", difficulty="medium")
+        state = PuzzleEngine.generate(trigger)
+        assert state.answer
+
+    def test_sequence_hard(self):
+        trigger = PuzzleTrigger(puzzle_type="sequence", context="fibonacci altar", difficulty="hard")
+        state = PuzzleEngine.generate(trigger)
+        assert state.answer
+
+    def test_cipher_easy(self):
+        trigger = PuzzleTrigger(puzzle_type="cipher", context="coded message", difficulty="easy")
+        state = PuzzleEngine.generate(trigger)
+        assert state.puzzle_type == "cipher"
