@@ -85,3 +85,23 @@ class TestPuzzleGeneration:
     def test_unknown_type_defaults_to_riddle(self):
         trigger = PuzzleTrigger(puzzle_type="unknown_type", context="test", difficulty="easy")
         state = PuzzleEngine.generate(trigger)
+        assert state.puzzle_type == "riddle"
+
+
+class TestPuzzleValidation:
+    def _make_state(self) -> PuzzleState:
+        return PuzzleState(
+            puzzle_type="riddle",
+            context="test",
+            difficulty="easy",
+            question="What has hands but can't clap?",
+            answer="clock",
+            accept_patterns=["a clock", "watch"],
+            hints=["hint1", "hint2"],
+            max_attempts=3,
+        )
+
+    def test_correct_answer(self):
+        state = self._make_state()
+        correct, feedback = PuzzleEngine.validate_answer(state, "clock")
+        assert correct
