@@ -105,3 +105,23 @@ class TestPuzzleValidation:
         state = self._make_state()
         correct, feedback = PuzzleEngine.validate_answer(state, "clock")
         assert correct
+        assert state.solved
+        assert "Correct" in feedback
+
+    def test_correct_accept_pattern(self):
+        state = self._make_state()
+        correct, feedback = PuzzleEngine.validate_answer(state, "a clock")
+        assert correct
+        assert state.solved
+
+    def test_case_insensitive(self):
+        state = self._make_state()
+        correct, _ = PuzzleEngine.validate_answer(state, "CLOCK")
+        assert correct
+
+    def test_wrong_answer_increments_attempts(self):
+        state = self._make_state()
+        correct, feedback = PuzzleEngine.validate_answer(state, "wrong")
+        assert not correct
+        assert state.attempts == 1
+        assert "remaining" in feedback.lower()
