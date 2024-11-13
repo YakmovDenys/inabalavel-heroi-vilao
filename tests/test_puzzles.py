@@ -125,3 +125,22 @@ class TestPuzzleValidation:
         assert not correct
         assert state.attempts == 1
         assert "remaining" in feedback.lower()
+
+    def test_max_attempts_triggers_failure(self):
+        state = self._make_state()
+        PuzzleEngine.validate_answer(state, "wrong1")
+        PuzzleEngine.validate_answer(state, "wrong2")
+        correct, feedback = PuzzleEngine.validate_answer(state, "wrong3")
+        assert not correct
+        assert state.failed
+        assert "failed" in feedback.lower()
+
+    def test_already_solved(self):
+        state = self._make_state()
+        state.solved = True
+        correct, feedback = PuzzleEngine.validate_answer(state, "clock")
+        assert not correct
+        assert "finished" in feedback.lower()
+
+    def test_math_numeric_validation(self):
+        state = PuzzleState(
