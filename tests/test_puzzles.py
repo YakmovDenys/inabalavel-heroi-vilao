@@ -164,3 +164,23 @@ class TestPuzzleValidation:
             max_attempts=3,
         )
         correct, _ = PuzzleEngine.validate_answer(state, "8.00")
+        assert correct
+
+
+class TestPuzzleHints:
+    def test_hints_progress(self):
+        state = PuzzleState(
+            puzzle_type="riddle",
+            context="test",
+            difficulty="easy",
+            question="test",
+            answer="test",
+            hints=["hint1", "hint2", "hint3"],
+        )
+        assert PuzzleEngine.get_hint(state) == "hint1"
+        assert state.hints_used == 1
+        assert PuzzleEngine.get_hint(state) == "hint2"
+        assert state.hints_used == 2
+        assert PuzzleEngine.get_hint(state) == "hint3"
+        assert state.hints_used == 3
+        assert PuzzleEngine.get_hint(state) is None
