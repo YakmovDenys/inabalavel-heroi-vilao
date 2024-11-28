@@ -144,3 +144,23 @@ class TestPuzzleValidation:
 
     def test_math_numeric_validation(self):
         state = PuzzleState(
+            puzzle_type="math",
+            context="test",
+            difficulty="easy",
+            question="What is 5 + 3?",
+            answer="8",
+            max_attempts=3,
+        )
+        correct, _ = PuzzleEngine.validate_answer(state, "8")
+        assert correct
+
+    def test_math_float_tolerance(self):
+        state = PuzzleState(
+            puzzle_type="math",
+            context="test",
+            difficulty="easy",
+            question="test",
+            answer="8",
+            max_attempts=3,
+        )
+        correct, _ = PuzzleEngine.validate_answer(state, "8.00")
