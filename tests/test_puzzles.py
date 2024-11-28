@@ -203,3 +203,23 @@ class TestIsPuzzleAttempt:
             puzzle_type="riddle",
             context="test",
             difficulty="easy",
+            question="test",
+            answer="clock",
+        )
+        assert PuzzleEngine.is_puzzle_attempt(state, "clock")
+        assert PuzzleEngine.is_puzzle_attempt(state, "a clock")
+        assert PuzzleEngine.is_puzzle_attempt(state, "42")
+
+    def test_action_verb_is_not_attempt(self):
+        state = PuzzleState(
+            puzzle_type="riddle",
+            context="test",
+            difficulty="easy",
+            question="test",
+            answer="clock",
+        )
+        assert not PuzzleEngine.is_puzzle_attempt(state, "look around the room")
+        assert not PuzzleEngine.is_puzzle_attempt(state, "take the key")
+        assert not PuzzleEngine.is_puzzle_attempt(state, "go north")
+
+    def test_special_keywords(self):
