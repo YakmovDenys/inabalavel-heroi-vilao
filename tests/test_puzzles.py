@@ -184,3 +184,22 @@ class TestPuzzleHints:
         assert PuzzleEngine.get_hint(state) == "hint3"
         assert state.hints_used == 3
         assert PuzzleEngine.get_hint(state) is None
+
+    def test_no_hints(self):
+        state = PuzzleState(
+            puzzle_type="riddle",
+            context="test",
+            difficulty="easy",
+            question="test",
+            answer="test",
+            hints=[],
+        )
+        assert PuzzleEngine.get_hint(state) is None
+
+
+class TestIsPuzzleAttempt:
+    def test_short_text_is_attempt(self):
+        state = PuzzleState(
+            puzzle_type="riddle",
+            context="test",
+            difficulty="easy",
