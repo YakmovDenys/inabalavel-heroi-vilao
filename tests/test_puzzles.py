@@ -223,3 +223,23 @@ class TestIsPuzzleAttempt:
         assert not PuzzleEngine.is_puzzle_attempt(state, "go north")
 
     def test_special_keywords(self):
+        state = PuzzleState(
+            puzzle_type="riddle",
+            context="test",
+            difficulty="easy",
+            question="test",
+            answer="clock",
+        )
+        assert PuzzleEngine.is_puzzle_attempt(state, "hint")
+        assert PuzzleEngine.is_puzzle_attempt(state, "puzzle hint")
+        assert PuzzleEngine.is_puzzle_attempt(state, "give up")
+        assert PuzzleEngine.is_puzzle_attempt(state, "abandon puzzle")
+
+    def test_long_text_is_not_attempt(self):
+        state = PuzzleState(
+            puzzle_type="riddle",
+            context="test",
+            difficulty="easy",
+            question="test",
+            answer="clock",
+        )
