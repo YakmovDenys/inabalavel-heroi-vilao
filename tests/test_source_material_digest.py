@@ -34,3 +34,19 @@ class TestDigestStorage:
         self._conn = _fresh_conn()
         self._patcher = patch.object(
             SourceMaterialMemory, "_get_conn", return_value=self._conn
+        )
+        self._patcher.start()
+
+    def teardown_method(self):
+        self._patcher.stop()
+        self._conn.close()
+
+    def test_store_and_get_digest(self):
+        ok = SourceMaterialMemory.store_source_material_digest(
+            "camp1", "my-doc", "A rich narrative about dragons."
+        )
+        assert ok
+        digest = SourceMaterialMemory.get_source_material_digest("camp1", "my-doc")
+        assert digest == "A rich narrative about dragons."
+
+    def test_get_nonexistent_digest(self):
