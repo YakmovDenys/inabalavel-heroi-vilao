@@ -50,3 +50,19 @@ class TestDigestStorage:
         assert digest == "A rich narrative about dragons."
 
     def test_get_nonexistent_digest(self):
+        digest = SourceMaterialMemory.get_source_material_digest("camp1", "nope")
+        assert digest is None
+
+    def test_upsert_digest(self):
+        SourceMaterialMemory.store_source_material_digest(
+            "camp1", "doc", "Version 1."
+        )
+        SourceMaterialMemory.store_source_material_digest(
+            "camp1", "doc", "Version 2."
+        )
+        digest = SourceMaterialMemory.get_source_material_digest("camp1", "doc")
+        assert digest == "Version 2."
+
+    def test_get_all_digests(self):
+        SourceMaterialMemory.store_source_material_digest(
+            "camp1", "doc-a", "Digest A."
