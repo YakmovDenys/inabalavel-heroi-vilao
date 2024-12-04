@@ -83,3 +83,19 @@ class TestDigestStorage:
             "camp1", "doc", "Will be deleted."
         )
         ok = SourceMaterialMemory.delete_source_material_digest("camp1", "doc")
+        assert ok
+        assert SourceMaterialMemory.get_source_material_digest("camp1", "doc") is None
+
+    def test_delete_document_cascades_digest(self):
+        # Directly insert a chunk row to simulate stored document (no ML model needed)
+        fake_embedding = struct.pack("f" * 384, *([0.0] * 384))
+        self._conn.execute(
+            """
+            INSERT INTO source_material_chunks
+            (campaign_id, document_key, document_label, chunk_index, chunk_text, embedding)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            ("camp1", "my-doc", "My Doc", 1, "test chunk", fake_embedding),
+        )
+        self._conn.commit()
+        SourceMaterialMemory.store_source_material_digest(
