@@ -66,3 +66,20 @@ class TestDigestStorage:
     def test_get_all_digests(self):
         SourceMaterialMemory.store_source_material_digest(
             "camp1", "doc-a", "Digest A."
+        )
+        SourceMaterialMemory.store_source_material_digest(
+            "camp1", "doc-b", "Digest B."
+        )
+        SourceMaterialMemory.store_source_material_digest(
+            "camp2", "doc-c", "Digest C."
+        )
+        all_digests = SourceMaterialMemory.get_all_source_material_digests("camp1")
+        assert len(all_digests) == 2
+        assert all_digests["doc-a"] == "Digest A."
+        assert all_digests["doc-b"] == "Digest B."
+
+    def test_delete_digest(self):
+        SourceMaterialMemory.store_source_material_digest(
+            "camp1", "doc", "Will be deleted."
+        )
+        ok = SourceMaterialMemory.delete_source_material_digest("camp1", "doc")
