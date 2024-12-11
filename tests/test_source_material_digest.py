@@ -115,3 +115,20 @@ class TestDigestStorage:
         all_digests = SourceMaterialMemory.get_all_source_material_digests("camp1")
         assert len(all_digests) == 0
 
+    def test_empty_digest_rejected(self):
+        ok = SourceMaterialMemory.store_source_material_digest("camp1", "doc", "")
+        assert not ok
+        ok = SourceMaterialMemory.store_source_material_digest("camp1", "doc", "   ")
+        assert not ok
+
+    def test_empty_key_normalizes_to_default(self):
+        # Empty key normalizes to "source-material" via _normalize_source_document_key
+        ok = SourceMaterialMemory.store_source_material_digest("camp1", "", "content")
+        assert ok
+        digest = SourceMaterialMemory.get_source_material_digest("camp1", "source-material")
+        assert digest == "content"
+
+
+class TestEmbedQueryPrefix:
+    """Verify that _embed() applies the Snowflake query prefix correctly."""
+
