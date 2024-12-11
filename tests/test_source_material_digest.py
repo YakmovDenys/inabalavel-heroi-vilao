@@ -99,3 +99,19 @@ class TestDigestStorage:
         )
         self._conn.commit()
         SourceMaterialMemory.store_source_material_digest(
+            "camp1", "my-doc", "Digest to cascade."
+        )
+        SourceMaterialMemory.delete_source_material_document("camp1", "my-doc")
+        assert SourceMaterialMemory.get_source_material_digest("camp1", "my-doc") is None
+
+    def test_clear_documents_cascades_digests(self):
+        SourceMaterialMemory.store_source_material_digest(
+            "camp1", "doc-a", "Digest A."
+        )
+        SourceMaterialMemory.store_source_material_digest(
+            "camp1", "doc-b", "Digest B."
+        )
+        SourceMaterialMemory.clear_source_material_documents("camp1")
+        all_digests = SourceMaterialMemory.get_all_source_material_digests("camp1")
+        assert len(all_digests) == 0
+
