@@ -132,3 +132,19 @@ class TestDigestStorage:
 class TestEmbedQueryPrefix:
     """Verify that _embed() applies the Snowflake query prefix correctly."""
 
+    def _stub_model(self):
+        """Return a mock model whose .encode() captures its input string."""
+        model = MagicMock()
+        model.encode = MagicMock(
+            side_effect=lambda text, **_kw: np.zeros(_EMBED_DIM, dtype=np.float32)
+        )
+        return model
+
+    def test_snowflake_query_prepends_prefix(self):
+        model = self._stub_model()
+        with patch(
+            "text_game_engine.core.source_material_memory._get_model",
+            return_value=model,
+        ):
+            _embed("sword in the cave", source=EMBED_SOURCE_SNOWFLAKE, query=True)
+        encoded_text = model.encode.call_args[0][0]
