@@ -148,3 +148,19 @@ class TestEmbedQueryPrefix:
         ):
             _embed("sword in the cave", source=EMBED_SOURCE_SNOWFLAKE, query=True)
         encoded_text = model.encode.call_args[0][0]
+        assert encoded_text.startswith(_SNOWFLAKE_QUERY_PREFIX)
+        assert "sword in the cave" in encoded_text
+
+    def test_snowflake_document_no_prefix(self):
+        model = self._stub_model()
+        with patch(
+            "text_game_engine.core.source_material_memory._get_model",
+            return_value=model,
+        ):
+            _embed("sword in the cave", source=EMBED_SOURCE_SNOWFLAKE, query=False)
+        encoded_text = model.encode.call_args[0][0]
+        assert not encoded_text.startswith(_SNOWFLAKE_QUERY_PREFIX)
+        assert encoded_text == "sword in the cave"
+
+    def test_minilm_query_no_prefix(self):
+        model = self._stub_model()
