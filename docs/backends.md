@@ -12,3 +12,20 @@ from text_game_engine import (
     ClaudeCLIBackend,
     CodexCLIBackend,
     GeminiCLIBackend,
+    OpenCodeBackend,
+    OllamaBackend,
+    build_backend,
+    build_text_completion_port,
+)
+```
+
+## Native Ollama
+
+Use `OllamaBackend` when you want local model inference through a running Ollama daemon.
+
+```python
+from text_game_engine import BackendTextCompletionPort, OllamaBackend
+
+backend = OllamaBackend(
+    model="llama3.1",
+    base_url="http://127.0.0.1:11434",
