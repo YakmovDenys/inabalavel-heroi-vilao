@@ -46,3 +46,20 @@ The adapter exposes the existing `TextCompletionPort` shape used by `GameEmulato
 ## Codex CLI
 
 Use `CodexCLIBackend` when you want emulator completions to run through a locally installed `codex` CLI.
+
+```python
+from text_game_engine import BackendTextCompletionPort, CodexCLIBackend
+
+backend = CodexCLIBackend(
+    cd="/home/kash/src/text-game-engine",
+    sandbox="read-only",
+    skip_git_repo_check=False,
+)
+completion_port = BackendTextCompletionPort(backend)
+```
+
+Notes:
+- This backend uses `codex exec --json` under the hood.
+- The emulator/system prompt is mapped onto Codex CLI's `user_instructions` config override.
+- The task prompt is passed on stdin.
+- Codex CLI does not expose direct equivalents for every chat completion knob, so `temperature`, `stop`, and `max_tokens` are only indirect hints unless you pass explicit CLI config through `provider_options["config"]`.
