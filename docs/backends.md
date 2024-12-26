@@ -97,3 +97,20 @@ Claude Code exposes a real `--system-prompt` flag, so emulator system instructio
 from text_game_engine import BackendTextCompletionPort, OpenCodeBackend
 
 backend = OpenCodeBackend(
+    model="opencode/gpt-5-nano",
+    cd="/tmp/tge-opencode",
+)
+completion_port = BackendTextCompletionPort(backend)
+```
+
+OpenCode does not expose a separate system-prompt flag in `run`, so system messages are wrapped into the task prompt. As with Codex, using a small or empty working directory reduces wasted context.
+
+## Factory
+
+If you want provider selection from config:
+
+```python
+from text_game_engine import BackendTextCompletionPort, build_backend
+
+backend = build_backend(
+    "codex",
