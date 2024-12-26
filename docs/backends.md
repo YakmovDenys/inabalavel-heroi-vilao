@@ -80,3 +80,20 @@ Gemini CLI does not expose a separate system-prompt flag, so system messages are
 
 ## Claude CLI
 
+```python
+from text_game_engine import BackendTextCompletionPort, ClaudeCLIBackend
+
+backend = ClaudeCLIBackend(
+    cd="/tmp/tge-claude",
+)
+completion_port = BackendTextCompletionPort(backend)
+```
+
+Claude Code exposes a real `--system-prompt` flag, so emulator system instructions are passed separately.
+
+## OpenCode CLI
+
+```python
+from text_game_engine import BackendTextCompletionPort, OpenCodeBackend
+
+backend = OpenCodeBackend(
