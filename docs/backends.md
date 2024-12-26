@@ -63,3 +63,20 @@ Notes:
 - The emulator/system prompt is mapped onto Codex CLI's `user_instructions` config override.
 - The task prompt is passed on stdin.
 - Codex CLI does not expose direct equivalents for every chat completion knob, so `temperature`, `stop`, and `max_tokens` are only indirect hints unless you pass explicit CLI config through `provider_options["config"]`.
+- Use a small or empty `cd` when possible; Codex is less likely to waste tokens behaving like a repo agent in a noisy workspace.
+
+## Gemini CLI
+
+```python
+from text_game_engine import BackendTextCompletionPort, GeminiCLIBackend
+
+backend = GeminiCLIBackend(
+    cd="/tmp/tge-gemini",
+)
+completion_port = BackendTextCompletionPort(backend)
+```
+
+Gemini CLI does not expose a separate system-prompt flag, so system messages are wrapped into the final task prompt.
+
+## Claude CLI
+
