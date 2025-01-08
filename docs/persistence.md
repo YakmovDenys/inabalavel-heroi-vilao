@@ -15,3 +15,13 @@ Source directory: `src/text_game_engine/persistence/sqlalchemy`
 - ORM models:
   - `Campaign`, `Session`, `Actor`, `ActorExternalRef`, `Player`
   - `Turn`, `Snapshot`, `Timer`, `InflightTurn`
+  - `MediaRef`, `Embedding`, `OutboxEvent`
+- Repository implementations for campaigns, players, turns, snapshots, timers, inflight claims, and outbox.
+
+## Schema and Migrations
+
+- SQL migration file: `migrations/0001_initial.sql`
+- Invariant spec: `SCHEMA.md`
+
+Two bootstrap options:
+
