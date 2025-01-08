@@ -35,3 +35,13 @@ from text_game_engine.persistence.sqlalchemy import (
     SQLAlchemyUnitOfWork,
     build_engine,
     build_session_factory,
+    create_schema,
+)
+
+engine = build_engine("sqlite+pysqlite:///game.db")
+create_schema(engine)
+session_factory = build_session_factory(engine)
+
+def uow_factory():
+    return SQLAlchemyUnitOfWork(session_factory)
+```
