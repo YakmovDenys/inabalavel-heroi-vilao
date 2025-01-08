@@ -25,3 +25,13 @@ Source directory: `src/text_game_engine/persistence/sqlalchemy`
 
 Two bootstrap options:
 
+1. Apply SQL migrations (recommended for production).
+2. Call `create_schema(engine)` for local/dev bootstrap.
+
+## Minimal Setup
+
+```python
+from text_game_engine.persistence.sqlalchemy import (
+    SQLAlchemyUnitOfWork,
+    build_engine,
+    build_session_factory,
