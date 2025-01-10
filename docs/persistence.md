@@ -45,3 +45,13 @@ session_factory = build_session_factory(engine)
 def uow_factory():
     return SQLAlchemyUnitOfWork(session_factory)
 ```
+
+## Concurrency and Consistency Model
+
+- Campaign writes are CAS-protected by `tge_campaigns.row_version`.
+- Inflight turn lock is unique on `(campaign_id, actor_id)`.
+- Active timer is unique per campaign.
+- Outbox idempotency is unique per campaign + session scope + event + key.
+- Rewind sets `memory_visible_max_turn_id`; memory queries must filter by it.
+- Narrator `Turn.content`, `Campaign.last_narration`, and snapshot
+  `campaign_last_narration` store clean narration only. UI/runtime footers such
