@@ -86,3 +86,21 @@ Common entry points:
 - `await begin_turn(campaign_id_or_ctx, actor_id=None, *, command_prefix="!") -> tuple[str | None, str | None]`
 - `end_turn(campaign_id, actor_id) -> None`
 - `execute_rewind(campaign_id, target_discord_message_id, channel_id=None) -> tuple[int, int] | None`
+- `register_timer_message(campaign_id, message_id, channel_id=None, thread_id=None) -> bool`
+- `await start_campaign_setup(...) -> str`
+- `await handle_setup_message(...) -> str`
+- `build_prompt(campaign, player, action, recent_turns, campaign_state=None, *, party_snapshot=None) -> str`
+- `await generate_map(campaign_or_ctx, actor_id=None, command_prefix="!") -> str`
+
+Compatibility notes:
+
+- Supports both direct-ID calls and Discord-like context objects for several methods.
+
+## Attachment Utilities
+
+Source: `src/text_game_engine/core/attachments.py`
+
+- `await extract_attachment_text(attachments, *, config=None, logger=None) -> str | None`
+- `AttachmentTextProcessor(completion, token_count=glm_token_count, config=None, logger=None)`
+- `await AttachmentTextProcessor.summarise_long_text(text, *, progress=None) -> str`
+- `AttachmentProcessingConfig(...)`
