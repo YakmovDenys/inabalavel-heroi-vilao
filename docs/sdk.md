@@ -50,3 +50,21 @@ Methods:
 
 Important input/output dataclasses:
 
+- `ResolveTurnInput`
+- `ResolveTurnResult`
+- `LLMTurnOutput`
+- `TimerInstruction`
+- `GiveItemInstruction`
+- `TurnContext`
+- `RewindResult`
+
+Source: `src/text_game_engine/core/types.py`
+
+## Game Emulator Facade
+
+Source: `src/text_game_engine/game_emulator.py`
+
+```python
+GameEmulator(
+    game_engine,
+    session_factory,
