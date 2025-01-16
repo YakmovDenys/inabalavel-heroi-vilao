@@ -68,3 +68,21 @@ Source: `src/text_game_engine/game_emulator.py`
 GameEmulator(
     game_engine,
     session_factory,
+    completion_port=None,
+    map_completion_port=None,
+    timer_effects_port=None,
+    memory_port=None,
+    imdb_port=None,
+    media_port=None,
+)
+```
+
+Common entry points:
+
+- `get_or_create_actor(actor_id, display_name=None) -> Actor`
+- `get_or_create_campaign(namespace, name, created_by_actor_id, campaign_id=None) -> Campaign`
+- `get_or_create_player(campaign_id, actor_id) -> Player`
+- `await play_action(campaign_or_ctx=None, actor_id=None, action=None, session_id=None, manage_claim=True, *, command_prefix="!", campaign_id=None) -> str | None`
+- `await begin_turn(campaign_id_or_ctx, actor_id=None, *, command_prefix="!") -> tuple[str | None, str | None]`
+- `end_turn(campaign_id, actor_id) -> None`
+- `execute_rewind(campaign_id, target_discord_message_id, channel_id=None) -> tuple[int, int] | None`
