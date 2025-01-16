@@ -104,3 +104,22 @@ Source: `src/text_game_engine/core/attachments.py`
 - `AttachmentTextProcessor(completion, token_count=glm_token_count, config=None, logger=None)`
 - `await AttachmentTextProcessor.summarise_long_text(text, *, progress=None) -> str`
 - `AttachmentProcessingConfig(...)`
+
+Tokenizer utility:
+
+- `glm_token_count(text: str) -> int` in `src/text_game_engine/core/tokens.py`
+- Uses `zai-org/GLM-5` when `transformers` is installed, otherwise fallback estimate.
+
+## Backend Utilities
+
+Source: `src/text_game_engine/backends/`
+
+- `OllamaBackend(...)`
+- `build_backend(provider, **config) -> ModelBackend`
+- `build_text_completion_port(provider, **config) -> BackendTextCompletionPort`
+- `BackendTextCompletionPort(backend, model=None)`
+- `ChatMessage`
+- `CompletionRequest`
+- `CompletionResult`
+
+Example:
