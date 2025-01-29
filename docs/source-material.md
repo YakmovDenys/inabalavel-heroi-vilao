@@ -16,3 +16,22 @@ one dominant format:
 
 That classification controls how the file is stored and how the model is expected to
 use it later.
+
+Practical rule: one attachment should contain one dominant format. Do not mix
+story/setup prose and rulebook facts in the same file if you want reliable results.
+
+## First-Chunk Rule
+
+Format detection is driven by the first chunk of the file, not by a later appendix.
+
+That means:
+
+- Start the file with content that clearly matches the format you want.
+- Do not put a long prose preamble in front of a rulebook.
+- Do not put pages of rulebook keys in front of a story/setup prompt.
+- If you have both kinds of material, split them into separate attachments.
+
+## Supported Formats
+
+## `story`
+
