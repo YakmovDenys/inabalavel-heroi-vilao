@@ -35,3 +35,21 @@ That means:
 
 ## `story`
 
+Use this for narrative or setup-prompt style material:
+
+- prose scenes
+- scripted dialogue
+- sectioned campaign briefs
+- story-generator prompts
+- encounter/style guides written as paragraphs or bullet lists
+
+Typical shape:
+
+```text
+HAPPY TAVERN 2.0 - STORY GENERATOR PROMPT
+
+Genre: sex-comedy
+Format: endless sitcom
+
+PLAYER CHARACTER:
+...
