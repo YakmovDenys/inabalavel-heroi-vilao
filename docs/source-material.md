@@ -53,3 +53,22 @@ Format: endless sitcom
 
 PLAYER CHARACTER:
 ...
+
+SETTING:
+...
+```
+
+Guidelines:
+
+- Write in natural prose.
+- Keep sections grouped by topic.
+- This format is good for scenario framing, tone, opening-state setup, and story
+  generation guidance.
+- If the content is mostly freeform prompt text, it may be treated more like setup
+  guidance than a browsable canon index.
+
+## `rulebook`
+
+Use this for open-set canon that the model should browse and search as compact facts.
+
+This is the preferred format for:
