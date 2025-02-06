@@ -110,3 +110,21 @@ Guidelines:
 - If one topic has multiple facts, split them into multiple keyed lines when practical.
 - Use stable keys so later wildcard browsing is predictable.
 
+Good:
+
+```text
+CHAR-SOL: Solomon "Sol" Kade, bouncer, 6'5", gentle until he isn't.
+CHAR-SOL-DIALOGUE: Sol speaks softly and simply.
+CHAR-SOL-SHIRTS: Sol names every Hawaiian shirt.
+```
+
+Less good:
+
+```text
+SOL-STUFF: Sol is tall and nice and here are seven unrelated paragraphs about him...
+```
+
+## `generic`
+
+This is the fallback for mixed notes, dumps, or files that do not clearly behave like
+story/setup prose or a `KEY: value` rulebook.
