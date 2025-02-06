@@ -72,3 +72,22 @@ Guidelines:
 Use this for open-set canon that the model should browse and search as compact facts.
 
 This is the preferred format for:
+
+- character bibles
+- location facts
+- setting rules
+- tone rules
+- consent rules
+- reusable canon details
+
+Required shape:
+
+- one fact per line
+- each line starts with a stable key
+- use `KEY: value`
+
+Recommended key style:
+
+- uppercase
+- hyphen-separated
+- descriptive but short
