@@ -91,3 +91,22 @@ Recommended key style:
 - uppercase
 - hyphen-separated
 - descriptive but short
+
+Example:
+
+```text
+TONE: The Happy Tavern is an adult comedy. The default mood is warm, chaotic, and funny.
+TONE-RULES: No espionage, no political thrillers, no criminal plots, no trauma arcs, no crisis-driven storylines.
+CHAR-MONET: Monet, mid-thirties, bar and room manager. Hoarse voice. Ruthlessly competent.
+SETTING-ROOM2: Room Two has a king bed, a ceiling mirror, and a bluetooth speaker Carlo added.
+RED-ROOM-AND-TAVERN: The Committee exists in the Happy Tavern ecosystem the way a benign tumor exists in a body.
+```
+
+Guidelines:
+
+- Keep each line self-contained.
+- Do not wrap one fact across multiple lines unless absolutely necessary.
+- Prefer one key per fact, not one key per paragraph block.
+- If one topic has multiple facts, split them into multiple keyed lines when practical.
+- Use stable keys so later wildcard browsing is predictable.
+
