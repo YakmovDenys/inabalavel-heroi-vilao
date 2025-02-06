@@ -128,3 +128,22 @@ SOL-STUFF: Sol is tall and nice and here are seven unrelated paragraphs about hi
 
 This is the fallback for mixed notes, dumps, or files that do not clearly behave like
 story/setup prose or a `KEY: value` rulebook.
+
+Typical examples:
+
+- brainstorming notes
+- copied fragments from multiple formats
+- half-structured lore dumps
+- raw memory exports
+
+Generic files are still useful, but they are not the best format when you want clean
+canon lookup behavior.
+
+If something should be browsed as canon later, rewrite it as a rulebook file.
+
+## Recommended Authoring Pattern
+
+For campaigns like Happy Tavern, use separate attachments:
+
+1. A story/setup prompt file for the generator-facing framing.
+2. A rulebook file for canonical searchable facts.
