@@ -167,3 +167,36 @@ def test_opencode_backend_parses_jsonl_events():
                 ]
             )
         )
+        assert result.text == "OPEN\nCODE-OK"
+        assert result.finish_reason == "stop"
+        assert result.usage == {
+            "input_tokens": 80,
+            "output_tokens": 19,
+            "reasoning_tokens": 7,
+            "total_tokens": 99,
+        }
+        command = backend.calls[0]
+        assert command[:3] == ["opencode", "run", "--format"]
+        assert "<system_instructions>" in command[-1]
+        assert "<user_request>" in command[-1]
+
+    asyncio.run(run_test())
+
+
+def test_backend_text_completion_port_supports_claude_backend():
+    async def run_test():
+        backend = RecordingClaudeCLIBackend(
+            stdout='{"type":"result","subtype":"success","is_error":false,"result":"adapted","usage":{"input_tokens":1,"output_tokens":1}}'
+        )
+        port = BackendTextCompletionPort(backend)
+        result = await port.complete("System instruction", "User prompt")
+        assert result == "adapted"
+
+    asyncio.run(run_test())
+
+
+def test_build_backend_supports_gemini_claude_and_opencode():
+    assert isinstance(build_backend("gemini"), GeminiCLIBackend)
+    assert isinstance(build_backend("claude"), ClaudeCLIBackend)
+    assert isinstance(build_backend("opencode"), OpenCodeCLIBackend)
+    assert issubclass(OpenCodeCLIBackend, OpenCodeBackend)
