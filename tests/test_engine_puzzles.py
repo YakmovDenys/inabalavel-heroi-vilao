@@ -332,3 +332,55 @@ class TestPreLLMPuzzleMinigame:
         turn_input = ResolveTurnInput(campaign_id="c1", actor_id="a1", action="center")
         GameEngine._pre_llm_puzzle_minigame(context, turn_input)
         result = context.campaign_state.get("_minigame_result")
+        assert result is not None
+        assert result["valid"] is True
+
+    def test_minigame_forfeit(self):
+        challenge = MinigameChallenge(
+            game_type="tic_tac_toe",
+            opponent_slug="npc",
+            stakes="gold",
+        )
+        game = MinigameEngine.new_game(challenge)
+        context = TurnContext(
+            campaign_id="c1",
+            actor_id="a1",
+            session_id=None,
+            action="forfeit",
+            campaign_state={"_active_minigame": game.to_dict()},
+            campaign_summary="",
+            campaign_characters={},
+            player_state={},
+            player_level=1,
+            player_xp=0,
+            recent_turns=[],
+            start_row_version=1,
+            now=None,
+        )
+        turn_input = ResolveTurnInput(campaign_id="c1", actor_id="a1", action="forfeit")
+        GameEngine._pre_llm_puzzle_minigame(context, turn_input)
+        result = context.campaign_state.get("_minigame_result")
+        assert result["finished"] is True
+        mg = MinigameState.from_dict(context.campaign_state["_active_minigame"])
+        assert mg.status == "npc_won"
+
+    def test_no_active_puzzle_or_minigame(self):
+        context = TurnContext(
+            campaign_id="c1",
+            actor_id="a1",
+            session_id=None,
+            action="look around",
+            campaign_state={},
+            campaign_summary="",
+            campaign_characters={},
+            player_state={},
+            player_level=1,
+            player_xp=0,
+            recent_turns=[],
+            start_row_version=1,
+            now=None,
+        )
+        turn_input = ResolveTurnInput(campaign_id="c1", actor_id="a1", action="look around")
+        GameEngine._pre_llm_puzzle_minigame(context, turn_input)
+        assert "_puzzle_result" not in context.campaign_state
+        assert "_minigame_result" not in context.campaign_state
