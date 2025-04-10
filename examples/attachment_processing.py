@@ -57,3 +57,20 @@ async def main() -> None:
         config=AttachmentProcessingConfig(
             attachment_chunk_tokens=6,
             attachment_model_ctx_tokens=30,
+            attachment_prompt_overhead_tokens=6,
+            attachment_response_reserve_tokens=6,
+            attachment_max_parallel=2,
+            attachment_max_chunks=3,
+        ),
+    )
+
+    async def progress(message: str) -> None:
+        print("[progress]", message)
+
+    summary = await processor.summarise_long_text(extracted, progress=progress)
+    print("\nFinal summary:\n")
+    print(summary)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
