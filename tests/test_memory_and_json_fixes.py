@@ -667,3 +667,86 @@ class TestMemorySearchCategoryFiltering:
             def __enter__(self):
                 return _FakeSession()
 
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        emulator = MagicMock()
+        emulator.list_source_material_documents.return_value = [
+            {
+                "document_key": "alien-ship-notes",
+                "document_label": "Alien Ship Notes",
+                "chunk_count": 3,
+                "format": "story",
+                "sample_chunk": "Rigby boards the alien craft.",
+            }
+        ]
+        emulator.search_source_material.return_value = [
+            (
+                "alien-ship-notes",
+                "Alien Ship Notes",
+                2,
+                "The five-heartbeat configuration interface unfolds from the wall.",
+                0.91,
+            )
+        ]
+        emulator.search_curated_memories.return_value = [
+            ("char:rigby", "Rigby was at the church parking lot.", 0.99)
+        ]
+        emulator._memory_port = None
+
+        llm = ToolAwareGameLLM.__new__(ToolAwareGameLLM)
+        llm._emulator = emulator
+        llm._session_factory = _FakeSessionFactory()
+        llm._game_log = lambda *args, **kwargs: None
+
+        result = llm._tool_memory_search(
+            "campaign-1",
+            {
+                "queries": ["Rigby on the alien craft inside the ship"],
+                "category": "source",
+            },
+            actor_id="actor-1",
+        )
+
+        assert '"memory_type":"source"' in result
+        assert '"document_key":"alien-ship-notes"' in result
+        assert '"memory_type":"turn"' not in result
+        assert '"memory_type":"manual"' not in result
+        emulator.search_curated_memories.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# JSON repair sub-methods
+# ---------------------------------------------------------------------------
+
+class TestRepairJsonLenientText:
+    @pytest.fixture()
+    def emulator_cls(self):
+        from text_game_engine.game_emulator import GameEmulator
+        return GameEmulator
+
+    def test_trailing_commas_removed(self, emulator_cls):
+        text = '{"a": 1, "b": 2,}'
+        result = emulator_cls._repair_trailing_json_commas(text)
+        assert json.loads(result) == {"a": 1, "b": 2}
+
+    def test_unquoted_keys_fixed(self, emulator_cls):
+        text = '{name: "Alice", age: 30}'
+        result = emulator_cls._repair_unquoted_json_keys(text)
+        assert '"name"' in result
+        assert '"age"' in result
+
+    def test_full_pipeline(self, emulator_cls):
+        # Non-schema keys to avoid known-schema double-quote on already-quoted values
+        text = '{"foo": "bar", "count": 5,}'
+        result = emulator_cls._repair_json_lenient_text(text)
+        parsed = json.loads(result)
+        assert parsed["foo"] == "bar"
+        assert parsed["count"] == 5
+
+    def test_unquoted_value_for_schema_field(self, emulator_cls):
+        """Known schema field with genuinely unquoted value gets quoted."""
+        text = '{"narration": The room is quiet here.}'
+        result = emulator_cls._repair_known_schema_string_fields(text)
+        parsed = json.loads(result)
+        assert parsed["narration"] == "The room is quiet here."
