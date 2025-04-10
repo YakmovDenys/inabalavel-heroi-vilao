@@ -54,3 +54,19 @@ class TestNotifyProgress:
             await _notify_progress(cb, "refining")
 
         asyncio.run(run())
+
+    def test_callback_returning_coroutine_awaited(self):
+        async def run():
+            awaited = False
+
+            async def _coro():
+                nonlocal awaited
+                awaited = True
+
+            def sync_returning_coro(phase, meta):
+                return _coro()
+
+            await _notify_progress(sync_returning_coro, "tool_call", {"tool": "sms_read"})
+            assert awaited
+
+        asyncio.run(run())
