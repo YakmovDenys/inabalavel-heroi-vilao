@@ -39,3 +39,15 @@ def seed_campaign_and_actor(session_factory):
             name="main",
             name_normalized="main",
             created_by_actor_id=actor.id,
+            summary="",
+            state_json="{}",
+            characters_json="{}",
+            row_version=1,
+            memory_visible_max_turn_id=None,
+            created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            updated_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        )
+        session.add(actor)
+        session.add(campaign)
+        session.commit()
+    return {"campaign_id": "campaign-1", "actor_id": "actor-1"}
