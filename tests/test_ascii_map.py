@@ -415,3 +415,62 @@ class TestBuildingClusters:
         assert "╔" in result
         assert "╗" in result
         assert "╚" in result
+        assert "╝" in result
+        assert "Vana-Kalamaja" in result
+        # Stripped labels should appear (not the full "X, Vana-Kalamaja")
+        assert "Sitting Room" in result
+        assert "Ground Floor Unit" in result
+        # Player marker
+        assert "@" in result
+
+    def test_render_no_envelope_for_small_graphs(self):
+        """Two-room graphs should render without envelopes."""
+        graph = {
+            "rooms": {
+                "lobby": {"label": "Hotel Lobby", "width": 17, "height": 5,
+                          "x": 0, "y": 0, "positioned": True, "first_seen_turn": 0},
+                "kitchen": {"label": "Hotel Kitchen", "width": 17, "height": 5,
+                            "x": 1, "y": 0, "positioned": True, "first_seen_turn": 1},
+            },
+            "edges": [{"from": "lobby", "to": "kitchen", "direction": "east",
+                       "door_type": "open", "bidirectional": True}],
+            "layout_version": 1,
+        }
+        result = render_ascii_map(graph, "lobby")
+        assert "╔" not in result  # no envelope
+        assert "Hotel Lobby" in result
+        assert "Hotel Kitchen" in result
+
+    def test_disconnected_rooms_not_absorbed(self):
+        """A room with no edges to the cluster stays outside."""
+        rooms = {
+            "a": {"label": "Hotel Lobby", "width": 17, "height": 5},
+            "b": {"label": "Hotel Kitchen", "width": 17, "height": 5},
+            "c": {"label": "Hotel Bar", "width": 17, "height": 5},
+            "shed": {"label": "Garden Shed", "width": 17, "height": 5},
+        }
+        edges = [
+            {"from": "a", "to": "b", "direction": "east",
+             "door_type": None, "bidirectional": True},
+            {"from": "b", "to": "c", "direction": "east",
+             "door_type": None, "bidirectional": True},
+        ]
+        clusters = detect_building_clusters(rooms, edges)
+        assert len(clusters) == 1
+        assert "shed" not in clusters[0]["rooms"]
+        assert len(clusters[0]["rooms"]) == 3
+
+
+class TestRenderSingleRoomBox:
+    def test_basic(self):
+        result = render_single_room_box("Lobby", "Player1")
+        assert "Lobby" in result
+        assert "@" in result
+        assert "Player1" in result
+        assert "Legend:" in result
+
+    def test_with_others(self):
+        others = [{"marker": "A", "character_name": "Bob",
+                    "location_display": "Kitchen"}]
+        result = render_single_room_box("Lobby", "Player1", other_players=others)
+        assert "A Bob - Kitchen" in result
