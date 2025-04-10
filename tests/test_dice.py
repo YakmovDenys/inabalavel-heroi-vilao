@@ -136,3 +136,35 @@ class TestFormatDiceResult:
         )
         text = format_dice_result(result)
         assert "\u2680 Strength check (DC 15)" in text
+        assert "rolled 12 + 3 = 15" in text
+        assert "Success!" in text
+
+    def test_failure_format(self):
+        result = DiceCheckResult(
+            attribute="dexterity",
+            attribute_value=2,
+            dc=18,
+            roll=7,
+            modifier=2,
+            total=9,
+            success=False,
+            context="dodging",
+        )
+        text = format_dice_result(result)
+        assert "Dexterity check (DC 18)" in text
+        assert "rolled 7 + 2 = 9" in text
+        assert "Failure." in text
+
+    def test_empty_attribute(self):
+        result = DiceCheckResult(
+            attribute="",
+            attribute_value=0,
+            dc=10,
+            roll=5,
+            modifier=0,
+            total=5,
+            success=False,
+            context="test",
+        )
+        text = format_dice_result(result)
+        assert "Skill check" in text
