@@ -164,3 +164,36 @@ class TestEmbedQueryPrefix:
 
     def test_minilm_query_no_prefix(self):
         model = self._stub_model()
+        with patch(
+            "text_game_engine.core.source_material_memory._get_model",
+            return_value=model,
+        ):
+            _embed("sword in the cave", source=EMBED_SOURCE_MINILM, query=True)
+        encoded_text = model.encode.call_args[0][0]
+        assert not encoded_text.startswith(_SNOWFLAKE_QUERY_PREFIX)
+        assert encoded_text == "sword in the cave"
+
+    def test_query_truncation_respects_max_chars(self):
+        """Total encoded string (prefix + text) must not exceed _MAX_INPUT_CHARS."""
+        model = self._stub_model()
+        long_text = "a" * (_MAX_INPUT_CHARS + 100)
+        with patch(
+            "text_game_engine.core.source_material_memory._get_model",
+            return_value=model,
+        ):
+            _embed(long_text, source=EMBED_SOURCE_SNOWFLAKE, query=True)
+        encoded_text = model.encode.call_args[0][0]
+        assert len(encoded_text) <= _MAX_INPUT_CHARS
+        assert encoded_text.startswith(_SNOWFLAKE_QUERY_PREFIX)
+
+    def test_document_truncation_respects_max_chars(self):
+        model = self._stub_model()
+        long_text = "b" * (_MAX_INPUT_CHARS + 100)
+        with patch(
+            "text_game_engine.core.source_material_memory._get_model",
+            return_value=model,
+        ):
+            _embed(long_text, source=EMBED_SOURCE_SNOWFLAKE, query=False)
+        encoded_text = model.encode.call_args[0][0]
+        assert len(encoded_text) <= _MAX_INPUT_CHARS
+        assert not encoded_text.startswith(_SNOWFLAKE_QUERY_PREFIX)
