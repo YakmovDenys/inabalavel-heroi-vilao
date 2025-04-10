@@ -91,3 +91,26 @@ def test_summarise_long_text_chunks_and_condenses_when_over_budget():
         progress: list[str] = []
         processor = AttachmentTextProcessor(
             completion=completion,
+            token_count=lambda text: max(len(text.split()), 1),
+            config=AttachmentProcessingConfig(
+                attachment_chunk_tokens=4,
+                attachment_model_ctx_tokens=20,
+                attachment_prompt_overhead_tokens=5,
+                attachment_response_reserve_tokens=5,
+                attachment_max_parallel=2,
+                attachment_max_chunks=2,
+            ),
+        )
+        text = (
+            "alpha beta gamma delta epsilon zeta eta theta\n\n"
+            "iota kappa lambda mu nu xi omicron pi\n\n"
+            "rho sigma tau upsilon phi chi psi omega"
+        )
+        out = await processor.summarise_long_text(text, progress=progress.append)
+        assert "summary complete." in progress[-1].lower()
+        assert out
+        assert any("Summarise the following text passage" in call[0] for call in completion.calls)
+        assert any("Condense this summary" in call[0] for call in completion.calls)
+
+    asyncio.run(run_test())
+
