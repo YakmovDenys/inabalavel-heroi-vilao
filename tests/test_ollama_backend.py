@@ -227,3 +227,46 @@ def test_ollama_streaming_keeps_thinking_chunks_when_requested(monkeypatch):
     backend = OllamaBackend(model="qwen3")
     result = backend._post_streaming(
         "/api/chat",
+        {"model": "qwen3", "messages": [], "stream": True, "think": True},
+    )
+
+    assert result["message"] == {
+        "role": "assistant",
+        "content": "visible answer",
+        "thinking": "reasoning trace",
+    }
+
+
+def test_backend_text_completion_port_adapts_backend_to_emulator_surface():
+    async def run_test():
+        backend = RecordingOllamaBackend(
+            {"message": {"role": "assistant", "content": "adapted output"}},
+            model="mistral",
+        )
+        port = BackendTextCompletionPort(backend)
+        result = await port.complete(
+            "System instruction",
+            "User prompt",
+            temperature=0.6,
+            max_tokens=300,
+        )
+        assert result == "adapted output"
+        _, payload = backend.calls[0]
+        assert payload["messages"] == [
+            {"role": "system", "content": "System instruction"},
+            {"role": "user", "content": "User prompt"},
+        ]
+        assert payload["options"]["temperature"] == 0.6
+        assert payload["options"]["num_predict"] == 300
+
+    asyncio.run(run_test())
+
+
+def test_build_backend_supports_ollama_provider():
+    backend = build_backend("ollama", model="llama3.1")
+    assert isinstance(backend, OllamaBackend)
+
+
+def test_build_text_completion_port_wraps_backend():
+    port = build_text_completion_port("ollama", model="llama3.1")
+    assert isinstance(port, BackendTextCompletionPort)
