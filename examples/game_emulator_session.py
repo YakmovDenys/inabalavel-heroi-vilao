@@ -70,3 +70,24 @@ async def main() -> None:
         created_by_actor_id=actor.id,
     )
     emulator.get_or_create_player(campaign.id, actor.id)
+
+    first = await emulator.play_action(
+        campaign_id=campaign.id,
+        actor_id=actor.id,
+        action="look",
+    )
+    second = await emulator.play_action(
+        campaign_id=campaign.id,
+        actor_id=actor.id,
+        action="open the bronze door",
+    )
+
+    print("Turn 1:")
+    print(first)
+    print()
+    print("Turn 2:")
+    print(second)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
