@@ -79,3 +79,23 @@ def main() -> None:
                     continue
                 style = infer_speech_style(entry)
                 style = re.sub(r"\s+", " ", style).strip()
+                if not style:
+                    style = DEFAULT_SPEECH_STYLE
+                entry["speech_style"] = style
+                changed = True
+                characters_changed += 1
+            if changed:
+                campaign.characters_json = json.dumps(characters, ensure_ascii=True)
+                campaigns_changed += 1
+        session.commit()
+
+    print(
+        "speech_style backfill complete: "
+        f"campaigns_scanned={campaigns_scanned} "
+        f"campaigns_changed={campaigns_changed} "
+        f"characters_changed={characters_changed}"
+    )
+
+
+if __name__ == "__main__":
+    main()
