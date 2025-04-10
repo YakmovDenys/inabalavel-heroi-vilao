@@ -243,3 +243,46 @@ class TestIsPuzzleAttempt:
             question="test",
             answer="clock",
         )
+        long_text = "I would like to carefully examine the mechanism on the wall and try to figure out what makes it tick"
+        assert not PuzzleEngine.is_puzzle_attempt(state, long_text)
+
+
+class TestPuzzleSerialization:
+    def test_round_trip(self):
+        state = PuzzleState(
+            puzzle_type="cipher",
+            context="spy note",
+            difficulty="hard",
+            question="Decode: khoor",
+            answer="hello",
+            accept_patterns=["hello world"],
+            hints=["shift 3"],
+            attempts=1,
+            max_attempts=3,
+            hints_used=0,
+        )
+        d = state.to_dict()
+        restored = PuzzleState.from_dict(d)
+        assert restored.puzzle_type == "cipher"
+        assert restored.answer == "hello"
+        assert restored.attempts == 1
+        assert restored.hints == ["shift 3"]
+
+
+class TestRenderPromptSection:
+    def test_render(self):
+        state = PuzzleState(
+            puzzle_type="riddle",
+            context="sphinx",
+            difficulty="medium",
+            question="What walks on four legs?",
+            answer="human",
+            hints=["biology"],
+            attempts=1,
+            max_attempts=3,
+        )
+        text = PuzzleEngine.render_prompt_section(state)
+        assert "ACTIVE_PUZZLE:" in text
+        assert "riddle" in text
+        assert "1/3" in text
+        assert "What walks on four legs?" in text
