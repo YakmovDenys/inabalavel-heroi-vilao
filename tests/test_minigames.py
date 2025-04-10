@@ -248,3 +248,47 @@ class TestMinigameQuit:
         assert MinigameEngine.is_game_move(state, "quit game")
         assert MinigameEngine.is_game_move(state, "resign")
 
+
+class TestMinigameSerialization:
+    def test_round_trip(self):
+        challenge = MinigameChallenge(
+            game_type="tic_tac_toe",
+            opponent_slug="merchant",
+            stakes="rare gem",
+        )
+        state = MinigameEngine.new_game(challenge)
+        MinigameEngine.player_move(state, "center")
+        d = state.to_dict()
+        restored = MinigameState.from_dict(d)
+        assert restored.game_type == "tic_tac_toe"
+        assert restored.board[1][1] == "X"
+        assert restored.turn_count == state.turn_count
+
+
+class TestMinigameUnknownType:
+    def test_unknown_raises(self):
+        challenge = MinigameChallenge(
+            game_type="chess",
+            opponent_slug="wizard",
+            stakes="kingdom",
+        )
+        try:
+            MinigameEngine.new_game(challenge)
+            assert False, "Should have raised ValueError"
+        except ValueError:
+            pass
+
+
+class TestRenderPromptSection:
+    def test_render(self):
+        challenge = MinigameChallenge(
+            game_type="tic_tac_toe",
+            opponent_slug="barkeep",
+            stakes="free ale",
+        )
+        state = MinigameEngine.new_game(challenge)
+        text = MinigameEngine.render_prompt_section(state)
+        assert "ACTIVE_MINIGAME:" in text
+        assert "tic_tac_toe" in text
+        assert "barkeep" in text
+        assert "free ale" in text
