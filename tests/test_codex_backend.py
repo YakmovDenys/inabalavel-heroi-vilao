@@ -127,3 +127,32 @@ def test_codex_backend_raises_runtime_error_from_json_error_event():
         else:
             raise AssertionError("expected RuntimeError")
 
+    asyncio.run(run_test())
+
+
+def test_backend_text_completion_port_supports_codex_backend():
+    async def run_test():
+        backend = RecordingCodexCLIBackend(
+            stdout='{"type":"item.completed","item":{"type":"agent_message","text":"adapted"}}\n'
+        )
+        port = BackendTextCompletionPort(backend)
+        result = await port.complete(
+            "You are game emulator.",
+            "Return adapted",
+        )
+        assert result == "adapted"
+        command, prompt = backend.calls[0]
+        assert any(
+            item.startswith("user_instructions=")
+            and "<system_instructions>" in item
+            and "You are game emulator." in item
+            for item in command
+        )
+        assert prompt == "<user_request>\nReturn adapted\n</user_request>"
+
+    asyncio.run(run_test())
+
+
+def test_build_backend_supports_codex_provider():
+    backend = build_backend("codex", cd="/tmp")
+    assert isinstance(backend, CodexCLIBackend)
