@@ -338,3 +338,57 @@ def test_game_compat_rewind_channel_scope_only_deletes_that_surface(
             campaign_id=seed_campaign_and_actor["campaign_id"],
             target_discord_message_id="b-1",
             channel_id="100",
+        )
+        assert rewind_result is not None
+        rewind_turn_id, deleted_count = rewind_result
+        assert rewind_turn_id == 2
+        assert deleted_count == 2
+
+        with session_factory() as session:
+            turns = (
+                session.execute(
+                    select(Turn)
+                    .where(Turn.campaign_id == seed_campaign_and_actor["campaign_id"])
+                    .order_by(Turn.id.asc())
+                )
+                .scalars()
+                .all()
+            )
+            assert [t.id for t in turns] == [1, 2, 3, 4]
+            assert [t.session_id for t in turns] == [session_a.id, session_a.id, session_b.id, session_b.id]
+
+            snapshots = (
+                session.execute(
+                    select(Snapshot)
+                    .where(Snapshot.campaign_id == seed_campaign_and_actor["campaign_id"])
+                    .order_by(Snapshot.turn_id.asc())
+                )
+                .scalars()
+                .all()
+            )
+            assert [s.turn_id for s in snapshots] == [2, 4]
+            embeddings = (
+                session.execute(
+                    select(Embedding.turn_id)
+                    .where(Embedding.campaign_id == seed_campaign_and_actor["campaign_id"])
+                    .order_by(Embedding.turn_id.asc())
+                )
+                .scalars()
+                .all()
+            )
+            assert embeddings == [1, 2, 3, 4]
+
+    asyncio.run(run_test())
+
+
+def test_game_compat_begin_turn_missing_campaign_returns_error(uow_factory, session_factory):
+    async def run_test():
+        llm = StubLLM(LLMTurnOutput(narration="noop"))
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+
+        campaign_id, err = await compat.begin_turn("missing-campaign", "actor-1")
+        assert campaign_id is None
+        assert err == "Campaign not found."
+
+    asyncio.run(run_test())
