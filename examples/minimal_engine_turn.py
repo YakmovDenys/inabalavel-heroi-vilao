@@ -78,3 +78,26 @@ def make_uow_factory():
 
 
 async def main() -> None:
+    uow_factory, session_factory = make_uow_factory()
+    engine = GameEngine(uow_factory=uow_factory, llm=DemoLLM())
+
+    result = await engine.resolve_turn(
+        ResolveTurnInput(
+            campaign_id="campaign-1",
+            actor_id="actor-1",
+            action="head toward the city",
+        )
+    )
+
+    print("resolve_turn status:", result.status)
+    print("narration:", result.narration)
+
+    with session_factory() as session:
+        campaign = session.get(Campaign, "campaign-1")
+        state = json.loads(campaign.state_json or "{}")
+        print("persisted game_time:", state.get("game_time"))
+        print("persisted calendar:", state.get("calendar"))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
