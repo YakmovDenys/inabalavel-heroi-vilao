@@ -7727,3 +7727,924 @@ def test_timed_events_speed_multiplier_scales_timer_delay_and_rendered_line(
         assert int(pending.get("delay", 0)) == 90
 
         with session_factory() as session:
+            timer_row = (
+                session.query(Timer)
+                .filter(Timer.campaign_id == campaign.id)
+                .order_by(Timer.created_at.desc())
+                .first()
+            )
+            assert timer_row is not None
+            due_delta = (timer_row.due_at - datetime.now(timezone.utc).replace(tzinfo=None)).total_seconds()
+            assert 80 <= due_delta <= 115
+
+        timer_match = re.search(r"<t:(\d+):R>", narration)
+        assert timer_match is not None
+        expiry_ts = int(timer_match.group(1))
+        delta = expiry_ts - int(time.time())
+        assert 80 <= delta <= 115
+
+        compat.cancel_pending_timer(campaign.id)
+
+    asyncio.run(run_test())
+
+
+def test_extend_pending_timer_for_message_adds_60_seconds_and_edits_line(
+    uow_factory,
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        timer_effects = StubTimerEffects()
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="The lights dim ominously.",
+                timer_instruction=TimerInstruction(delay_seconds=120, event_text="The vault seals"),
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(
+            game_engine=engine,
+            session_factory=session_factory,
+            timer_effects_port=timer_effects,
+        )
+
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+        session_row = compat.get_or_create_session(
+            campaign_id=campaign.id,
+            surface="discord_channel",
+            surface_key="discord:default:chan-extend",
+            surface_channel_id="chan-extend",
+        )
+
+        narration = await compat.play_action(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            action="wait",
+            session_id=session_row.id,
+        )
+        assert narration is not None
+        assert compat.register_timer_message(campaign.id, "1001", "chan-extend") is True
+
+        pending_before = compat._pending_timers.get(campaign.id)
+        assert pending_before is not None
+        delay_before = int(pending_before.get("delay", 0))
+        result = compat.extend_pending_timer_for_message("1001", extra_seconds=60)
+        assert result is not None
+        await asyncio.sleep(0)
+
+        pending_after = compat._pending_timers.get(campaign.id)
+        assert pending_after is not None
+        assert int(pending_after.get("delay", 0)) >= delay_before + 55
+        assert timer_effects.edits
+        _channel_id, _message_id, replacement = timer_effects.edits[-1]
+        assert _channel_id == "chan-extend"
+        assert _message_id == "1001"
+        assert replacement.startswith("⏰ *Timed event:* <t:")
+
+        with session_factory() as session:
+            timer_row = (
+                session.query(Timer)
+                .filter(Timer.campaign_id == campaign.id)
+                .order_by(Timer.created_at.desc())
+                .first()
+            )
+            assert timer_row is not None
+            due_delta = (timer_row.due_at - datetime.now(timezone.utc).replace(tzinfo=None)).total_seconds()
+            assert due_delta >= delay_before + 50
+
+        compat.cancel_pending_timer(campaign.id)
+
+    asyncio.run(run_test())
+
+
+def test_game_speed_multiplier_no_longer_scales_timer_delay(
+    uow_factory,
+    session_factory,
+    seed_campaign_and_actor,
+):
+    async def run_test():
+        llm = StubLLM(
+            LLMTurnOutput(
+                narration="The lights dim ominously.",
+                timer_instruction=TimerInstruction(delay_seconds=120, event_text="The vault seals"),
+            )
+        )
+        engine = GameEngine(uow_factory=uow_factory, llm=llm)
+        compat = GameEmulator(game_engine=engine, session_factory=session_factory)
+
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+        session_row = compat.get_or_create_session(
+            campaign_id=campaign.id,
+            surface="discord_channel",
+            surface_key="discord:default:chan-speed-2",
+            surface_channel_id="chan-speed-2",
+        )
+        assert compat.set_speed_multiplier(campaign, 2.0) is True
+        assert compat.get_speed_multiplier(campaign) == 2.0
+        assert compat.get_timed_events_speed_multiplier(campaign) == 1.0
+
+        narration = await compat.play_action(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            action="wait",
+            session_id=session_row.id,
+        )
+        assert narration is not None
+        pending = compat._pending_timers.get(campaign.id)
+        assert pending is not None
+        # Game-time speed should not affect realtime timers anymore.
+        # 120s at default timed-events speed would compress to 24s, but the
+        # runtime floor keeps it readable.
+        assert int(pending.get("delay", 0)) == 90
+
+        compat.cancel_pending_timer(campaign.id)
+
+    asyncio.run(run_test())
+
+
+def test_low_speed_multiplier_scales_standard_turn_time_below_20_minutes(session_factory):
+    compat = _build_compat(session_factory)
+    campaign_state = {
+        "game_time": {
+            "day": 1,
+            "hour": 13,
+            "minute": 0,
+            "day_of_week": "monday",
+            "period": "afternoon",
+            "date_label": "Monday, Day 1, Afternoon",
+        },
+        "speed_multiplier": 0.1,
+        compat.CLOCK_START_DAY_OF_WEEK_KEY: "monday",
+    }
+    pre_turn = compat._extract_game_time_snapshot(campaign_state)
+
+    out = compat._ensure_game_time_progress(
+        campaign_state,
+        pre_turn,
+        action_text="walk around",
+        narration_text="You circle the room.",
+    )
+
+    assert out["game_time"]["hour"] == 13
+    assert out["game_time"]["minute"] == 2
+
+
+def test_build_prompt_exposes_effective_turn_advance_minutes_for_current_speed(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    compat = _build_compat(session_factory)
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    player = compat.get_or_create_player(seed_campaign_and_actor["campaign_id"], seed_campaign_and_actor["actor_id"])
+
+    with session_factory() as session:
+        row = session.get(Campaign, campaign.id)
+        assert row is not None
+        state = compat.get_campaign_state(row)
+        state["speed_multiplier"] = 0.1
+        row.state_json = compat._dump_json(state)
+        session.commit()
+
+    turns = compat.get_recent_turns(seed_campaign_and_actor["campaign_id"])
+    system_prompt, user_prompt = compat.build_prompt(
+        campaign,
+        player,
+        "walk around",
+        turns,
+        prompt_stage=compat.PROMPT_STAGE_RESEARCH,
+    )
+
+    assert "MIN_TURN_ADVANCE_MINUTES_EFFECTIVE: 2" in user_prompt
+    assert "STANDARD_TURN_ADVANCE_MINUTES_EFFECTIVE: 2" in user_prompt
+    assert (
+        "TURN_TIME_BEAT_GUIDANCE: Sub-5-minute turn: stay immediate and continuous."
+        in user_prompt
+    )
+    assert "MIN_TURN_ADVANCE_MINUTES_EFFECTIVE" in system_prompt
+
+
+# ---------------------------------------------------------------------------
+# SMS "text back" syntax regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_extract_inline_sms_intent_text_back_colon(session_factory):
+    """'text back to <recipient>: <message>' should parse via Pattern 1."""
+    compat = _build_compat(session_factory)
+
+    parsed = compat._extract_inline_sms_intent("text back to elizabeth: I'll be there soon")
+    assert parsed is not None
+    recipient, message = parsed
+    assert recipient == "elizabeth"
+    assert message == "I'll be there soon"
+
+
+def test_extract_inline_sms_intent_text_back_colon_no_to(session_factory):
+    """'text back elizabeth: <message>' (no 'to') should also parse."""
+    compat = _build_compat(session_factory)
+
+    parsed = compat._extract_inline_sms_intent("text back elizabeth: on my way")
+    assert parsed is not None
+    recipient, message = parsed
+    assert recipient == "elizabeth"
+    assert message == "on my way"
+
+
+def test_extract_inline_sms_intent_sms_back_colon(session_factory):
+    """'sms back to <recipient>: <message>' variant."""
+    compat = _build_compat(session_factory)
+
+    parsed = compat._extract_inline_sms_intent("sms back to saul: Meet at dock 9")
+    assert parsed is not None
+    recipient, message = parsed
+    assert recipient == "saul"
+    assert message == "Meet at dock 9"
+
+
+def test_extract_inline_sms_intent_i_text_back(session_factory):
+    """'i text back to <recipient>: <message>' variant."""
+    compat = _build_compat(session_factory)
+
+    parsed = compat._extract_inline_sms_intent("i text back to Doc: thanks for the tip")
+    assert parsed is not None
+    recipient, message = parsed
+    assert recipient == "Doc"
+    assert message == "thanks for the tip"
+
+
+def test_extract_inline_sms_intent_original_patterns_still_work(session_factory):
+    """Verify the original patterns are unbroken by the 'back' addition."""
+    compat = _build_compat(session_factory)
+
+    # Pattern 1: colon-delimited without "back"
+    p1 = compat._extract_inline_sms_intent("text elizabeth: hello there")
+    assert p1 is not None
+    assert p1[0] == "elizabeth"
+    assert p1[1] == "hello there"
+
+    # Pattern 2: space-delimited
+    p2 = compat._extract_inline_sms_intent("text Doc hello")
+    assert p2 is not None
+    assert p2[0] == "Doc"
+    assert p2[1] == "hello"
+
+
+# ---------------------------------------------------------------------------
+# Character field immutability tests
+# ---------------------------------------------------------------------------
+
+
+def test_apply_character_updates_immutable_fields_preserved(session_factory):
+    """Foundational fields on existing characters must not be overwritten."""
+    compat = _build_compat(session_factory)
+
+    existing = {
+        "saul": {
+            "name": "Saul Goodman",
+            "age": "42",
+            "gender": "cis-male",
+            "personality": "Charming, fast-talking",
+            "background": "Former lawyer",
+            "appearance": "Slicked-back hair, flashy suit",
+            "speech_style": "Rapid-fire legalese",
+            "location": "Strip mall office",
+            "current_status": "scheming",
+        },
+    }
+
+    updates = {
+        "saul": {
+            "name": "James McGill",  # immutable — should be ignored
+            "age": "44",  # immutable — should be ignored
+            "gender": "synthetic",  # immutable — should be ignored
+            "personality": "Reformed",  # immutable — should be ignored
+            "background": "New backstory",  # immutable — should be ignored
+            "appearance": "Casual clothes",  # immutable — should be ignored
+            "speech_style": "Soft-spoken",  # immutable — should be ignored
+            "location": "courthouse",  # mutable — should update
+            "current_status": "on trial",  # mutable — should update
+            "evolving_personality": "Worn down by guilt",  # mutable new field
+        },
+    }
+
+    result = compat._apply_character_updates(existing, updates)
+
+    # Immutable fields unchanged
+    assert result["saul"]["name"] == "Saul Goodman"
+    assert result["saul"]["age"] == "42"
+    assert result["saul"]["gender"] == "cis-male"
+    assert result["saul"]["personality"] == "Charming, fast-talking"
+    assert result["saul"]["background"] == "Former lawyer"
+    assert result["saul"]["appearance"] == "Slicked-back hair, flashy suit"
+    assert result["saul"]["speech_style"] == "Rapid-fire legalese"
+
+    # Mutable fields updated
+    assert result["saul"]["location"] == "courthouse"
+    assert result["saul"]["current_status"] == "on trial"
+    assert result["saul"]["evolving_personality"] == "Worn down by guilt"
+
+
+def test_apply_character_updates_new_char_gets_all_fields(session_factory):
+    """New characters should receive all fields including foundational ones."""
+    compat = _build_compat(session_factory)
+
+    existing = {}
+    updates = {
+        "mira": {
+            "name": "Mira",
+            "age": "31",
+            "gender": "trans-female",
+            "personality": "Quiet observer",
+            "background": "Unknown origins",
+            "appearance": "Dark cloak",
+            "speech_style": "Whispered fragments",
+            "location": "alley",
+        },
+    }
+
+    result = compat._apply_character_updates(existing, updates)
+
+    assert result["mira"]["name"] == "Mira"
+    assert result["mira"]["age"] == "31"
+    assert result["mira"]["gender"] == "trans-female"
+    assert result["mira"]["personality"] == "Quiet observer"
+    assert result["mira"]["background"] == "Unknown origins"
+    assert result["mira"]["appearance"] == "Dark cloak"
+    assert result["mira"]["speech_style"] == "Whispered fragments"
+    assert result["mira"]["location"] == "alley"
+
+
+# ---------------------------------------------------------------------------
+# tool_calls allowlist filtering and execution tests
+# ---------------------------------------------------------------------------
+
+
+def test_payload_to_output_filters_tool_calls_to_allowlist(session_factory, seed_campaign_and_actor):
+    """Only explicitly allowed inline final tool_calls should survive."""
+    completion = StubCompletionPort()
+    tool_llm = ToolAwareGameLLM(
+        session_factory=session_factory,
+        completion_port=completion,
+        temperature=0.8,
+        max_tokens=2048,
+    )
+    compat = _build_compat(session_factory)
+    tool_llm.bind_emulator(compat)
+
+    payload = {
+        "narration": "Test narration",
+        "state_update": {},
+        "tool_calls": [
+            {"tool_call": "sms_write", "thread": "saul", "from": "Saul", "to": "Dale", "message": "On my way."},
+            {"tool_call": "sms_schedule", "thread": "saul", "from": "Saul", "to": "Dale", "message": "Later.", "delay_seconds": 60},
+            {"tool_call": "plot_plan", "plans": [{"thread": "dock-9", "setup": "A debt comes due."}]},
+            {"tool_call": "chapter_plan", "action": "create", "chapter": {"slug": "arrival", "title": "Arrival"}},
+            {"tool_call": "song_search", "query": "The Cure Just Like Heaven"},
+            {"tool_call": "memory_search", "queries": ["danger"]},  # NOT in allowlist
+        ],
+    }
+
+    output = tool_llm._payload_to_output(payload, actor_id=seed_campaign_and_actor["actor_id"])
+    assert len(output.tool_calls) == 5
+    assert output.tool_calls[0]["tool_call"] == "sms_write"
+    assert output.tool_calls[1]["tool_call"] == "sms_schedule"
+    assert output.tool_calls[2]["tool_call"] == "plot_plan"
+    assert output.tool_calls[3]["tool_call"] == "chapter_plan"
+    assert output.tool_calls[4]["tool_call"] == "song_search"
+
+
+def test_tool_calls_sms_write_executed_in_complete_turn(session_factory, seed_campaign_and_actor):
+    """tool_calls with sms_write should actually persist the message."""
+
+    class SmsToolCallCompletionPort:
+        async def complete(self, system_prompt, prompt, *, temperature=0.8, max_tokens=2048):
+            return json.dumps({
+                "narration": "Saul fires off a quick text.",
+                "state_update": {
+                    "game_time": {"day": 1, "hour": 10, "minute": 0, "day_of_week": "monday", "period": "morning", "date_label": "Monday, Day 1, Morning"},
+                },
+                "summary_update": "Saul texted Dale.",
+                "tool_calls": [
+                    {
+                        "tool_call": "sms_write",
+                        "thread": "dale",
+                        "from": "Saul",
+                        "to": "Dale",
+                        "message": "Meet me at Dock 9.",
+                    },
+                ],
+            })
+
+    completion = SmsToolCallCompletionPort()
+    tool_llm = ToolAwareGameLLM(
+        session_factory=session_factory,
+        completion_port=completion,
+        temperature=0.8,
+        max_tokens=2048,
+    )
+    compat = _build_compat(session_factory, completion_port=completion)
+    tool_llm.bind_emulator(compat)
+
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    # Ensure a Player row exists — complete_turn queries Player by campaign+actor.
+    compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+
+    async def run_test():
+        class _Ctx:
+            def __init__(self, campaign_id, actor_id, action):
+                self.campaign_id = campaign_id
+                self.actor_id = actor_id
+                self.action = action
+                self.session_id = None
+                self.player_state = {}
+                self.campaign_state = {}
+
+        ctx = _Ctx(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            action="text Dale",
+        )
+        output = await tool_llm.complete_turn(ctx)
+        assert output.narration == "Saul fires off a quick text."
+        assert len(output.tool_calls) == 1
+
+        # Verify the SMS was actually persisted
+        _key, _label, messages = compat.read_sms_thread(campaign.id, "dale", limit=10)
+        assert len(messages) >= 1
+        assert any(m["from"] == "Saul" and "Dock 9" in m["message"] for m in messages)
+
+    asyncio.run(run_test())
+
+
+def test_tool_calls_plot_and_chapter_plan_execute_in_complete_turn(
+    session_factory,
+    seed_campaign_and_actor,
+):
+    """Inline final-stage plot/chapter planning calls should persist state."""
+
+    class PlotAndChapterToolCallCompletionPort:
+        async def complete(self, system_prompt, prompt, *, temperature=0.8, max_tokens=2048):
+            return json.dumps({
+                "narration": "The walk around the district clarifies the next arc.",
+                "state_update": {
+                    "game_time": {
+                        "day": 1,
+                        "hour": 10,
+                        "minute": 0,
+                        "day_of_week": "monday",
+                        "period": "morning",
+                        "date_label": "Monday, Day 1, Morning",
+                    },
+                },
+                "summary_update": "A new thread and chapter direction emerge.",
+                "tool_calls": [
+                    {
+                        "tool_call": "plot_plan",
+                        "plans": [
+                            {
+                                "thread": "dock-debt",
+                                "setup": "Someone from Dock 9 wants payment.",
+                                "intended_payoff": "The collector arrives in person.",
+                                "target_turns": 3,
+                            },
+                        ],
+                    },
+                    {
+                        "tool_call": "chapter_plan",
+                        "action": "create",
+                        "chapter": {
+                            "slug": "dock-9-pressure",
+                            "title": "Dock 9 Pressure",
+                            "summary": "Debt pressure tightens around the player.",
+                            "current_scene": "dock-9-street",
+                        },
+                    },
+                ],
+            })
+
+    completion = PlotAndChapterToolCallCompletionPort()
+    tool_llm = ToolAwareGameLLM(
+        session_factory=session_factory,
+        completion_port=completion,
+        temperature=0.8,
+        max_tokens=2048,
+    )
+    compat = _build_compat(session_factory, completion_port=completion)
+    tool_llm.bind_emulator(compat)
+
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+
+    with session_factory() as session:
+        row = session.get(Campaign, campaign.id)
+        state = json.loads(row.state_json or "{}")
+        state["on_rails"] = False
+        row.state_json = json.dumps(state)
+        session.commit()
+
+    async def run_test():
+        class _Ctx:
+            def __init__(self, campaign_id, actor_id, action):
+                self.campaign_id = campaign_id
+                self.actor_id = actor_id
+                self.action = action
+                self.session_id = None
+                self.player_state = {}
+                self.campaign_state = {}
+
+        ctx = _Ctx(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            action="walk around",
+        )
+        output = await tool_llm.complete_turn(ctx)
+        assert output.narration == "The walk around the district clarifies the next arc."
+        assert [tc["tool_call"] for tc in output.tool_calls] == ["plot_plan", "chapter_plan"]
+
+    asyncio.run(run_test())
+
+    with session_factory() as session:
+        row = session.get(Campaign, campaign.id)
+        state = json.loads(row.state_json or "{}")
+        assert state["_plot_threads"]["dock-debt"]["setup"] == "Someone from Dock 9 wants payment."
+        assert state["_chapter_plan"]["dock-9-pressure"]["title"] == "Dock 9 Pressure"
+
+
+def test_song_search_tool_posts_channel_link(monkeypatch, session_factory, seed_campaign_and_actor):
+    notification_port = StubNotificationPort()
+    compat = _build_compat(session_factory, notification_port=notification_port)
+
+    monkeypatch.setattr(
+        "text_game_engine.tool_aware_llm._search_youtube_first_result",
+        lambda query: {
+            "title": "Just Like Heaven",
+            "channel": "The Cure",
+            "url": "https://www.youtube.com/watch?v=test-song",
+        },
+    )
+
+    completion = StubCompletionPort()
+    tool_llm = ToolAwareGameLLM(
+        session_factory=session_factory,
+        completion_port=completion,
+        temperature=0.8,
+        max_tokens=2048,
+    )
+    tool_llm.bind_emulator(compat)
+
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+
+    async def run_test():
+        result = await tool_llm._execute_tool_call(
+            campaign.id,
+            {
+                "tool_call": "song_search",
+                "query": "The Cure Just Like Heaven",
+                "sender": "Simone",
+                "message": "For the walk home.",
+            },
+            actor_id=seed_campaign_and_actor["actor_id"],
+        )
+        assert "SONG_SEARCH_RESULT:" in result
+        assert '"delivered":true' in result.lower()
+
+    asyncio.run(run_test())
+
+    assert len(notification_port.channel_messages) == 1
+    sent = notification_port.channel_messages[0]
+    assert sent["campaign_id"] == campaign.id
+    assert "**[Song] Simone**" in sent["message"]
+    assert "For the walk home." in sent["message"]
+    assert "Just Like Heaven - The Cure" in sent["message"]
+    assert "https://www.youtube.com/watch?v=test-song" in sent["message"]
+
+
+def test_song_search_tool_falls_back_to_youtube_results_url_on_lookup_failure(
+    monkeypatch,
+    session_factory,
+    seed_campaign_and_actor,
+):
+    notification_port = StubNotificationPort()
+    compat = _build_compat(session_factory, notification_port=notification_port)
+
+    monkeypatch.setattr(
+        "text_game_engine.tool_aware_llm._search_youtube_first_result",
+        lambda query: {
+            "title": query,
+            "channel": "",
+            "url": "https://www.youtube.com/results?search_query=Rush+YYZ",
+        },
+    )
+
+    completion = StubCompletionPort()
+    tool_llm = ToolAwareGameLLM(
+        session_factory=session_factory,
+        completion_port=completion,
+        temperature=0.8,
+        max_tokens=2048,
+    )
+    tool_llm.bind_emulator(compat)
+
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+
+    async def run_test():
+        result = await tool_llm._execute_tool_call(
+            campaign.id,
+            {
+                "tool_call": "song_search",
+                "query": "Rush YYZ",
+            },
+            actor_id=seed_campaign_and_actor["actor_id"],
+        )
+        assert "SONG_SEARCH_RESULT:" in result
+        assert '"delivered":true' in result.lower()
+
+    asyncio.run(run_test())
+
+    assert len(notification_port.channel_messages) == 1
+    sent = notification_port.channel_messages[0]["message"]
+    assert "Rush YYZ" in sent
+    assert "https://www.youtube.com/results?search_query=Rush+YYZ" in sent
+
+
+def test_song_search_tool_neutralizes_discord_mentions_and_skips_duplicate_title(
+    monkeypatch,
+    session_factory,
+    seed_campaign_and_actor,
+):
+    notification_port = StubNotificationPort()
+    compat = _build_compat(session_factory, notification_port=notification_port)
+
+    monkeypatch.setattr(
+        "text_game_engine.tool_aware_llm._search_youtube_first_result",
+        lambda query: {
+            "title": "https://www.youtube.com/watch?v=abc123",
+            "channel": "",
+            "url": "https://www.youtube.com/watch?v=abc123",
+        },
+    )
+
+    completion = StubCompletionPort()
+    tool_llm = ToolAwareGameLLM(
+        session_factory=session_factory,
+        completion_port=completion,
+        temperature=0.8,
+        max_tokens=2048,
+    )
+    tool_llm.bind_emulator(compat)
+
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+
+    async def run_test():
+        result = await tool_llm._execute_tool_call(
+            campaign.id,
+            {
+                "tool_call": "song_search",
+                "query": "https://www.youtube.com/watch?v=abc123",
+                "sender": "@everyone Penny",
+                "message": "listen <@1234567890> now",
+            },
+            actor_id=seed_campaign_and_actor["actor_id"],
+        )
+        assert "SONG_SEARCH_RESULT:" in result
+        assert '"delivered":true' in result.lower()
+
+    asyncio.run(run_test())
+
+    assert len(notification_port.channel_messages) == 1
+    sent = notification_port.channel_messages[0]["message"]
+    assert "@\u200beveryone Penny" in sent
+    assert "<@\u200b1234567890>" in sent
+    assert sent.count("https://www.youtube.com/watch?v=abc123") == 1
+
+
+def test_song_search_direct_url_rejects_non_youtube_hosts():
+    from text_game_engine.tool_aware_llm import _search_youtube_first_result
+
+    result = _search_youtube_first_result("https://example.com/phish")
+    assert isinstance(result, dict)
+    assert result["url"] == "https://www.youtube.com/results?search_query=https%3A%2F%2Fexample.com%2Fphish"
+
+
+def test_song_search_tool_times_out_cleanly(monkeypatch, session_factory, seed_campaign_and_actor):
+    notification_port = StubNotificationPort()
+    compat = _build_compat(session_factory, notification_port=notification_port)
+
+    async def run_test():
+        async def fake_wait_for(awaitable, timeout):
+            raise asyncio.TimeoutError()
+
+        monkeypatch.setattr("text_game_engine.tool_aware_llm.asyncio.wait_for", fake_wait_for)
+
+        completion = StubCompletionPort()
+        tool_llm = ToolAwareGameLLM(
+            session_factory=session_factory,
+            completion_port=completion,
+            temperature=0.8,
+            max_tokens=2048,
+        )
+        tool_llm.bind_emulator(compat)
+
+        campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+        result = await tool_llm._execute_tool_call(
+            campaign.id,
+            {"tool_call": "song_search", "query": "Rush YYZ"},
+            actor_id=seed_campaign_and_actor["actor_id"],
+        )
+        assert "found=false" in result
+        assert "timeout=true" in result
+
+    asyncio.run(run_test())
+    assert notification_port.channel_messages == []
+
+
+def test_tool_calls_song_search_executed_in_complete_turn(
+    monkeypatch,
+    session_factory,
+    seed_campaign_and_actor,
+):
+    notification_port = StubNotificationPort()
+    monkeypatch.setattr(
+        "text_game_engine.tool_aware_llm._search_youtube_first_result",
+        lambda query: {
+            "title": "Bizarre Love Triangle",
+            "channel": "New Order",
+            "url": "https://www.youtube.com/watch?v=triangle",
+        },
+    )
+
+    class SongToolCallCompletionPort:
+        async def complete(self, system_prompt, prompt, *, temperature=0.8, max_tokens=2048):
+            return json.dumps({
+                "narration": "She sends the track without comment.",
+                "state_update": {
+                    "game_time": {
+                        "day": 1,
+                        "hour": 10,
+                        "minute": 0,
+                        "day_of_week": "monday",
+                        "period": "morning",
+                        "date_label": "Monday, Day 1, Morning",
+                    },
+                },
+                "summary_update": "A song link lands in the thread.",
+                "tool_calls": [
+                    {
+                        "tool_call": "song_search",
+                        "query": "New Order Bizarre Love Triangle",
+                        "sender": "Penny",
+                        "message": "This one.",
+                    },
+                ],
+            })
+
+    completion = SongToolCallCompletionPort()
+    tool_llm = ToolAwareGameLLM(
+        session_factory=session_factory,
+        completion_port=completion,
+        temperature=0.8,
+        max_tokens=2048,
+    )
+    compat = _build_compat(
+        session_factory,
+        completion_port=completion,
+        notification_port=notification_port,
+    )
+    tool_llm.bind_emulator(compat)
+
+    campaign = compat.get_or_create_campaign("default", "main", seed_campaign_and_actor["actor_id"])
+    compat.get_or_create_player(campaign.id, seed_campaign_and_actor["actor_id"])
+
+    async def run_test():
+        class _Ctx:
+            def __init__(self, campaign_id, actor_id, action):
+                self.campaign_id = campaign_id
+                self.actor_id = actor_id
+                self.action = action
+                self.session_id = None
+                self.player_state = {}
+                self.campaign_state = {}
+
+        ctx = _Ctx(
+            campaign_id=campaign.id,
+            actor_id=seed_campaign_and_actor["actor_id"],
+            action="text back",
+        )
+        output = await tool_llm.complete_turn(ctx)
+        assert len(output.tool_calls) == 1
+        assert output.tool_calls[0]["tool_call"] == "song_search"
+
+    asyncio.run(run_test())
+
+    assert len(notification_port.channel_messages) == 1
+    sent = notification_port.channel_messages[0]["message"]
+    assert "**[Song] Penny**" in sent
+    assert "This one." in sent
+    assert "Bizarre Love Triangle - New Order" in sent
+    assert "https://www.youtube.com/watch?v=triangle" in sent
+
+
+# ---------------------------------------------------------------------------
+# SMS empty-thread filtering tests
+# ---------------------------------------------------------------------------
+
+
+def test_sms_list_excludes_threads_with_zero_messages(session_factory):
+    """Threads that have 0 messages (or only empty-text messages) must not
+    appear in the sms_list output."""
+    compat = _build_compat(session_factory)
+
+    # Simulate campaign state with a mixture of real and ghost threads.
+    campaign_state = {
+        compat.SMS_STATE_KEY: {
+            "harry": {"label": "Harry", "messages": []},  # empty — should be excluded
+            "dawn": {
+                "label": "Dawn",
+                "messages": [{"message": "", "from": "Dawn", "to": "You"}],  # blank text
+            },
+            "saul": {
+                "label": "Saul",
+                "messages": [
+                    {
+                        "from": "Saul",
+                        "to": "Dale",
+                        "message": "Meet at Dock 9.",
+                        "day": 1,
+                        "hour": 10,
+                        "minute": 0,
+                        "turn_id": 1,
+                        "seq": 1,
+                    }
+                ],
+            },
+        }
+    }
+
+    threads = compat._sms_threads_from_state(campaign_state)
+    assert "harry" not in threads, "Empty-messages thread should be excluded from _sms_threads_from_state"
+    assert "dawn" not in threads, "Blank-text-only thread should be excluded from _sms_threads_from_state"
+    assert "saul" in threads, "Thread with real messages should be present"
+
+    listed = compat._sms_list_threads(campaign_state, wildcard="*", limit=20)
+    thread_keys = [t["thread"] for t in listed]
+    assert "harry" not in thread_keys, "Empty thread should not appear in sms_list"
+    assert "dawn" not in thread_keys, "Blank-text thread should not appear in sms_list"
+    assert "saul" in thread_keys, "Thread with messages should appear in sms_list"
+    assert listed[0]["count"] == 1
+    assert "Dock 9" in listed[0]["last_preview"]
+
+
+def test_scene_image_reference_prompt_uses_image_1_preserve_prefix_and_short_names(session_factory):
+    compat = _build_compat(session_factory)
+
+    prompt = compat._compose_scene_prompt_with_references(
+        "Inside the amber resonance chamber.",
+        has_room_reference=True,
+        avatar_refs=[
+            {
+                "name": "Dawn Preston the androgynous sibling of Chace Preston",
+            }
+        ],
+    )
+
+    assert compat.SCENE_IMAGE_PRESERVE_PREFIX == "preserving all scene image details from scene in image 1"
+    assert "persistent room layout and lighting anchor" not in prompt
+    assert "Render Dawn Preston to match the person in image 2." in prompt
+    assert "Dawn Preston the androgynous sibling of Chace Preston" not in prompt
+
+
+def test_sms_unread_notification_uses_bilateral_thread_label(session_factory):
+    compat = _build_compat(session_factory)
+    campaign_state = {
+        compat.SMS_STATE_KEY: {
+            "chace-actor-1": {
+                "label": "chace",
+                "owner_actor_id": "1",
+                "messages": [
+                    {
+                        "from": "Gwen",
+                        "to": "Chace Preston",
+                        "message": "Where are you?",
+                        "day": 138,
+                        "hour": 18,
+                        "minute": 48,
+                        "turn_id": 22097,
+                        "seq": 1,
+                    }
+                ],
+            }
+        }
+    }
+
+    notice = compat._sms_unread_hourly_notification(
+        campaign_state,
+        actor_id="1",
+        player_state={"character_name": "Chace Preston"},
+        game_time={"day": 138, "hour": 18, "minute": 48},
+    )
+
+    assert notice is not None
+    assert "Unread SMS: 1 message(s) in 1 thread(s)" in notice
+    assert "(chace-preston↔gwen)" in notice
