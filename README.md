@@ -131,4 +131,4 @@ Notes:
 
 [2] Claude note: XML section wrapping plus `<example>`-style tool/output examples improved structure following, but did not fully solve weak adult-scene handling.
 
-<!-- draft note 169 -->
+<!-- draft note 170 -->
