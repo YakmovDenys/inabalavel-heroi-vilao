@@ -147,3 +147,37 @@ For campaigns like Happy Tavern, use separate attachments:
 
 1. A story/setup prompt file for the generator-facing framing.
 2. A rulebook file for canonical searchable facts.
+
+That separation gives the best results:
+
+- setup/story prompt shapes the campaign premise and tone
+- rulebook material becomes concise source memory for `source_browse` and
+  `memory_search`
+
+## Happy Tavern Example Split
+
+Use a story/setup attachment for material like:
+
+- `HAPPY TAVERN 2.0 - STORY GENERATOR PROMPT`
+- `PLAYER CHARACTER`
+- `TONIGHT'S STATE`
+- `EPISODE STRUCTURE`
+- `OPENING SCENE`
+
+Use a rulebook attachment for material like:
+
+- `TONE: ...`
+- `TONE-RULES: ...`
+- `CHAR-MONET: ...`
+- `SETTING-ROOM2: ...`
+- `BLUE-ROOM-RULES: ...`
+- `RED-ROOM-AND-TAVERN: ...`
+
+## Authoring Checklist
+
+- One attachment, one dominant format.
+- Make the first chunk representative of the whole file.
+- Use separate files for story/setup and rulebook canon.
+- Use `KEY: value` lines for anything you want treated as concise searchable canon.
+- Keep rulebook keys stable and predictable.
+- Avoid mixing long prose paragraphs into the top of a rulebook file.
