@@ -4137,3 +4137,485 @@ class ToolAwareGameLLM:
                     viewer_slug=viewer_slug,
                     viewer_location_key=viewer_location_key,
                     viewer_private_context_key=viewer_private_context_key,
+                    scene_npc_slugs=_lcd_slugs,
+                    recent_turn_window=0,
+                    max_chars=emulator.MAX_SUMMARY_CHARS,  # noqa: SLF001
+                )
+                lcd_recent_limit = max(
+                    int(getattr(emulator, "MAX_LCD_RECENT_TURNS", 8) or 8), 4
+                )
+                recent_window_turns = list(turns or [])
+                first_recent_window_turn_id: int | None = None
+                if _lcd_slugs:
+                    recent_window_candidates = [
+                        turn
+                        for turn in recent_window_turns
+                        if emulator._turn_visible_in_recent_turns_context(  # noqa: SLF001
+                            turn,
+                            viewer_actor_id=actor_id,
+                            viewer_slug=viewer_slug,
+                            viewer_location_key=viewer_location_key,
+                            viewer_private_context_key=viewer_private_context_key,
+                        )
+                    ]
+                    if len(recent_window_candidates) > lcd_recent_limit:
+                        recent_window_candidates = recent_window_candidates[-lcd_recent_limit:]
+                    recent_window_turns = recent_window_candidates
+                    for turn in recent_window_turns:
+                        turn_id = int(getattr(turn, "id", 0) or 0)
+                        if turn_id > 0:
+                            first_recent_window_turn_id = turn_id
+                            break
+                shared_recent = emulator._recent_turns_text_for_viewer(  # noqa: SLF001
+                    campaign,
+                    recent_window_turns,
+                    viewer_actor_id=actor_id,
+                    viewer_slug=viewer_slug,
+                    viewer_location_key=viewer_location_key,
+                    viewer_private_context_key=viewer_private_context_key,
+                    requested_player_slugs=set(),
+                    requested_npc_slugs=scene_npc_slugs,
+                    scene_npc_slugs=_lcd_slugs,
+                )
+                _recent_lines = [
+                    ln for ln in str(shared_recent or "").splitlines() if ln.strip()
+                ]
+                if len(_recent_lines) > lcd_recent_limit:
+                    shared_recent = "\n".join(_recent_lines[-lcd_recent_limit:])
+                shared_recent = emulator._strip_emotives_from_recent_turn_jsonl(shared_recent)  # noqa: SLF001
+                if not reasoning_history_enabled:
+                    shared_recent = emulator._strip_reasoning_from_recent_turn_jsonl(shared_recent)  # noqa: SLF001
+                shared_recent_texts: set[str] = set()
+                shared_recent_turn_ids: set[int] = set()
+                for line in str(shared_recent or "").splitlines():
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        payload = json.loads(stripped)
+                    except Exception:
+                        continue
+                    if not isinstance(payload, dict):
+                        continue
+                    text_value = str(payload.get("text") or "").strip()
+                    if text_value:
+                        shared_recent_texts.add(text_value)
+                    try:
+                        turn_id = int(payload.get("turn_id") or 0)
+                    except Exception:
+                        turn_id = 0
+                    if turn_id > 0:
+                        shared_recent_turn_ids.add(turn_id)
+                if shared_summary and not _lcd_slugs:
+                    deduped_summary_lines = [
+                        line
+                        for line in str(shared_summary).splitlines()
+                        if line.strip() and line.strip() not in shared_recent_texts
+                    ]
+                    shared_summary = "\n".join(deduped_summary_lines).strip()
+                if _lcd_slugs:
+                    _clean_final_user_prompt = re.sub(
+                        r"(?m)^WORLD_SUMMARY(?:_FINAL)?:[^\n]*\n?",
+                        "",
+                        _clean_final_user_prompt,
+                    )
+                    _shared_context_block = (
+                        f"\nSCENE_PARTICIPANTS_LCD: speakers={sorted(_ready_speakers)} listeners={sorted(_ready_listeners)}\n"
+                        "The following WORLD_SUMMARY and RECENT_TURNS are filtered to the LOWEST COMMON DENOMINATOR — "
+                        "only events that ALL named participants would plausibly know about. "
+                        "Use this as the shared pool for common knowledge in the scene.\n"
+                        f"\nWORLD_SUMMARY_LCD: {shared_summary or '(empty)'}\n"
+                        f"\nRECENT_TURNS_LCD:\n{shared_recent}\n"
+                    )
+                elif shared_recent and shared_recent != "None":
+                    _shared_context_block = (
+                        f"\nWORLD_SUMMARY_FINAL: {shared_summary or '(empty)'}\n"
+                        f"\nRECENT_TURNS_FINAL:\n{shared_recent}\n"
+                    )
+                shared_recent_lines = {
+                    line.strip()
+                    for line in str(shared_recent or "").splitlines()
+                    if line.strip()
+                }
+                speaker_line_limit = max(
+                    int(getattr(emulator, "MAX_SPEAKER_CONTINUITY_TURNS", 12) or 12), 4
+                )
+                speaker_blocks: list[str] = []
+                emitted_speaker_lines: set[str] = set()
+                for speaker_slug in sorted(speaker_npc_slugs):
+                    speaker_recent = emulator._recent_turns_text_for_viewer(  # noqa: SLF001
+                        campaign,
+                        turns,
+                        viewer_actor_id=actor_id,
+                        viewer_slug=viewer_slug,
+                        viewer_location_key=viewer_location_key,
+                        viewer_private_context_key=viewer_private_context_key,
+                        requested_player_slugs=set(),
+                        requested_npc_slugs={speaker_slug},
+                        scene_npc_slugs=None,
+                        focus_on_requested_receivers=True,
+                    )
+                    if not reasoning_history_enabled:
+                        speaker_recent = emulator._strip_reasoning_from_recent_turn_jsonl(speaker_recent)  # noqa: SLF001
+                    speaker_recent = emulator._strip_emotives_from_recent_turn_jsonl(speaker_recent)  # noqa: SLF001
+                    if speaker_recent and speaker_recent != "None":
+                        deduped_speaker_lines = []
+                        for line in str(speaker_recent).splitlines():
+                            stripped = line.strip()
+                            if (
+                                not stripped
+                                or stripped in shared_recent_lines
+                                or stripped in emitted_speaker_lines
+                            ):
+                                continue
+                            try:
+                                line_payload = json.loads(stripped)
+                            except Exception:
+                                line_payload = None
+                            if isinstance(line_payload, dict):
+                                try:
+                                    line_turn_id = int(line_payload.get("turn_id") or 0)
+                                except Exception:
+                                    line_turn_id = 0
+                                if (
+                                    line_turn_id > 0
+                                    and (
+                                        line_turn_id in shared_recent_turn_ids
+                                        or (
+                                            first_recent_window_turn_id is not None
+                                            and line_turn_id >= first_recent_window_turn_id
+                                        )
+                                    )
+                                ):
+                                    continue
+                            deduped_speaker_lines.append(line)
+                        if not deduped_speaker_lines:
+                            continue
+                        if len(deduped_speaker_lines) > speaker_line_limit:
+                            deduped_speaker_lines = deduped_speaker_lines[-speaker_line_limit:]
+                        emitted_speaker_lines.update(
+                            line.strip() for line in deduped_speaker_lines
+                        )
+                        speaker_blocks.append(
+                            f"SPEAKER_CONTINUITY[{speaker_slug}]:\n"
+                            + "\n".join(deduped_speaker_lines)
+                            + "\n"
+                        )
+                if speaker_blocks:
+                    _multi_speaker_rule = ""
+                    if len(speaker_blocks) > 1:
+                        _multi_speaker_rule = (
+                            "\nCROSS-NPC ANTI-ECHO: When multiple NPCs speak or act in the same turn, "
+                            "each NPC must react differently. They must NOT echo, paraphrase, or mirror "
+                            "each other's sentiment, stance, phrasing, or emotional register. "
+                            "Each speaker should foreground a different concern, priority, or personality facet. "
+                            "If one NPC has already reacted to the player's action, the next NPC must add "
+                            "something new — a different angle, a complication, a contradiction, a practical "
+                            "detail, or conspicuous silence. Two NPCs saying roughly the same thing in "
+                            "different words is a failure mode.\n"
+                        )
+                    _speaker_continuity_block = (
+                        "\nSPEAKER_CONTINUITY_RULES:\n"
+                        "Each SPEAKER_CONTINUITY block is extra continuity for that named speaker only. "
+                        "RECENT_TURNS_LCD is the primary chronological sequence; use SPEAKER_CONTINUITY only for context from before the first turn in the raw recent-turn window, or for unsequenced speaker-private context that cannot be placed in that recent window. "
+                        "That speaker may use it to decide what to reveal, conceal, or emphasize. "
+                        "Do NOT let listeners or silent bystanders act on a speaker's private continuity unless they were independently involved in those same events.\n"
+                        + _multi_speaker_rule
+                        + "\n"
+                        + "\n".join(speaker_blocks)
+                    )
+            final_output_contract = (
+                "RESEARCH_COMPLETE: Context gathering is complete.\n"
+                "Do NOT call any more tools now. Return final narration/state JSON directly.\n"
+                "A standalone {\"tool_call\": \"...\"} response is invalid in this stage.\n"
+                "REQUIRED fields: reasoning, scene_output, state_update (with game_time), summary_update.\n"
+                "OPTIONAL: set_timer_delay + set_timer_event (include these in the SAME JSON object "
+                "to schedule a timed event when the world has external pressure that would escalate without player input). "
+                "Also optional: set_timer_interruptible, set_timer_interrupt_action, set_timer_interrupt_scope.\n"
+                "scene_output MUST be an object with keys location_key, context_key, and beats.\n"
+                "beats MUST be an array of 1 to 2 beat objects; scene_output as a plain string is invalid.\n"
+                "narration is optional when scene_output is present; prefer omitting it and let the harness render beat text.\n"
+            )
+            quality_pass_prompt = (
+                "QUALITY_PASS:\n"
+                "Before returning final JSON, silently revise the turn once.\n"
+                "Do not take the first obvious phrasing. Replace generic emotional beats, repeated gestures, recap, and filler "
+                "with one character-specific action, admission, refusal, tactic, or concrete change.\n"
+                "Every speaking NPC must contribute something new that only that character would say or do in this situation.\n"
+                "NPC self-interest rule: by default, NPCs respond from their own lives, dreams, obligations, fears, "
+                "comfort, survival, ambition, curiosity, pride, routines, and boundaries first. "
+                "Do not make an NPC primarily optimize for the player's emotional arc, convenience, desire, or plan unless "
+                "the character card, autobiography, relationship history, or immediate circumstance establishes that kind of selflessness, duty, devotion, coercion, or dependence. "
+                "Help, loyalty, tenderness, lust, and sacrifice are valid only when they still feel like that NPC pursuing or protecting something of their own.\n"
+                "If the draft feels like a continuation of your last few outputs, rewrite the shape before returning it.\n"
+            )
+            finalize_prompt = (
+                f"{_clean_final_user_prompt}\n"
+                f"{_clean_tool_history}\n\n"
+                + final_output_contract
+                + _pc_reminder
+                + _shared_context_block
+                + _speaker_continuity_block
+                + _final_character_cards_block
+                + _final_location_cards_block
+                + (f"\n{_final_prompt_tail}\n" if _final_prompt_tail else "")
+                + quality_pass_prompt
+                + emulator.WRITING_CRAFT_PROMPT
+            )
+            self._game_log(f"FINALIZATION REQUEST campaign={campaign_id}", f"SYSTEM:\n{final_system_prompt}\n\nUSER:\n{finalize_prompt}")
+            finalized = await self._complete_narration(
+                final_system_prompt,
+                finalize_prompt,
+                temperature=self._temperature,
+                max_tokens=self._max_tokens,
+            )
+            self._game_log(f"FINALIZATION RESPONSE campaign={campaign_id}", finalized or "(empty)")
+            finalized_payload = self._parse_model_payload(finalized)
+            if finalized_payload is not None and not emulator._is_tool_call(finalized_payload):  # noqa: SLF001
+                payload = finalized_payload
+
+        final_output_contract = (
+            "RESEARCH_COMPLETE: Context gathering is complete.\n"
+            "Do NOT call any more tools now. Return final narration/state JSON directly.\n"
+            "A standalone {\"tool_call\": \"...\"} response is invalid in this stage.\n"
+            "REQUIRED fields: reasoning, scene_output, state_update (with game_time), summary_update.\n"
+            "OPTIONAL: set_timer_delay + set_timer_event (include these in the SAME JSON object "
+            "to schedule a timed event when the world has external pressure that would escalate without player input). "
+            "Also optional: set_timer_interruptible, set_timer_interrupt_action, set_timer_interrupt_scope.\n"
+            "scene_output MUST be an object with keys location_key, context_key, and beats.\n"
+            "beats MUST be an array of 1 to 2 beat objects; scene_output as a plain string is invalid.\n"
+            "narration is optional when scene_output is present; prefer omitting it and let the harness render beat text.\n"
+        )
+
+        if self._is_emptyish_payload(payload):
+            await _notify_progress(progress, "refining")
+            repair_rejection_note = ""
+            for attempt in range(3):
+                self._bump_auto_fix_counter(campaign_id, "empty_response_repair_retry")
+                repair_prompt = (
+                    f"{user_prompt}\n"
+                    f"{tool_history}\n\n"
+                    + final_output_contract
+                    + repair_rejection_note
+                    + "OUTPUT_VALIDATION_FAILED: previous response was too empty.\n"
+                    "Follow the same JSON contract above.\n"
+                    "If the turn is mostly OOC, low-motion, or intentionally minimal, one concise valid beat is enough.\n"
+                    "Do not invent extra scene action just to satisfy this retry.\n"
+                )
+                self._game_log(
+                    f"EMPTY RESPONSE REPAIR campaign={campaign_id} attempt={attempt + 1}",
+                    repair_prompt,
+                )
+                repaired = await self._complete_narration(
+                    final_system_prompt,
+                    repair_prompt,
+                    temperature=max(0.1, self._temperature - 0.1),
+                    max_tokens=self._max_tokens,
+                )
+                self._game_log(
+                    f"EMPTY RESPONSE REPAIR RESPONSE campaign={campaign_id} attempt={attempt + 1}",
+                    repaired or "(empty)",
+                )
+                repaired_payload = self._parse_model_payload(repaired)
+                if repaired_payload is None:
+                    continue
+                if emulator._is_tool_call(repaired_payload):  # noqa: SLF001
+                    tool_name = str(repaired_payload.get("tool_call") or "").strip() or "unknown"
+                    self._bump_auto_fix_counter(campaign_id, "final_repair_tool_call_rejected")
+                    repair_rejection_note = (
+                        f"FINAL_STAGE_TOOL_CALL_REJECTED: previous repair returned standalone tool_call={tool_name}. "
+                        "No research tools are available during final repair. Return the required final narration/state JSON now, "
+                        "with no standalone tool_call.\n"
+                    )
+                    continue
+                payload = repaired_payload
+                if not self._is_emptyish_payload(payload):
+                    break
+
+        narration = str(payload.get("narration") or "")
+        if self._narration_has_explicit_clock_time(narration) and not self._action_requests_clock_time(action_text):
+            await _notify_progress(progress, "refining")
+            self._bump_auto_fix_counter(campaign_id, "clock_drift_retry")
+            clock_prompt = (
+                f"{user_prompt}\n"
+                f"{tool_history}\n\n"
+                "OUTPUT_VALIDATION_FAILED: Do not invent explicit HH:MM clock timestamps unless asked.\n"
+                "Use canonical CURRENT_GAME_TIME or omit exact times.\n"
+                "Return ONLY final JSON (no tool_call) with reasoning.\n"
+            )
+            self._game_log(f"CLOCK DRIFT RETRY campaign={campaign_id}", clock_prompt)
+            clock_retry = await self._complete_narration(
+                system_prompt,
+                clock_prompt,
+                temperature=max(0.1, self._temperature - 0.1),
+                max_tokens=self._max_tokens,
+            )
+            self._game_log(f"CLOCK DRIFT RETRY RESPONSE campaign={campaign_id}", clock_retry or "(empty)")
+            clock_payload = self._parse_model_payload(clock_retry)
+            if clock_payload is not None and not emulator._is_tool_call(clock_payload):  # noqa: SLF001
+                payload = clock_payload
+
+        # Planning enforcement disabled: the keyword heuristic in
+        # _looks_like_major_narrative_beat was far too broad (matching
+        # "results", "truth", "escape", any calendar update, any scene
+        # change) and fired an extra LLM round-trip on nearly every
+        # substantive turn.  The LLM already has plot_plan /
+        # consequence_log / chapter_plan tools available during the
+        # normal tool loop and uses them when appropriate.
+
+        # Attach research-phase SMS writes so complete_turn can dedup
+        # against final inline tool_calls.
+        if research_sms_writes:
+            payload["_research_sms_writes"] = research_sms_writes
+        return payload
+
+    async def complete_turn(self, context, *, progress: ProgressCallback | None = None) -> LLMTurnOutput:
+        emulator = self._emulator
+        if emulator is None:
+            logger.warning("complete_turn: emulator is None → DeterministicLLM fallback (campaign=%s)", context.campaign_id)
+            return await self._fallback.complete_turn(context)
+
+        with self._session_factory() as session:
+            campaign = session.get(Campaign, context.campaign_id)
+            if campaign is None:
+                logger.warning("complete_turn: campaign %s not found → DeterministicLLM fallback", context.campaign_id)
+                return await self._fallback.complete_turn(context)
+            player = (
+                session.query(Player)
+                .filter(Player.campaign_id == context.campaign_id)
+                .filter(Player.actor_id == context.actor_id)
+                .first()
+            )
+            if player is None:
+                logger.warning("complete_turn: player not found (campaign=%s actor=%s) → DeterministicLLM fallback", context.campaign_id, context.actor_id)
+                return await self._fallback.complete_turn(context)
+            turns = (
+                session.query(Turn)
+                .filter(Turn.campaign_id == context.campaign_id)
+                .order_by(Turn.id.desc())
+                .limit(emulator.MAX_RECENT_TURNS)
+                .all()
+            )
+            turns.reverse()
+
+        try:
+            turn_visibility_default = self._resolve_turn_visibility_default(
+                context.session_id,
+                campaign_id=context.campaign_id,
+            )
+            system_prompt, user_prompt = emulator.build_prompt(
+                campaign,
+                player,
+                context.action,
+                turns,
+                turn_visibility_default=turn_visibility_default,
+                prompt_stage=emulator.PROMPT_STAGE_RESEARCH,
+            )
+            final_system_prompt, final_user_prompt = emulator.build_prompt(
+                campaign,
+                player,
+                context.action,
+                turns,
+                turn_visibility_default=turn_visibility_default,
+                prompt_stage=emulator.PROMPT_STAGE_FINAL,
+            )
+            logger.debug("complete_turn: resolving payload for campaign=%s actor=%s action=%s", context.campaign_id, context.actor_id, (context.action or "")[:80])
+            payload = await self._resolve_payload(
+                context.campaign_id,
+                context.actor_id,
+                context.action,
+                system_prompt,
+                user_prompt,
+                final_system_prompt,
+                final_user_prompt,
+                progress=progress,
+            )
+            if payload is None:
+                logger.warning("complete_turn: _resolve_payload returned None → DeterministicLLM fallback (campaign=%s)", context.campaign_id)
+                return await self._fallback.complete_turn(context)
+            logger.debug(
+                "complete_turn: _resolve_payload succeeded, keys=%s narration_len=%d, calling _payload_to_output (campaign=%s)",
+                list(payload.keys())[:10],
+                len(str(payload.get("narration") or "")),
+                context.campaign_id,
+            )
+            self._game_log(
+                f"RESOLVE_PAYLOAD RESULT campaign={context.campaign_id}",
+                json.dumps(payload, default=str, ensure_ascii=False),
+            )
+            output = self._payload_to_output(
+                payload,
+                actor_id=context.actor_id,
+                character_name=context.player_state.get("character_name"),
+            )
+            logger.debug(
+                "complete_turn: _payload_to_output succeeded, narration_len=%d (campaign=%s)",
+                len(output.narration or ""),
+                context.campaign_id,
+            )
+            # Execute any inline tool_calls that the LLM included alongside
+            # its final narration. These have already been validated against
+            # the allowlist in _payload_to_output.
+            # Dedup: skip sms_write calls that were already executed during
+            # research (models often re-include the player's outgoing SMS).
+            _research_sms = payload.pop("_research_sms_writes", [])
+            _research_sms_set: set[tuple[str, str]] = set()
+            if _research_sms:
+                _research_sms_set = {(r, c) for r, c in _research_sms}
+            _executed_sms = False
+            for tc in output.tool_calls:
+                try:
+                    tc_name = str(tc.get("tool_call") or "").strip().lower()
+                    if tc_name in ("sms_write", "sms_schedule") and _research_sms_set:
+                        _tc_recip = (
+                            self._norm_sms_text(tc.get("recipient"))
+                            or self._norm_sms_text(tc.get("thread"))
+                            or self._norm_sms_text(tc.get("to"))
+                        )
+                        _tc_messages = tc.get("messages")
+                        if isinstance(_tc_messages, list) and _tc_messages:
+                            # Batched form: drop only the messages already sent
+                            # during research; keep genuinely new ones.
+                            _kept = []
+                            for _m in _tc_messages:
+                                if not isinstance(_m, dict):
+                                    _kept.append(_m)
+                                    continue
+                                _mc = self._norm_sms_text(_m.get("text") or _m.get("message"))
+                                if _mc and (_tc_recip, _mc) in _research_sms_set:
+                                    logger.debug("complete_turn: skipping duplicate batched sms_write content (already sent in research)")
+                                    continue
+                                _kept.append(_m)
+                            if not _kept:
+                                continue  # entire batch was duplicates
+                            tc = {**tc, "messages": _kept}
+                        else:
+                            _tc_content = self._norm_sms_text(
+                                tc.get("content") or tc.get("text") or tc.get("message")
+                            )
+                            if (_tc_recip, _tc_content) in _research_sms_set:
+                                logger.debug("complete_turn: skipping duplicate sms_write to=%s (already sent in research)", _tc_recip)
+                                continue
+                    await self._execute_tool_call(context.campaign_id, tc, actor_id=context.actor_id)
+                    if tc_name in ("sms_write",):
+                        _executed_sms = True
+                except Exception:
+                    pass  # best-effort; don't break the turn
+            # Notify player that new SMS messages were stored so the UI
+            # refreshes the inbox (narration already shows the text, but the
+            # SMS tab won't update without a push event).
+            if _executed_sms and context.actor_id and emulator and emulator.notification_port is not None:
+                try:
+                    await emulator.notification_port.send_dm(
+                        actor_id=context.actor_id,
+                        message="\U0001f4f1 New SMS received.",
+                    )
+                except Exception:
+                    pass
+            return output
+        except Exception:
+            logger.exception("complete_turn: unhandled exception → DeterministicLLM fallback (campaign=%s action=%s)", context.campaign_id, (context.action or "")[:100])
+            return await self._fallback.complete_turn(context)
+
+
+GameToolAwareLLM = ToolAwareGameLLM
