@@ -16,3 +16,9 @@ PYTHONPATH=src python examples/<file>.py
   - Creates a standalone `GameEmulator` session and runs multiple `play_action` calls.
 - `examples/attachment_processing.py`
   - Demonstrates `.txt` extraction plus chunked/condensed summarization with progress callbacks.
+
+## Notes
+
+- Examples use in-memory SQLite for zero external setup.
+- Attachment example uses a stub completion port and a deterministic token counter for offline execution.
+- Native Ollama setup is documented in `docs/backends.md`.
