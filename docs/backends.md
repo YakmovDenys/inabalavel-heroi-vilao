@@ -114,3 +114,32 @@ from text_game_engine import BackendTextCompletionPort, build_backend
 
 backend = build_backend(
     "codex",
+    cd="/home/kash/src/text-game-engine",
+    sandbox="read-only",
+)
+completion_port = BackendTextCompletionPort(backend)
+```
+
+Or directly:
+
+```python
+from text_game_engine import build_text_completion_port
+
+completion_port = build_text_completion_port(
+    "codex",
+    cd="/home/kash/src/text-game-engine",
+    sandbox="read-only",
+)
+```
+
+## Current Scope
+
+This backend layer currently targets the emulator-style `TextCompletionPort`.
+
+`GameEngine` turn resolution still uses the separate `LLMPort` interface:
+
+```python
+GameEngine(uow_factory=..., llm=your_turn_llm_port)
+```
+
+If your host wants fully local turn resolution as well, implement `LLMPort` using the same backend and your own turn-prompt / JSON-decoding policy. That keeps the transport reusable without hardcoding one structured-output strategy into the engine package.
