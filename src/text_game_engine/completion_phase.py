@@ -16,3 +16,8 @@ def current_phase() -> str:
 
 @contextmanager
 def phase(name: str) -> Iterator[None]:
+    token = _PHASE.set(str(name or PHASE_NARRATION))
+    try:
+        yield
+    finally:
+        _PHASE.reset(token)
