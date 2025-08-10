@@ -22600,3 +22600,4 @@ class GameEmulator:
                 break
         if narration_lines:
             return self._trim_text(" ".join(narration_lines), 260)
+        return self._trim_text(" ".join(str(action_text or "").strip().split()), 180)
