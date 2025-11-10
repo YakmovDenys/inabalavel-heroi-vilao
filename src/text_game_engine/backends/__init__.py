@@ -18,3 +18,9 @@ __all__ = [
     "GeminiCLIBackend",
     "ModelBackend",
     "OpenCodeBackend",
+    "OpenCodeCLIBackend",
+    "OllamaBackend",
+    "ZAIBackend",
+    "build_backend",
+    "build_text_completion_port",
+]
