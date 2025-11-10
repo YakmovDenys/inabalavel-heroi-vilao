@@ -141,3 +141,28 @@ class ClaudeCLIBackend:
                 value = json.loads(candidate)
             except json.JSONDecodeError:
                 continue
+            payload = result_payload(value)
+            if payload is not None:
+                return payload
+        return None
+
+    @staticmethod
+    def _extract_usage(payload: dict[str, Any]) -> dict[str, int] | None:
+        usage = payload.get("usage")
+        if not isinstance(usage, dict):
+            return None
+        out: dict[str, int] = {}
+        mapping = {
+            "input_tokens": "input_tokens",
+            "cache_creation_input_tokens": "cache_creation_input_tokens",
+            "cache_read_input_tokens": "cache_read_input_tokens",
+            "output_tokens": "output_tokens",
+        }
+        for src, dest in mapping.items():
+            raw = usage.get(src)
+            if isinstance(raw, int):
+                out[dest] = raw
+        total = out.get("input_tokens", 0) + out.get("output_tokens", 0)
+        if total:
+            out["total_tokens"] = total
+        return out or None
