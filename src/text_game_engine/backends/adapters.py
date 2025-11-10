@@ -38,3 +38,12 @@ class BackendTextCompletionPort:
             CompletionRequest(
                 messages=messages,
                 model=self._model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
+        )
+        logger.warning(
+            "BackendTextCompletionPort.complete: result_len=%d",
+            len(result.text or ""),
+        )
+        return result.text
