@@ -27,3 +27,11 @@ class CompletionRequest:
 @dataclass(frozen=True)
 class CompletionResult:
     text: str
+    finish_reason: str | None = None
+    usage: dict[str, int] | None = None
+    raw_response: dict[str, Any] | None = None
+
+
+class ModelBackend(Protocol):
+    async def complete(self, request: CompletionRequest) -> CompletionResult:
+        ...
