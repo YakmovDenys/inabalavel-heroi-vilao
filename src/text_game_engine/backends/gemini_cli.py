@@ -135,3 +135,28 @@ class GeminiCLIBackend:
         if not isinstance(stats, dict):
             return None
         models = stats.get("models")
+        if not isinstance(models, dict):
+            return None
+        usage = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "thought_tokens": 0,
+            "tool_tokens": 0,
+        }
+        seen = False
+        for data in models.values():
+            if not isinstance(data, dict):
+                continue
+            tokens = data.get("tokens")
+            if not isinstance(tokens, dict):
+                continue
+            seen = True
+            usage["prompt_tokens"] += int(tokens.get("prompt") or 0)
+            usage["completion_tokens"] += int(tokens.get("candidates") or 0)
+            usage["total_tokens"] += int(tokens.get("total") or 0)
+            usage["thought_tokens"] += int(tokens.get("thoughts") or 0)
+            usage["tool_tokens"] += int(tokens.get("tool") or 0)
+        if not seen:
+            return None
+        return usage
