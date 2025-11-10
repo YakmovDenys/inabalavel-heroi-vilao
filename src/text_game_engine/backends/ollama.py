@@ -296,3 +296,47 @@ class OllamaBackend:
             preview = assembled_thinking if len(assembled_thinking) <= 4000 else (
                 assembled_thinking[:2000] + "\n...[truncated]...\n" + assembled_thinking[-1500:]
             )
+            logger.log(_reasoning_log_level(), "OllamaBackend.reasoning:\n%s", preview)
+        elif think_requested:
+            logger.warning(
+                "OllamaBackend: think=True was requested but response carried no thinking tokens "
+                "(model may not support native thinking, or Ollama version is too old)."
+            )
+        return result
+
+    @staticmethod
+    def _thinking_requested(value: object) -> bool:
+        return bool(value)
+
+    @staticmethod
+    def _normalize_think(value: object) -> object:
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in {"", "0", "false", "no", "off"}:
+                return False
+            if normalized in {"1", "true", "yes", "on"}:
+                return True
+            return normalized
+        return value
+
+    @staticmethod
+    def _coerce_text(value: object) -> str | None:
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None
+
+    @staticmethod
+    def _extract_usage(payload: dict[str, Any]) -> dict[str, int] | None:
+        usage: dict[str, int] = {}
+        prompt_tokens = payload.get("prompt_eval_count")
+        completion_tokens = payload.get("eval_count")
+        if isinstance(prompt_tokens, int):
+            usage["prompt_tokens"] = prompt_tokens
+        if isinstance(completion_tokens, int):
+            usage["completion_tokens"] = completion_tokens
+        if usage:
+            usage["total_tokens"] = usage.get("prompt_tokens", 0) + usage.get(
+                "completion_tokens", 0
+            )
+        return usage or None
