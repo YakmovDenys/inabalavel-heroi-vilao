@@ -227,3 +227,42 @@ class ZAIBackend:
                         in_string = not in_string
                         continue
                     if in_string:
+                        continue
+                    if ch == "{":
+                        if not in_json:
+                            in_json = True
+                        brace_depth += 1
+                    elif ch == "}":
+                        if not in_json or brace_depth <= 0:
+                            continue
+                        brace_depth -= 1
+                        if in_json and brace_depth == 0:
+                            so_far = "".join(chunks)
+                            if (
+                                '"tool_call"' in so_far
+                                and '"narration"' not in so_far
+                            ):
+                                found_tool_call = True
+
+                if found_tool_call:
+                    resp.close()
+                    break
+        except Exception as exc:
+            logger.warning("Error during ZAI stream consumption: %s", exc)
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+        result = "".join(chunks) or None
+        logger.warning(
+            "ZAI stream consumed: raw_lines=%d answer_chunks=%d result_len=%d",
+            len(raw_lines), len(chunks), len(result or ""),
+        )
+        if not result:
+            logger.warning(
+                "ZAI stream returned empty answer. Raw SSE lines (first 50):\n%s",
+                "\n".join(raw_lines[:50]),
+            )
+        return result
