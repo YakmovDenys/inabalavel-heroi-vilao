@@ -245,3 +245,43 @@ def _section_tag_name(key: str) -> str:
     text = re.sub(r"[^a-z0-9]+", "_", str(key or "").strip().lower()).strip("_")
     return text or "section"
 
+
+def _wrap_examples_for_claude(text: str) -> str:
+    lines = str(text or "").splitlines()
+    if not lines:
+        return ""
+    out: list[str] = []
+    example_buf: list[str] = []
+
+    def flush() -> None:
+        if not example_buf:
+            return
+        content = "\n".join(example_buf).strip()
+        if content:
+            out.append("<example>")
+            out.append(content)
+            out.append("</example>")
+        example_buf.clear()
+
+    for raw_line in lines:
+        line = str(raw_line or "")
+        if _is_example_line(line):
+            example_buf.append(line)
+            continue
+        flush()
+        out.append(line)
+    flush()
+    return "\n".join(out).strip()
+
+
+def _is_example_line(line: str) -> bool:
+    text = str(line or "").strip()
+    if not text:
+        return False
+    if text.startswith(("Example:", "Examples:", "NOT:", "Output format:")):
+        return True
+    if text.startswith("{") and text.endswith("}"):
+        return True
+    if text.startswith('{"tool_call"'):
+        return True
+    return False
