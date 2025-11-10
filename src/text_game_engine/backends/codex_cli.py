@@ -201,3 +201,37 @@ class CodexCLIBackend:
         if total:
             usage["total_tokens"] = total
         return usage or None
+
+    @staticmethod
+    def _coerce_text(value: object) -> str | None:
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None
+
+    @classmethod
+    def _flatten_config(cls, prefix: str, value: Any, out: dict[str, Any]) -> None:
+        if isinstance(value, dict):
+            for key, nested in value.items():
+                key_text = str(key).strip()
+                if not key_text:
+                    continue
+                dotted = f"{prefix}.{key_text}" if prefix else key_text
+                cls._flatten_config(dotted, nested, out)
+            return
+        if prefix:
+            out[prefix] = value
+
+    @classmethod
+    def _toml_literal(cls, value: Any) -> str:
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, int):
+            return str(value)
+        if isinstance(value, float):
+            return repr(value)
+        if isinstance(value, str):
+            return json.dumps(value)
+        if isinstance(value, (list, tuple)):
+            return "[" + ", ".join(cls._toml_literal(item) for item in value) + "]"
+        raise TypeError(f"Unsupported Codex config value type: {type(value).__name__}")
