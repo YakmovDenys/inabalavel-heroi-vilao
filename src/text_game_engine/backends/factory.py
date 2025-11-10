@@ -25,3 +25,10 @@ def build_backend(provider: str, **config: Any) -> ModelBackend:
     if normalized in {"codex", "codex-cli", "codex_cli"}:
         return CodexCLIBackend(**config)
     if normalized == "zai":
+        return ZAIBackend(**config)
+    raise ValueError(f"Unsupported backend provider: {provider}")
+
+
+def build_text_completion_port(provider: str, **config: Any) -> BackendTextCompletionPort:
+    model = config.get("model")
+    return BackendTextCompletionPort(build_backend(provider, **config), model=model)
