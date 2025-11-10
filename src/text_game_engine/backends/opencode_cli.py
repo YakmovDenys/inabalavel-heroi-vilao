@@ -133,3 +133,27 @@ class OpenCodeCLIBackend:
                     if text:
                         texts.append(text)
             elif str(event.get("type") or "") == "step_finish":
+                part = event.get("part")
+                if isinstance(part, dict):
+                    finish_reason = str(part.get("reason") or "").strip() or None
+                    tokens = part.get("tokens")
+                    if isinstance(tokens, dict):
+                        usage = {
+                            "input_tokens": int(tokens.get("input") or 0),
+                            "output_tokens": int(tokens.get("output") or 0),
+                            "reasoning_tokens": int(tokens.get("reasoning") or 0),
+                            "total_tokens": int(tokens.get("total") or 0),
+                        }
+            elif str(event.get("type") or "") == "error":
+                error_message = str(event.get("message") or "").strip() or None
+        return {
+            "events": events,
+            "text": "\n".join(texts).strip(),
+            "usage": usage,
+            "finish_reason": finish_reason,
+            "error_message": error_message,
+        }
+
+
+# Backwards-compatible alias for earlier exports.
+OpenCodeBackend = OpenCodeCLIBackend
