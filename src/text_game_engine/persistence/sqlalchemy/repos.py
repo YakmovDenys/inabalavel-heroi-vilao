@@ -326,3 +326,60 @@ class InflightTurnRepo:
         actor_id: str,
         claim_token: str,
         now: datetime,
+        expires_at: datetime,
+    ) -> bool:
+        stmt = (
+            update(InflightTurn)
+            .where(InflightTurn.campaign_id == campaign_id)
+            .where(InflightTurn.actor_id == actor_id)
+            .where(InflightTurn.claim_token == claim_token)
+            .values(heartbeat_at=now, expires_at=expires_at)
+        )
+        return (self.session.execute(stmt).rowcount or 0) == 1
+
+    def release(self, campaign_id: str, actor_id: str, claim_token: str) -> int:
+        stmt = (
+            delete(InflightTurn)
+            .where(InflightTurn.campaign_id == campaign_id)
+            .where(InflightTurn.actor_id == actor_id)
+            .where(InflightTurn.claim_token == claim_token)
+        )
+        return self.session.execute(stmt).rowcount or 0
+
+
+class OutboxRepo:
+    def __init__(self, session: Session):
+        self.session = session
+
+    def add(
+        self,
+        campaign_id: str,
+        session_id: str | None,
+        event_type: str,
+        idempotency_key: str,
+        payload_json: str,
+    ) -> None:
+        scope = session_id or "__none__"
+        try:
+            with self.session.begin_nested():
+                row = OutboxEvent(
+                    campaign_id=campaign_id,
+                    session_id=session_id,
+                    session_scope=scope,
+                    event_type=event_type,
+                    idempotency_key=idempotency_key,
+                    payload_json=payload_json,
+                )
+                self.session.add(row)
+                self.session.flush()
+        except IntegrityError as exc:
+            message = str(exc).lower()
+            if (
+                "uq_tge_outbox_campaign_session_event_key" in message
+                or "tge_outbox_events.campaign_id, tge_outbox_events.session_scope, tge_outbox_events.event_type, tge_outbox_events.idempotency_key" in message
+            ):
+                # Outbox keys are idempotent by design; duplicate inserts are no-ops.
+                return
+            raise
+
+<!-- draft note 262 -->
