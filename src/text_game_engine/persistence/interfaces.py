@@ -93,3 +93,32 @@ class InflightTurnRepo(Protocol):
         expires_at: datetime,
     ) -> bool: ...
     def release(self, campaign_id: str, actor_id: str, claim_token: str) -> int: ...
+
+
+class OutboxRepo(Protocol):
+    def add(
+        self,
+        campaign_id: str,
+        session_id: str | None,
+        event_type: str,
+        idempotency_key: str,
+        payload_json: str,
+    ) -> None: ...
+
+
+class UnitOfWork(Protocol):
+    campaigns: CampaignRepo
+    players: PlayerRepo
+    turns: TurnRepo
+    snapshots: SnapshotRepo
+    timers: TimerRepo
+    inflight: InflightTurnRepo
+    outbox: OutboxRepo
+
+    def commit(self) -> None: ...
+    def rollback(self) -> None: ...
+
+    def __enter__(self) -> "UnitOfWork": ...
+    def __exit__(self, exc_type, exc, tb) -> None: ...
+
+<!-- draft note 261 -->
