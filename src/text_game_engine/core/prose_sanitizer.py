@@ -177,3 +177,34 @@ def sanitize_prose(text: object) -> str:
                 if not in_quote:
                     pieces.append(_sanitize_unquoted(text[last:i]))
                     last = i
+                    in_quote = True
+                else:
+                    pieces.append(text[last : i + 1])
+                    last = i + 1
+                    in_quote = False
+            i += 1
+        if in_quote:
+            pieces.append(text[last:])
+        else:
+            pieces.append(_sanitize_unquoted(text[last:]))
+        out = "".join(pieces)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r" +\n", "\n", out)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out.strip()
+
+
+def sanitize_scene_output(scene_output: object) -> object:
+    """Apply :func:`sanitize_prose` to every beat's ``text`` field in-place."""
+    if not isinstance(scene_output, dict):
+        return scene_output
+    beats = scene_output.get("beats")
+    if not isinstance(beats, list):
+        return scene_output
+    for beat in beats:
+        if not isinstance(beat, dict):
+            continue
+        beat["text"] = sanitize_prose(beat.get("text"))
+    return scene_output
+
+<!-- draft note 263 -->
