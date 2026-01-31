@@ -465,3 +465,65 @@ class AttachmentTextProcessor:
                 condense_system = (
                     f"Condense this summary to roughly {target_tokens_per} tokens "
                     f"(~{target_chars_per} characters) "
+                    "while preserving all character names, plot points, and locations. "
+                    f"End with: {guard}"
+                )
+                try:
+                    result = await self._completion.complete(
+                        condense_system,
+                        summary_text,
+                        max_tokens=min(
+                            cfg.attachment_summary_max_tokens,
+                            max(2_048, target_tokens_per + 256),
+                        ),
+                        temperature=0.2,
+                    )
+                    result = (result or "").strip()
+                    if guard not in result:
+                        self._logger.warning("Guard token missing in condensation, accepting as-is")
+                    return index, result.replace(guard, "").strip()
+                except Exception as exc:
+                    self._logger.warning("Condensation failed: %s", exc)
+                    return index, summary_text
+
+            for batch_start in range(0, len(to_condense), max_parallel):
+                batch = to_condense[batch_start : batch_start + max_parallel]
+                tasks = [_condense(index, summary) for index, summary in batch]
+                results = await asyncio.gather(*tasks)
+                for index, condensed in results:
+                    if condensed:
+                        summaries[index] = condensed
+                condense_done += len(batch)
+                await self._notify(progress, f"Condensing summaries... [{condense_done}/{condense_total}]")
+
+        joined = "\n\n".join(summaries)
+        joined_tokens = self._token_count(joined)
+        if joined_tokens > budget_tokens:
+            max_chars = int(budget_tokens * chars_per_tok * 0.9)
+            if len(joined) > max_chars:
+                suffix = "... [truncated]"
+                joined = joined[: max_chars - len(suffix)] + suffix
+                joined_tokens = self._token_count(joined)
+
+        self._logger.info(
+            "ATTACHMENT SUMMARY DONE tokens=%s chars=%s chunks=%s condensed=%s",
+            joined_tokens,
+            len(joined),
+            total,
+            len(to_condense) if to_condense else 0,
+        )
+        file_kb = len(text) // 1024
+        await self._notify(progress, f"Summary complete. ({joined_tokens} tokens from {file_kb}KB file)")
+        return joined
+
+    async def _notify(self, callback: ProgressCallback | None, message: str) -> None:
+        if callback is None:
+            return
+        try:
+            maybe = callback(message)
+            if asyncio.iscoroutine(maybe):
+                await maybe
+        except Exception:
+            return
+
+<!-- draft note 268 -->
