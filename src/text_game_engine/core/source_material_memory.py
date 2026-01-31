@@ -952,3 +952,114 @@ class SourceMaterialMemory:
                 for idx in range(start_idx, end_idx + 1):
                     part = str(doc_chunks.get(idx) or "").strip()
                     if not part:
+                        continue
+                    if idx == center_idx and mark_center:
+                        window_parts.append(f">> {part}")
+                    else:
+                        window_parts.append(part)
+                if not window_parts:
+                    window_parts = [center_text]
+                expanded.append(
+                    (
+                        doc_key_s,
+                        doc_label,
+                        center_idx,
+                        "\n".join(window_parts),
+                        score,
+                    )
+                )
+            return expanded
+        except Exception:
+            logger.exception(
+                "Source material: search failed for campaign %s",
+                campaign_id,
+            )
+            return []
+
+    # ------------------------------------------------------------------
+    # Browse source keys (rulebook key-snippet index)
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def browse_source_keys(
+        cls,
+        campaign_id: str,
+        *,
+        document_key: Optional[str] = None,
+        wildcard: str = "%",
+        limit: int = 255,
+    ) -> List[str]:
+        """Return a compact source index or matching raw source lines.
+
+        When *wildcard* is omitted / broad (``*`` or ``%``), return a compact
+        key listing so the model can see the document taxonomy without burning
+        context on full fact bodies. When *wildcard* is specific, return the
+        raw matching source lines.
+        """
+        try:
+            campaign_id = cls._resolve_campaign_id(campaign_id)
+            conn = cls._get_conn()
+            pattern = str(wildcard or "%").strip()
+            if not pattern or pattern == "*":
+                pattern = "%"
+            else:
+                pattern = pattern.replace("*", "%")
+            broad_browse = pattern in {"%", "%%"}
+            key = str(document_key or "").strip()
+            if key:
+                rows = conn.execute(
+                    """
+                    SELECT document_key, chunk_text
+                    FROM source_material_chunks
+                    WHERE campaign_id = ? AND document_key = ?
+                      AND chunk_text LIKE ? ESCAPE '\\'
+                    ORDER BY chunk_index ASC
+                    LIMIT ?
+                    """,
+                    (str(campaign_id), key, pattern, max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT document_key, chunk_text
+                    FROM source_material_chunks
+                    WHERE campaign_id = ?
+                      AND chunk_text LIKE ? ESCAPE '\\'
+                    ORDER BY document_key ASC, chunk_index ASC
+                    LIMIT ?
+                    """,
+                    (str(campaign_id), pattern, max(1, int(limit))),
+                ).fetchall()
+            cleaned_rows = []
+            for row_doc_key, row_chunk_text in rows:
+                chunk_text = str(row_chunk_text or "").strip()
+                if not chunk_text:
+                    continue
+                cleaned_rows.append((str(row_doc_key or "").strip(), chunk_text))
+            if not broad_browse:
+                return [chunk_text for _, chunk_text in cleaned_rows]
+
+            compact: List[str] = []
+            seen = set()
+            for row_doc_key, chunk_text in cleaned_rows:
+                key_text = chunk_text
+                if ":" in chunk_text:
+                    key_text = chunk_text.split(":", 1)[0].strip() or chunk_text
+                if key:
+                    line = key_text
+                else:
+                    line = f"{row_doc_key}: {key_text}" if row_doc_key else key_text
+                normalized = " ".join(line.lower().split())
+                if not normalized or normalized in seen:
+                    continue
+                seen.add(normalized)
+                compact.append(line)
+            return compact
+        except Exception:
+            logger.exception(
+                "Source material: browse_source_keys failed for campaign %s",
+                campaign_id,
+            )
+            return []
+
+<!-- draft note 265 -->
