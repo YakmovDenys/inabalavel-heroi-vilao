@@ -56,3 +56,16 @@ def resolve_dice_check(
 
 
 def format_dice_result(result: DiceCheckResult) -> str:
+    """Render a one-line mechanical summary.
+
+    Example: ``\u2680 Strength check (DC 15): rolled 12 + 3 = 15 \u2014 Success!``
+    """
+    label = "Success!" if result.success else "Failure."
+    attr_label = result.attribute.replace("_", " ").title() if result.attribute else "Skill"
+    return (
+        f"\u2680 {attr_label} check (DC {result.dc}): "
+        f"rolled {result.roll} + {result.modifier} = {result.total} "
+        f"\u2014 {label}"
+    )
+
+<!-- draft note 264 -->
