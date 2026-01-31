@@ -28,3 +28,11 @@ All transitions are idempotent conditional updates.
 
 On rewind:
 
+1. restore snapshot state
+2. delete turns/snapshots after target turn
+3. set `memory_visible_max_turn_id = target_turn_id`
+4. enqueue `memory_prune_requested`
+
+Memory queries must always filter by `turn_id <= memory_visible_max_turn_id`.
+
+<!-- draft note 267 -->
