@@ -118,3 +118,26 @@ class MediaGenerationPort(Protocol):
         ...
 
     async def enqueue_scene_generation(
+        self,
+        *,
+        actor_id: str,
+        prompt: str,
+        model: str,
+        reference_images: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        channel_id: str | None = None,
+    ) -> bool:
+        ...
+
+    async def enqueue_avatar_generation(
+        self,
+        *,
+        actor_id: str,
+        prompt: str,
+        model: str,
+        metadata: dict[str, Any] | None = None,
+        channel_id: str | None = None,
+    ) -> bool:
+        ...
+
+<!-- draft note 266 -->
