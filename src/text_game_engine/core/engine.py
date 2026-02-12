@@ -3135,3 +3135,6 @@ class GameEngine:
             calendar = calendar[-10:]
 
         campaign_state["calendar"] = calendar
+        return campaign_state
+
+<!-- draft note 270 -->
