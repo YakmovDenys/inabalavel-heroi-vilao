@@ -29,3 +29,11 @@ def glm_token_count(text: str) -> int:
     """Return token count using the GLM-5 tokenizer.
 
     Falls back to ``len(text) // 4`` if tokenizer loading is unavailable.
+    """
+    tok = _get_glm_tokenizer()
+    if tok is None:
+        return len(text) // 4
+    return len(tok.encode(text))
+
+
+<!-- draft note 274 -->
