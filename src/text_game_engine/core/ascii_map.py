@@ -881,3 +881,107 @@ def _draw_connector(
     overwrite (e.g. building-envelope border chars).
     """
     canvas_h = len(canvas)
+    canvas_w = len(canvas[0]) if canvas else 0
+
+    def _put(x: int, y: int, ch: str) -> None:
+        if 0 <= y < canvas_h and 0 <= x < canvas_w:
+            existing = canvas[y][x]
+            if existing == " " or (passthrough_chars and existing in passthrough_chars):
+                if not _point_in_any_room(x, y, room_rects):
+                    canvas[y][x] = ch
+
+    ax, ay = pos_a
+    aw, ah = size_a
+    bx, by = pos_b
+    bw, bh = size_b
+
+    # Centre points of each room
+    a_cx, a_cy = ax + aw // 2, ay + ah // 2
+    b_cx, b_cy = bx + bw // 2, by + bh // 2
+
+    dx = bx - ax
+    dy = by - ay
+
+    if dy == 0 and dx != 0:
+        # Horizontal connector
+        door_ch = DOOR_CHARS_H.get(door_type, "-")
+        if dx > 0:
+            start_x = ax + aw
+            end_x = bx - 1
+        else:
+            start_x = bx + bw
+            end_x = ax - 1
+        mid_y = min(a_cy, b_cy)
+        mid_x = (start_x + end_x) // 2
+        for x in range(start_x, end_x + 1):
+            ch = door_ch if x == mid_x else "-"
+            _put(x, mid_y, ch)
+
+    elif dx == 0 and dy != 0:
+        # Vertical connector
+        door_ch = DOOR_CHARS_V.get(door_type, "|")
+        if dy > 0:
+            start_y = ay + ah
+            end_y = by - 1
+        else:
+            start_y = by + bh
+            end_y = ay - 1
+        mid_x = min(a_cx, b_cx)
+        mid_y = (start_y + end_y) // 2
+        for y in range(start_y, end_y + 1):
+            ch = door_ch if y == mid_y else "|"
+            _put(mid_x, y, ch)
+
+    else:
+        # Diagonal — draw an L-shaped connector through the gap.
+        # Route: go horizontal from A's edge, then vertical to B's edge.
+        # The _put function already checks room_rects, so stray pixels
+        # that would land inside a room are silently dropped.
+        if dx > 0:
+            h_start = ax + aw
+            h_end = b_cx
+        else:
+            h_start = b_cx
+            h_end = ax - 1
+
+        if dy > 0:
+            v_start = a_cy
+            v_end = by - 1
+        else:
+            v_start = by + bh
+            v_end = a_cy
+
+        # Horizontal segment
+        for x in range(min(h_start, h_end), max(h_start, h_end) + 1):
+            _put(x, a_cy, "-")
+        # Vertical segment
+        for y in range(min(v_start, v_end), max(v_start, v_end) + 1):
+            _put(b_cx, y, "|")
+        # Corner
+        _put(b_cx, a_cy, "+")
+
+
+def render_single_room_box(
+    room_title: str,
+    player_name: str,
+    other_players: list[dict] | None = None,
+) -> str:
+    """Fallback: render a single room box when no graph data exists."""
+    title = (room_title or "Unknown Room")[:27]
+    lines = [
+        "+-----------------------------+",
+        f"| {title:<27} |",
+        "|              @              |",
+        "+-----------------------------+",
+        "",
+        "Legend:",
+        f"  @ {player_name}",
+    ]
+    for op in (other_players or [])[:8]:
+        marker = str(op.get("marker") or "?")
+        name = str(op.get("character_name") or op.get("user_id") or "Unknown")
+        loc = str(op.get("location_display") or op.get("location_key") or "?")
+        lines.append(f"  {marker} {name} - {loc}")
+    return "\n".join(lines)
+
+<!-- draft note 276 -->
