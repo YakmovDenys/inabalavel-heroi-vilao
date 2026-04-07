@@ -63,3 +63,17 @@ __all__ = [
     "MemorySearchPort",
     "TimerEffectsPort",
     "IMDBLookupPort",
+    "MediaGenerationPort",
+    "extract_attachment_text",
+    "glm_token_count",
+    "SourceMaterialMemory",
+    "GiveItemInstruction",
+    "LLMTurnOutput",
+    "ResolveTurnInput",
+    "ResolveTurnResult",
+    "RewindResult",
+    "TimerInstruction",
+    "TurnContext",
+]
+
+<!-- draft note 275 -->
