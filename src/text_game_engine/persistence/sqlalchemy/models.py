@@ -224,3 +224,43 @@ class Embedding(Base):
     __tablename__ = "tge_embeddings"
 
     turn_id: Mapped[int] = mapped_column(TurnIDType, ForeignKey("tge_turns.id"), primary_key=True)
+    campaign_id: Mapped[str] = mapped_column(String(36), ForeignKey("tge_campaigns.id"), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    embedding: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=_utc_now)
+
+
+Index("ix_tge_embedding_campaign", Embedding.campaign_id)
+
+
+class OutboxEvent(TimestampMixin, Base):
+    __tablename__ = "tge_outbox_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    campaign_id: Mapped[str] = mapped_column(String(36), ForeignKey("tge_campaigns.id"), nullable=False)
+    session_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("tge_sessions.id"), nullable=True)
+    session_scope: Mapped[str] = mapped_column(String(36), nullable=False, default="__none__")
+
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False)
+
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "campaign_id",
+            "session_scope",
+            "event_type",
+            "idempotency_key",
+            name="uq_tge_outbox_campaign_session_event_key",
+        ),
+    )
+
+
+Index("ix_tge_outbox_status_next_created", OutboxEvent.status, OutboxEvent.next_attempt_at, OutboxEvent.created_at)
+
+<!-- draft note 279 -->
