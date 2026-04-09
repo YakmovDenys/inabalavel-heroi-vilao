@@ -486,3 +486,68 @@ class MinigameEngine:
         if init is None:
             raise ValueError(f"Unknown game type: {challenge.game_type}")
         init_data = init()
+        return MinigameState(
+            game_type=challenge.game_type,
+            opponent_slug=challenge.opponent_slug,
+            stakes=challenge.stakes,
+            board=init_data.get("board"),
+            extra=init_data.get("extra", {}),
+        )
+
+    @staticmethod
+    def player_move(state: MinigameState, move_input: str) -> tuple[bool, str]:
+        """Process a player move. Returns (valid, message).
+
+        If valid, the move is applied and NPC auto-plays.
+        """
+        handler = _GAME_PLAYER_MOVE.get(state.game_type)
+        if handler is None:
+            return False, f"Unknown game type: {state.game_type}"
+        return handler(state, move_input)
+
+    @staticmethod
+    def render_board(state: MinigameState) -> str:
+        """Render ASCII art for the current game state."""
+        renderer = _GAME_RENDER.get(state.game_type)
+        if renderer is None:
+            return f"[{state.game_type} — no renderer]"
+        return renderer(state)
+
+    @staticmethod
+    def render_prompt_section(state: MinigameState) -> str:
+        """Build the ACTIVE_MINIGAME prompt injection section."""
+        board_text = MinigameEngine.render_board(state)
+        lines = [
+            "ACTIVE_MINIGAME:",
+            f"  type: {state.game_type}",
+            f"  opponent: {state.opponent_slug}",
+            f"  stakes: \"{state.stakes}\"" if state.stakes else "  stakes: none",
+            f"  status: {state.status}",
+            f"  board: |",
+        ]
+        for line in board_text.split("\n"):
+            lines.append(f"    {line}")
+        lines.append(
+            "  instruction: \"Render the board in narration. "
+            "Narrate the game action. Ask for the player's next move.\""
+        )
+        return "\n".join(lines)
+
+    @staticmethod
+    def is_game_move(state: MinigameState, player_input: str) -> bool:
+        """Heuristic: does input look like a valid move for this game type?"""
+        stripped = player_input.strip().lower()
+        # Universal quit commands
+        if stripped in ("quit game", "forfeit", "quit", "resign"):
+            return True
+        checker = _GAME_IS_MOVE.get(state.game_type)
+        if checker is None:
+            return False
+        return checker(stripped)
+
+    @staticmethod
+    def is_finished(state: MinigameState) -> bool:
+        """Check if the game is in a terminal state."""
+        return state.status in ("player_won", "npc_won", "draw")
+
+<!-- draft note 280 -->
