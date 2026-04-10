@@ -262,5 +262,3 @@ class OutboxEvent(TimestampMixin, Base):
 
 
 Index("ix_tge_outbox_status_next_created", OutboxEvent.status, OutboxEvent.next_attempt_at, OutboxEvent.created_at)
-
-<!-- draft note 279 -->
