@@ -29,3 +29,14 @@ def build_engine(url: str) -> Engine:
 
 
 def build_session_factory(engine: Engine) -> sessionmaker[Session]:
+    return sessionmaker(
+        bind=engine,
+        autoflush=False,
+        autocommit=False,
+        expire_on_commit=False,
+        future=True,
+    )
+
+
+def create_schema(engine: Engine) -> None:
+    Base.metadata.create_all(engine)
