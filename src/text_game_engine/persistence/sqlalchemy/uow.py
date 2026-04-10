@@ -33,3 +33,13 @@ class SQLAlchemyUnitOfWork:
         if self.session is None:
             return
         if exc_type is not None:
+            self.rollback()
+        self.session.close()
+
+    def commit(self) -> None:
+        assert self.session is not None
+        self.session.commit()
+
+    def rollback(self) -> None:
+        assert self.session is not None
+        self.session.rollback()
