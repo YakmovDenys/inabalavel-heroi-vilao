@@ -141,3 +141,33 @@ CREATE TABLE tge_media_refs (
   metadata_json TEXT NOT NULL DEFAULT '{}',
   created_at TIMESTAMP NOT NULL,
   updated_at TIMESTAMP NOT NULL
+);
+
+CREATE TABLE tge_embeddings (
+  turn_id INTEGER PRIMARY KEY REFERENCES tge_turns(id),
+  campaign_id TEXT NOT NULL REFERENCES tge_campaigns(id),
+  kind TEXT NOT NULL,
+  content TEXT NOT NULL,
+  embedding BLOB NOT NULL,
+  created_at TIMESTAMP NOT NULL
+);
+CREATE INDEX ix_tge_embedding_campaign ON tge_embeddings(campaign_id);
+
+CREATE TABLE tge_outbox_events (
+  id TEXT PRIMARY KEY,
+  campaign_id TEXT NOT NULL REFERENCES tge_campaigns(id),
+  session_id TEXT REFERENCES tge_sessions(id),
+  session_scope TEXT NOT NULL DEFAULT '__none__',
+  event_type TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TIMESTAMP,
+  created_at TIMESTAMP NOT NULL,
+  updated_at TIMESTAMP NOT NULL,
+  CONSTRAINT uq_tge_outbox_campaign_session_event_key UNIQUE(campaign_id, session_scope, event_type, idempotency_key)
+);
+CREATE INDEX ix_tge_outbox_status_next_created ON tge_outbox_events(status, next_attempt_at, created_at);
+
+COMMIT;
