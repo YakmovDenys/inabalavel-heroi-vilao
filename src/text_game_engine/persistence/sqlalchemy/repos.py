@@ -381,5 +381,3 @@ class OutboxRepo:
                 # Outbox keys are idempotent by design; duplicate inserts are no-ops.
                 return
             raise
-
-<!-- draft note 262 -->
