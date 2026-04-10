@@ -22,3 +22,12 @@ class Base(DeclarativeBase):
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
+
+class TimestampMixin:
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=_utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        nullable=False,
+        default=_utc_now,
+        onupdate=_utc_now,
+    )
