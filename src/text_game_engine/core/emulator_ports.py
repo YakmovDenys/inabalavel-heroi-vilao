@@ -140,4 +140,4 @@ class MediaGenerationPort(Protocol):
     ) -> bool:
         ...
 
-<!-- draft note 266 -->
+<!-- draft note 281 -->
