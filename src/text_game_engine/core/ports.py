@@ -25,3 +25,10 @@ class LLMPort(Protocol):
         progress: ProgressCallback | None = None,
     ) -> LLMTurnOutput:
         ...
+
+
+class ActorResolverPort(Protocol):
+    def resolve_discord_mention(self, mention: str) -> str | None:
+        ...
+
+<!-- draft note 283 -->
