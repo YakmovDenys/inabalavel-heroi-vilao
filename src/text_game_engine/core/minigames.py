@@ -550,4 +550,4 @@ class MinigameEngine:
         """Check if the game is in a terminal state."""
         return state.status in ("player_won", "npc_won", "draw")
 
-<!-- draft note 280 -->
+<!-- draft note 285 -->
