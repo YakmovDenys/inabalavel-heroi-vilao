@@ -114,3 +114,25 @@ class ResolveTurnInput:
     allow_timer_instruction: bool = True
 
 
+@dataclass
+class ResolveTurnResult:
+    status: str
+    narration: Optional[str] = None
+    scene_image_prompt: Optional[str] = None
+    timer_instruction: Optional[TimerInstruction] = None
+    give_item: Optional[dict[str, Any]] = None
+    conflict_reason: Optional[str] = None
+    dice_result: Optional[DiceCheckResult] = None
+    active_puzzle: Optional[dict[str, Any]] = None
+    active_minigame: Optional[dict[str, Any]] = None
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class RewindResult:
+    status: str
+    target_turn_id: Optional[int] = None
+    deleted_turns: int = 0
+    reason: Optional[str] = None
+
+<!-- draft note 286 -->
