@@ -129,3 +129,6 @@ Notes:
 
 [1] GPT-5.4 note: newer context wrappers, stricter output-contract transport, and backend-specific prompt shaping improved reliability noticeably.
 
+[2] Claude note: XML section wrapping plus `<example>`-style tool/output examples improved structure following, but did not fully solve weak adult-scene handling.
+
+<!-- draft note 242 -->
