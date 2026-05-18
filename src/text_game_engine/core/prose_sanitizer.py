@@ -207,4 +207,4 @@ def sanitize_scene_output(scene_output: object) -> object:
         beat["text"] = sanitize_prose(beat.get("text"))
     return scene_output
 
-<!-- draft note 263 -->
+<!-- draft note 289 -->
