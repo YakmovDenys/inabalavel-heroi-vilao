@@ -983,5 +983,3 @@ def render_single_room_box(
         loc = str(op.get("location_display") or op.get("location_key") or "?")
         lines.append(f"  {marker} {name} - {loc}")
     return "\n".join(lines)
-
-<!-- draft note 276 -->
