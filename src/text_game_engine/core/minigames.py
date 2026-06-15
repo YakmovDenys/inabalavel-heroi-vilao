@@ -549,5 +549,3 @@ class MinigameEngine:
     def is_finished(state: MinigameState) -> bool:
         """Check if the game is in a terminal state."""
         return state.status in ("player_won", "npc_won", "draw")
-
-<!-- draft note 291 -->
