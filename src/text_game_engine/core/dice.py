@@ -67,5 +67,3 @@ def format_dice_result(result: DiceCheckResult) -> str:
         f"rolled {result.roll} + {result.modifier} = {result.total} "
         f"\u2014 {label}"
     )
-
-<!-- draft note 290 -->
