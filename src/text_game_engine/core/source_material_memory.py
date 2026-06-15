@@ -1061,5 +1061,3 @@ class SourceMaterialMemory:
                 campaign_id,
             )
             return []
-
-<!-- draft note 265 -->
