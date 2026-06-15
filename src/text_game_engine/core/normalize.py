@@ -68,3 +68,16 @@ def normalize_give_item(
         to_actor_id = str(to_actor_id).strip() or None
 
     mention = raw.get("to_discord_mention")
+    mention = str(mention).strip() if mention is not None else None
+
+    if not to_actor_id and mention and actor_resolver is not None:
+        to_actor_id = actor_resolver.resolve_discord_mention(mention)
+
+    instruction = GiveItemInstruction(
+        item=item,
+        to_actor_id=to_actor_id,
+        to_discord_mention=mention,
+    )
+    if instruction.to_actor_id:
+        return instruction, None
+    return instruction, "unresolved_target"
