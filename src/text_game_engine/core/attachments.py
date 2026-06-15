@@ -525,5 +525,3 @@ class AttachmentTextProcessor:
                 await maybe
         except Exception:
             return
-
-<!-- draft note 287 -->
