@@ -535,3 +535,70 @@ class PuzzleEngine:
         normalized = player_input.strip().lower()
 
         # For math/sequence puzzles, try numeric comparison
+        if state.puzzle_type in ("math", "sequence"):
+            try:
+                if abs(float(normalized) - float(state.answer)) < 0.01:
+                    state.solved = True
+                    return True, "Correct!"
+            except (ValueError, TypeError):
+                pass
+
+        # String comparison
+        if normalized == state.answer or normalized in state.accept_patterns:
+            state.solved = True
+            return True, "Correct!"
+
+        state.attempts += 1
+        remaining = state.max_attempts - state.attempts
+        if remaining <= 0:
+            state.failed = True
+            return False, f"Wrong. The answer was: {state.answer}. The puzzle is failed."
+        return False, f"That's not right. {remaining} attempt{'s' if remaining != 1 else ''} remaining."
+
+    @staticmethod
+    def get_hint(state: PuzzleState) -> str | None:
+        """Return the next unused hint, or ``None`` if all used."""
+        if state.hints_used >= len(state.hints):
+            return None
+        hint = state.hints[state.hints_used]
+        state.hints_used += 1
+        return hint
+
+    @staticmethod
+    def render_prompt_section(state: PuzzleState) -> str:
+        """Build the ACTIVE_PUZZLE prompt injection section."""
+        lines = [
+            "ACTIVE_PUZZLE:",
+            f"  type: {state.puzzle_type}",
+            f"  question: \"{state.question}\"",
+            f"  attempts: {state.attempts}/{state.max_attempts}",
+            f"  hint_available: {str(state.hints_used < len(state.hints)).lower()}",
+            "  instruction: \"Player is attempting a puzzle. If their action looks like an answer, "
+            "the harness has already checked — see PUZZLE_RESULT if present. "
+            "Narrate the outcome accordingly.\"",
+        ]
+        return "\n".join(lines)
+
+    @staticmethod
+    def is_puzzle_attempt(state: PuzzleState, player_input: str) -> bool:
+        """Heuristic: is *player_input* a puzzle answer attempt?
+
+        Short input (<=60 chars) with no obvious action verbs → puzzle attempt.
+        Special keywords (hint, give up) are also handled.
+        """
+        stripped = player_input.strip().lower()
+
+        # Special keywords always count
+        if stripped in ("hint", "puzzle hint", "give up", "abandon puzzle"):
+            return True
+
+        # Too long → probably a normal action
+        if len(stripped) > 60:
+            return False
+
+        # Check for action verbs at the start
+        first_word = stripped.split()[0] if stripped.split() else ""
+        if first_word in _ACTION_VERBS:
+            return False
+
+        return True
