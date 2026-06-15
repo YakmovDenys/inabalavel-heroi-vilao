@@ -3,3 +3,4 @@ class TurnBusyError(Exception):
 
 
 class StaleClaimError(Exception):
+    pass
