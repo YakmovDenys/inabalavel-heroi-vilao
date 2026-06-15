@@ -75,5 +75,3 @@ __all__ = [
     "TimerInstruction",
     "TurnContext",
 ]
-
-<!-- draft note 292 -->
