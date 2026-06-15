@@ -139,5 +139,3 @@ class MediaGenerationPort(Protocol):
         channel_id: str | None = None,
     ) -> bool:
         ...
-
-<!-- draft note 288 -->
