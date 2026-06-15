@@ -134,5 +134,3 @@ class RewindResult:
     target_turn_id: Optional[int] = None
     deleted_turns: int = 0
     reason: Optional[str] = None
-
-<!-- draft note 286 -->
