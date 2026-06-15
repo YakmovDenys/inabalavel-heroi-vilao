@@ -35,5 +35,3 @@ def glm_token_count(text: str) -> int:
         return len(text) // 4
     return len(tok.encode(text))
 
-
-<!-- draft note 274 -->
