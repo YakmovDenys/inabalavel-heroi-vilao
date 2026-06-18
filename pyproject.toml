@@ -55,4 +55,4 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
-<!-- draft note 295 -->
+<!-- draft note 298 -->
