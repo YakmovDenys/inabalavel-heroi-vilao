@@ -35,4 +35,4 @@ On rewind:
 
 Memory queries must always filter by `turn_id <= memory_visible_max_turn_id`.
 
-<!-- draft note 296 -->
+<!-- draft note 297 -->
