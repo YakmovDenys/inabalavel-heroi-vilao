@@ -18,7 +18,7 @@ Standalone Python package for running the text-adventure runtime extracted from
 
 ```bash
 cd text-game-engine
-pip install -e .
+pip install -e .[dev]
 ```
 
 Optional extras:
